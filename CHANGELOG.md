@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.4](changelog/0.6.x/0.6.4.md) — 2026-11-29
+
+ia_find_snapshots filters history by media type, ia_get_snapshot starts a page at the first match of a phrase, and ia_search_items rows carry avg_rating and num_reviews. A wildcard url's resume_key continues the same filtered listing alone, and a sort direction in capitals no longer sorts the wrong way.
+
 ## [0.6.3](changelog/0.6.x/0.6.3.md) — 2026-11-26
 
 ia_get_text reads an item's file list instead of its whole record, and dot-segment identifiers fail as item_not_found. Refused redirect chains fail under each tool's declared reason. Snapshot text and item descriptions join inline tags and leave out hidden content and templates.
