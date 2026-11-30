@@ -1,7 +1,7 @@
 {
   "name": "internet-archive-mcp-server",
   "version": "0.6.3",
-  "description": "Search the Wayback Machine and IA library (40M+ items), fetch archived snapshots, retrieve item metadata and full text via MCP. STDIO or Streamable HTTP.",
+  "description": "Search the Wayback Machine and IA library (125M+ items), fetch archived snapshots, retrieve item metadata and full text via MCP. STDIO or Streamable HTTP.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
@@ -21,7 +21,7 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "internet-archive-mcp-server",
-    "shortDescription": "Search the Wayback Machine and IA library (40M+ items), fetch archived snapshots, retrieve item metadata and full text via MCP. STDIO or Streamable HTTP.",
+    "shortDescription": "Search the Wayback Machine and IA library (125M+ items), fetch archived snapshots, retrieve item metadata and full text via MCP. STDIO or Streamable HTTP.",
     "longDescription": "MCP server for the Internet Archive and the Wayback Machine. Five read-only tools — ia_find_snapshots (Availability/CDX lookup), ia_get_snapshot (archived page text), ia_search_items (Solr library search), ia_get_item (full metadata + file manifest), and ia_get_text (paginated book/document text) — plus an ia://item/{identifier} metadata resource. No credentials required; runs over stdio or Streamable HTTP.",
     "developerName": "cyanheads",
     "category": "data",
