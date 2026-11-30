@@ -409,6 +409,34 @@ describe('iaSearchItems', () => {
     );
   });
 
+  it.each([
+    ['date DESC', 'date desc', false],
+    ['downloads', 'downloads asc', true],
+    ['   ', undefined, false],
+  ])('forwards sort %j as %j, with a direction notice: %s', async (sort, forwarded, notice) => {
+    mockService.search.mockResolvedValue({
+      items: [{ identifier: 'a' }],
+      totalFound: 1,
+      page: 1,
+      rows: 50,
+    });
+
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', sort });
+
+    expect(mockService.search).toHaveBeenCalledWith(
+      expect.objectContaining({ sort: forwarded }),
+      expect.anything(),
+      expect.objectContaining({ budgetSeconds: 55 }),
+    );
+    const structured = result.structuredContent as { notice?: string };
+    if (notice) {
+      expect(structured.notice).toContain('sort gives no direction for "downloads"');
+      expect(contentText(result)).toContain('sort gives no direction for "downloads"');
+    } else {
+      expect(structured).not.toHaveProperty('notice');
+    }
+  });
+
   it('strips whitespace-only optional filters before forwarding', async () => {
     mockService.search.mockResolvedValue({ items: [], totalFound: 0, page: 1, rows: 50 });
 
@@ -551,6 +579,24 @@ describe('iaSearchItems', () => {
       const [block] = iaSearchItems.format!(output) as [{ text: string }];
       expect(block.text).toBe(
         '**1 total results** — Page 1 (1 shown, 50 per page)\n\n## Afganistan\n**Identifier:** 00hamigoog\n**Creator:** Berezovskīĭ, V.\n**Date:** 1908\n**Downloads:** 12\n**Collection:** americana\n',
+      );
+    });
+
+    it('renders avg_rating and num_reviews after downloads, each on its own line whether or not the other is present', () => {
+      const output = {
+        items: [
+          { identifier: 'both', downloads: 5, avg_rating: 4.78, num_reviews: 300 },
+          { identifier: 'rating-only', avg_rating: 4.7834 },
+          { identifier: 'reviews-only', num_reviews: 1_234, collection: 'etree' },
+        ],
+        total_found: 3,
+        page: 1,
+        rows: 50,
+      };
+      expect(() => iaSearchItems.output.parse(output)).not.toThrow();
+      const [block] = iaSearchItems.format!(output) as [{ text: string }];
+      expect(block.text).toBe(
+        '**3 total results** — Page 1 (3 shown, 50 per page)\n\n## both\n**Identifier:** both\n**Downloads:** 5\n**Average Rating:** 4.78\n**Reviews:** 300\n\n## rating-only\n**Identifier:** rating-only\n**Average Rating:** 4.7834\n\n## reviews-only\n**Identifier:** reviews-only\n**Reviews:** 1,234\n**Collection:** etree\n',
       );
     });
 

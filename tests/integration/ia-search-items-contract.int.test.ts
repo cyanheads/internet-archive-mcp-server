@@ -321,10 +321,126 @@ describe('ia_search_items sort order sent upstream', () => {
     expect(sentSorts()).toEqual([sorts]);
   });
 
+  it.each([
+    ['date DESC', ['date desc', 'identifier asc']],
+    ['date  Desc', ['date desc', 'identifier asc']],
+    ['date\tdesc', ['date desc', 'identifier asc']],
+    [' Date ASC ', ['Date asc', 'identifier asc']],
+    ['date desc,title ASC', ['date desc,title asc', 'identifier asc']],
+    ['date desc , title ASC', ['date desc,title asc', 'identifier asc']],
+    ['date desc', ['date desc', 'identifier asc']],
+    ['downloads asc', ['downloads asc', 'identifier asc']],
+    ['random', ['random']],
+    [' random asc ', ['random asc']],
+    ['RANDOM', ['RANDOM']],
+    ['date desc extra', ['date desc extra', 'identifier asc']],
+  ])('sends sort %j with its direction normalized and no notice', async (sort, sorts) => {
+    routeSearch(1, [{ identifier: 'a' }]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', sort });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentSorts()).toEqual([sorts]);
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).not.toContain('no direction');
+  });
+
+  it.each([
+    [
+      'downloads',
+      ['downloads asc', 'identifier asc'],
+      'sort gives no direction for "downloads", so it was sent as "downloads asc", ascending; add desc for descending, e.g. "downloads desc".',
+    ],
+    [
+      'downloads,date DESC, publicdate',
+      ['downloads asc,date desc,publicdate asc', 'identifier asc'],
+      'sort gives no direction for "downloads", "publicdate", so they were sent as "downloads asc", "publicdate asc", ascending; add desc for descending, e.g. "downloads desc".',
+    ],
+  ])('sends a field with no direction in %j ascending, noting it', async (sort, sorts, notice) => {
+    routeSearch(1, [{ identifier: 'a' }]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', sort });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentSorts()).toEqual([sorts]);
+    expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it('keeps the notice raw in structuredContent and escapes it in content[]', async () => {
+    routeSearch(1, [{ identifier: 'a' }]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', sort: 'x[1]' });
+
+    expect(sentSorts()).toEqual([['x[1] asc', 'identifier asc']]);
+    expect((result.structuredContent as { notice?: string }).notice).toContain(
+      'sort gives no direction for "x[1]"',
+    );
+    expect(contentText(result)).toContain('sort gives no direction for "x\\[1\\]"');
+  });
+
+  it('joins the direction notice to the rows-cap continuation on page 1 with rows above 200', async () => {
+    routeSearch(
+      75_700,
+      Array.from({ length: 200 }, (_, i) => ({ identifier: `item-${i + 1}` })),
+    );
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'tesla',
+      sort: 'downloads',
+      rows: 500,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentSorts()).toEqual([['downloads asc', 'identifier asc']]);
+    const out = result.structuredContent as { notice?: string; truncated?: boolean };
+    expect(out).toMatchObject({ truncated: true, shown: 200, cap: 200, rows: 200 });
+    expect(out.notice).toBe(
+      'rows 500 is above the cap of 200 per call, so this page holds results 1–200 of 75,700. Request rows: 200, page: 2 for results 201–400. sort gives no direction for "downloads", so it was sent as "downloads asc", ascending; add desc for descending, e.g. "downloads desc".',
+    );
+    const text = contentText(result);
+    expect(text).toContain('Request rows: 200, page: 2 for results 201–400.');
+    expect(text).toContain('sort gives no direction for "downloads"');
+  });
+
+  it.each([
+    [
+      'nothing matched',
+      { numFound: 0, page: 1 },
+      'No items matched "tesla". Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).',
+    ],
+    [
+      'the page is past the end',
+      { numFound: 120, page: 5 },
+      'Page 5 is past the last page of 120 results at 50 per page; request page 3 or lower.',
+    ],
+  ])('joins the direction notice to the empty-page notice when %s', async (_label, page, first) => {
+    routeSearch(page.numFound);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'tesla',
+      sort: 'downloads',
+      page: page.page,
+    });
+
+    const notice = (result.structuredContent as { notice?: string }).notice;
+    expect(notice).toBe(
+      `${first} sort gives no direction for "downloads", so it was sent as "downloads asc", ascending; add desc for descending, e.g. "downloads desc".`,
+    );
+    expect(contentText(result)).toContain('sort gives no direction for "downloads"');
+    expect(contentText(result)).toContain(first.slice(0, 20));
+  });
+
   it('describes the sortable orders without claiming a relevance sort', () => {
     expect(iaSearchItems.description).not.toMatch(/relevance/i);
     expect(iaSearchItems.input.shape.sort.description).toContain('has no relevance sort');
     expect(iaSearchItems.input.shape.sort.description).toContain('"random"');
+  });
+
+  it('says how the direction is read and what a field with none does', () => {
+    const description = iaSearchItems.input.shape.sort.description ?? '';
+    expect(description).toContain('asc or desc in any case');
+    expect(description).toContain('a field with no direction sorts ascending, with a notice');
   });
 });
 
@@ -510,6 +626,32 @@ describe('ia_search_items filter value text', () => {
   });
 
   it.each([
+    ['collection', 'a/b', 'collection:"a\\/b"'],
+    ['creator', 'AC/DC', 'creator:"AC\\/DC"~2'],
+    ['language', 'a/b', 'language:"a\\/b"'],
+    ['collection', 'a\\/b', 'collection:"a\\\\\\/b"'],
+  ])('escapes a / in %s %j as \\/', async (field, value, clause) => {
+    routeSearch(1, [{ identifier: 'a' }]);
+
+    const result = await runToolContract(iaSearchItems, { query: '*', [field]: value });
+
+    expect(result.isError).toBeFalsy();
+    expect(solrQueries()).toEqual([`(*) AND ${clause}`]);
+  });
+
+  it('answers collection "a/b" with an empty page naming it in the no-match notice', async () => {
+    routeSearch(0);
+
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', collection: 'a/b' });
+
+    expect(result.isError).toBeFalsy();
+    expect(solrQueries()).toEqual(['(tesla) AND collection:"a\\/b"']);
+    const notice = (result.structuredContent as { notice?: string }).notice;
+    expect(notice).toContain('No items matched "tesla" with collection "a/b".');
+    expect(contentText(result)).toContain('No items matched');
+  });
+
+  it.each([
     ['creator', '-'],
     ['creator', '"'],
     ['creator', '.,; ()'],
@@ -584,15 +726,23 @@ describe('ia_search_items collection given as an archive.org URL', () => {
   });
 
   it.each([
-    ['a download URL', 'https://archive.org/download/gutenberg'],
-    ['a URL on another host', 'https://example.com/details/gutenberg'],
-    ['a value with a colon', 'gutenberg:books'],
-  ])('sends %s as given', async (_label, collection) => {
+    [
+      'a download URL',
+      'https://archive.org/download/gutenberg',
+      'collection:"https:\\/\\/archive.org\\/download\\/gutenberg"',
+    ],
+    [
+      'a URL on another host',
+      'https://example.com/details/gutenberg',
+      'collection:"https:\\/\\/example.com\\/details\\/gutenberg"',
+    ],
+    ['a value with a colon', 'gutenberg:books', 'collection:"gutenberg:books"'],
+  ])('sends %s as given, each / escaped', async (_label, collection, clause) => {
     routeSearch(0);
 
     await runToolContract(iaSearchItems, { query: '*', collection });
 
-    expect(solrQueries()).toEqual([`(*) AND collection:"${collection}"`]);
+    expect(solrQueries()).toEqual([`(*) AND ${clause}`]);
   });
 });
 
@@ -648,7 +798,7 @@ describe('ia_search_items language filter', () => {
   });
 });
 
-describe('ia_search_items creator and language text in linear time', () => {
+describe('ia_search_items filter and sort text in linear time', () => {
   /** The smallest input timed; each larger one doubles it, up to 64× (320k). */
   const BASE_CHARS = 5_000;
   const MAX_CHARS = 320_000;
@@ -695,6 +845,8 @@ describe('ia_search_items creator and language text in linear time', () => {
 
   it.each([
     ['creator', 'words and dashes', (n: number) => fill('a-', n)],
+    ['creator', 'words and slashes', (n: number) => fill('a/', n)],
+    ['collection', 'words and slashes', (n: number) => fill('a/', n)],
     ['creator', 'one digit run', (n: number) => '1'.repeat(n)],
     ['creator', 'letters with combining marks', (n: number) => fill('á', n)],
     ['creator', 'one long line ending in a break', (n: number) => `${fill('§1 x', n - 2)}\ny`],
@@ -703,6 +855,13 @@ describe('ia_search_items creator and language text in linear time', () => {
     ['creator', 'line breaks and no letter, rejected', (n: number) => fill('-  \r\n', n)],
     ['language', 'one long line ending in a break', (n: number) => `${fill('§1 x', n - 2)}\ny`],
     ['language', 'punctuation only, rejected', (n: number) => '-'.repeat(n)],
+    ['sort', 'one long line ending in a break', (n: number) => `${fill('§1 x', n - 2)}\ny`],
+    ['sort', 'line breaks throughout', (n: number) => fill('a  \r\n', n)],
+    ['sort', 'one digit run with no direction', (n: number) => '1'.repeat(n)],
+    ['sort', 'one digit run and a direction', (n: number) => `${'1'.repeat(n - 5)} DESC`],
+    ['sort', 'a field and a whitespace run', (n: number) => `1${' '.repeat(n - 2)}x`],
+    ['sort', 'fields with no direction', (n: number) => fill('1,', n)],
+    ['sort', 'commas only', (n: number) => ','.repeat(n)],
   ])(
     'handles a %s of %s in linear time',
     async (field, _shape, build) => {
@@ -880,7 +1039,7 @@ describe('ia_search_items publicdate', () => {
 
     expect(solrQueries()).toEqual(['(tesla) AND date:[1950-01-01 TO 1959-12-31]']);
     expect(http.calls.map((c) => c.request.url)).toEqual([
-      'https://archive.org/advancedsearch.php?q=%28tesla%29+AND+date%3A%5B1950-01-01+TO+1959-12-31%5D&output=json&rows=50&page=1&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=mediatype&fl%5B%5D=date&fl%5B%5D=publicdate&fl%5B%5D=downloads&fl%5B%5D=collection&sort%5B%5D=downloads+desc&sort%5B%5D=identifier+asc',
+      'https://archive.org/advancedsearch.php?q=%28tesla%29+AND+date%3A%5B1950-01-01+TO+1959-12-31%5D&output=json&rows=50&page=1&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=mediatype&fl%5B%5D=date&fl%5B%5D=publicdate&fl%5B%5D=downloads&fl%5B%5D=avg_rating&fl%5B%5D=num_reviews&fl%5B%5D=collection&sort%5B%5D=downloads+desc&sort%5B%5D=identifier+asc',
     ]);
   });
 
@@ -905,6 +1064,92 @@ describe('ia_search_items publicdate', () => {
       z.toJSONSchema(iaSearchItems.output, { io: 'output' }),
     ]);
     expect(advertised).not.toMatch(/\bor\s+upload\b/);
+  });
+});
+
+describe('ia_search_items review ratings', () => {
+  /** Barton Hall, 1977-05-08: a 5 from one review sorts above 4.78 from 300 under avg_rating desc. */
+  const BARTON_HALL = [
+    {
+      identifier: 'gd1977-05-08.137571.mtx-2aud.dusborne.flac24',
+      mediatype: 'etree',
+      avg_rating: 5,
+      num_reviews: 1,
+    },
+    {
+      identifier: 'gd77-05-08.sbd.hicks.4982.sbeok.shnf',
+      mediatype: 'etree',
+      downloads: 2_000_000,
+      avg_rating: 4.78,
+      num_reviews: 300,
+    },
+  ];
+
+  it('requests avg_rating and num_reviews in the same fl[] list', async () => {
+    routeSearch(0);
+
+    await runToolContract(iaSearchItems, { query: 'tesla' });
+
+    const [call] = http.calls;
+    const fields = new URL(call?.request.url ?? '').searchParams.getAll('fl[]');
+    expect(fields).toContain('avg_rating');
+    expect(fields).toContain('num_reviews');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('returns each row rating and review count on both surfaces', async () => {
+    routeSearch(2, BARTON_HALL);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'date:1977-05-08',
+      collection: 'GratefulDead',
+      sort: 'avg_rating desc',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as { items: unknown[] }).items).toEqual(BARTON_HALL);
+    expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
+    expect(contentText(result)).toBe(
+      '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## gd1977-05-08.137571.mtx-2aud.dusborne.flac24\n**Identifier:** gd1977-05-08.137571.mtx-2aud.dusborne.flac24\n**Media Type:** etree\n**Average Rating:** 5\n**Reviews:** 1\n\n## gd77-05-08.sbd.hicks.4982.sbeok.shnf\n**Identifier:** gd77-05-08.sbd.hicks.4982.sbeok.shnf\n**Media Type:** etree\n**Downloads:** 2,000,000\n**Average Rating:** 4.78\n**Reviews:** 300\n',
+    );
+  });
+
+  it('returns and renders an avg_rating of 0 from one review', async () => {
+    routeSearch(1, [{ identifier: 'rre2017-06-15', avg_rating: 0, num_reviews: 1 }]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'identifier:rre2017-06-15' });
+
+    expect((result.structuredContent as { items: unknown[] }).items).toEqual([
+      { identifier: 'rre2017-06-15', avg_rating: 0, num_reviews: 1 },
+    ]);
+    expect(contentText(result)).toContain('**Average Rating:** 0\n**Reviews:** 1\n');
+  });
+
+  it.each([
+    ['neither field', {}],
+    ['a string, a null', { avg_rating: '4.78', num_reviews: null }],
+    ['a list, an object', { avg_rating: [4.78], num_reviews: { count: 300 } }],
+  ])('omits both rating fields from a row with %s, on both surfaces', async (_label, fields) => {
+    routeSearch(2, [{ identifier: 'unrated', downloads: 7, ...fields }, BARTON_HALL[1]]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'tesla' });
+
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as { items: unknown[] }).items).toEqual([
+      { identifier: 'unrated', downloads: 7 },
+      BARTON_HALL[1],
+    ]);
+    expect(contentText(result)).toContain(
+      '## unrated\n**Identifier:** unrated\n**Downloads:** 7\n\n## gd77-05-08',
+    );
+  });
+
+  it('describes both fields on the row and in the tool description', () => {
+    const row = iaSearchItems.output.shape.items.element.shape;
+    expect(row.avg_rating.description).toContain('0 to 5');
+    expect(row.num_reviews.description).toContain('reviews');
+    expect(iaSearchItems.description).toContain('average review ratings (avg_rating)');
+    expect(iaSearchItems.description).toContain('review counts (num_reviews)');
   });
 });
 
@@ -1498,6 +1743,27 @@ describe('ia_search_items Advanced Search error bodies', () => {
 
   it('leaves outages out of the declared search_unavailable recovery, which their own hint covers', () => {
     expect(hint('search_unavailable')).not.toMatch(/timeout|network error|5xx|down/);
+  });
+
+  it('sends identifier:"a/" as written and answers its [BACKEND_ERROR] with a recovery to remove the clause', async () => {
+    routeSearchWith(errorBody(UPSTREAM_ERRORS.backend));
+
+    const result = await runWithRetries({ query: 'identifier:"a/"' });
+
+    expect(solrQueries()).toEqual(['identifier:"a/"']);
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: expect.stringContaining(UPSTREAM_ERRORS.backend),
+        data: { reason: 'search_unavailable', recovery: { hint: hint('search_unavailable') } },
+      },
+    });
+    const recovery = hint('search_unavailable');
+    expect(recovery).toContain(
+      'A / in an identifier: or collection: value fails even quoted; no identifier holds one, so remove that clause.',
+    );
+    expect(contentText(result)).toContain(`Recovery: ${recovery}`);
+    expect(http.calls).toHaveLength(1);
   });
 
   it('names the in-word characters that reach [BACKEND_ERROR] and the quoting that clears them', () => {

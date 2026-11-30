@@ -5,6 +5,8 @@
 
 /** A single search result item from the Internet Archive. */
 export interface SearchResultItem {
+  /** Average review rating, 0 to 5; absent when the index holds none. */
+  avg_rating?: number;
   /** Collections the item belongs to, without `fav-` favorites lists. */
   collection?: string | string[];
   /** Creator or author name(s) — the first 10 when the record lists more. */
@@ -19,6 +21,8 @@ export interface SearchResultItem {
   identifier: string;
   /** Media type (texts, audio, movies, software, image, etc.). */
   mediatype?: string;
+  /** Reviews behind `avg_rating`; absent when the index holds none. */
+  num_reviews?: number;
   /** When the item became public on the Archive, ISO 8601 in UTC as Advanced Search returns it. */
   publicdate?: string | string[];
   /** Item title; a few records carry a list. */

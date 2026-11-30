@@ -78,17 +78,21 @@ const SEARCH_FIELDS = [
   'date',
   'publicdate',
   'downloads',
+  'avg_rating',
+  'num_reviews',
   'collection',
 ];
 
 /**
  * A string value as the text of a Solr phrase ("value"), which it cannot close early. A
- * backslash is escaped; a double quote is sent as a space, since Advanced Search answers an
+ * backslash and a `/` are escaped, since Advanced Search answers a bare `/` in a quoted
+ * `identifier` or `collection` value with `[BACKEND_ERROR]` (`creator:"AC\/DC"` matches what
+ * `creator:"AC/DC"` does); a double quote is sent as a space, since Advanced Search answers an
  * escaped one (`creator:"Flann O\"Brien"`) with `[BACKEND_ERROR]` and its analyzer splits
  * words at a quote anyway.
  */
 function solrEscape(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, ' ');
+  return value.replace(/[\\/]/g, '\\$&').replace(/"/g, ' ');
 }
 
 /** One word of a creator name: a run of letters (with their combining marks) or digits. */
@@ -248,6 +252,7 @@ export class ArchiveSearchService {
    * A caller cancellation or caller-side deadline propagates as the fetch threw it.
    * Each row's title, creator, mediatype, date, publicdate, and collection are read through
    * `stringOrList`: a value of any other shape, and a mediatype list, is left out of that row.
+   * Its downloads, avg_rating, and num_reviews are kept only when each is a number.
    */
   search(params: SearchParams, ctx: Context, deadline: CallDeadline): Promise<SearchResult> {
     const q = searchQuery(params, ctx);
@@ -300,6 +305,8 @@ export class ArchiveSearchService {
             ...(date !== undefined ? { date } : {}),
             ...(publicdate !== undefined ? { publicdate } : {}),
             ...(typeof d.downloads === 'number' ? { downloads: d.downloads } : {}),
+            ...(typeof d.avg_rating === 'number' ? { avg_rating: d.avg_rating } : {}),
+            ...(typeof d.num_reviews === 'number' ? { num_reviews: d.num_reviews } : {}),
             ...(collection ? { collection } : {}),
           };
         });

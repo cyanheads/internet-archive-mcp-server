@@ -1,5 +1,5 @@
 /**
- * @fileoverview Tool for searching the Internet Archive library (40M+ items).
+ * @fileoverview Tool for searching the Internet Archive library (125M+ items).
  * @module mcp-server/tools/definitions/ia-search-items
  */
 
@@ -50,10 +50,38 @@ const collectionIdentifier = (value: string): string => {
   return ref.kind === 'item' && ref.route === 'details' ? ref.identifier : value;
 };
 
+/** A sort key of one field, optionally followed by whitespace and asc or desc in any case. */
+const SORT_KEY = /^(\S+)(?:\s+(asc|desc))?$/i;
+
+/**
+ * `sort` as Advanced Search reads it, with the fields it named no direction for. Advanced Search
+ * honors desc only in lowercase after one space: it sorts `DESC`, `Desc`, a doubled space, and a
+ * field with no direction ascending, and answers a tab with `[UNSUPPORTED_SORT]`. Each
+ * comma-separated key is trimmed; a field and its direction are sent as `<field> asc` or
+ * `<field> desc`, and a lone field other than random as `<field> asc`, what Advanced Search
+ * does with it anyway. Any other key is sent as written.
+ */
+function normalizeSort(sort: string): { sort: string; undirected: string[] } {
+  const undirected: string[] = [];
+  const keys = sort.split(',').map((raw) => {
+    const key = raw.trim();
+    const [, field, direction] = SORT_KEY.exec(key) ?? [];
+    if (!field) return key;
+    if (direction) return `${field} ${direction.toLowerCase()}`;
+    if (field.toLowerCase() === 'random') return key;
+    undirected.push(field);
+    return `${field} asc`;
+  });
+  return { sort: keys.join(','), undirected };
+}
+
+/** Quoted values, comma-separated. */
+const quoted = (values: string[]): string => values.map((v) => `"${v}"`).join(', ');
+
 export const iaSearchItems = tool('ia_search_items', {
   title: 'Search Internet Archive Items',
   description:
-    'Search the Internet Archive library (40M+ items) using the Advanced Search (Solr) API. Filter by media type (texts, audio, movies, software, image, etc.), collection, creator, publication date range, and language. Sort by downloads (the default), date, title, or random. Supports pagination via page/rows. Returns identifiers, titles, creators (the first 10, with creator_count when a record lists more), media types, publication dates, upload dates (publicdate), download counts, collections (without fav- favorites lists), total_found, and current page/rows for pagination context. Use ia_get_item with a returned identifier to get full metadata and file manifests.',
+    'Search the Internet Archive library (125M+ items) using the Advanced Search (Solr) API. Filter by media type (texts, audio, movies, software, image, etc.), collection, creator, publication date range, and language. Sort by downloads (the default), date, title, or random. Supports pagination via page/rows. Returns identifiers, titles, creators (the first 10, with creator_count when a record lists more), media types, publication dates, upload dates (publicdate), download counts, average review ratings (avg_rating) and review counts (num_reviews), collections (without fav- favorites lists), total_found, and current page/rows for pagination context. Use ia_get_item with a returned identifier to get full metadata and file manifests.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -108,7 +136,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Sort order in Solr format: a sortable field followed by asc or desc, e.g. "downloads desc", "date asc", "publicdate desc", "titleSorter asc", or "random". Default: "downloads desc". Advanced Search has no relevance sort. Except under random, results tied under the sort are ordered by identifier, so consecutive pages neither repeat nor skip an item.',
+        'Sort order in Solr format: a sortable field followed by asc or desc, e.g. "downloads desc", "date asc", "publicdate desc", "titleSorter asc", or "random". The server reads asc or desc in any case after any whitespace and sends it lowercase; a field with no direction sorts ascending, with a notice. Default: "downloads desc". Advanced Search has no relevance sort. Except under random, results tied under the sort are ordered by identifier, so consecutive pages neither repeat nor skip an item.',
       ),
     rows: z
       .number()
@@ -177,6 +205,14 @@ export const iaSearchItems = tool('ia_search_items', {
                 'When the item became public on the Archive (its upload time), ISO 8601 in UTC as Advanced Search returns it, e.g. 2014-10-24T16:15:43Z; the value a publicdate sort orders by. Omitted when the record has none.',
               ),
             downloads: z.number().optional().describe('Total download count.'),
+            avg_rating: z
+              .number()
+              .optional()
+              .describe('Average review rating, 0 to 5; omitted when the item has no reviews.'),
+            num_reviews: z
+              .number()
+              .optional()
+              .describe('Number of reviews behind avg_rating; omitted when the item has none.'),
             collection: z
               .union([
                 z.string().describe('Single collection identifier.'),
@@ -212,7 +248,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Guidance when the page came back empty — nothing matched (naming every filter applied), or the requested page is past the last page of results — or when rows was capped, naming the rows and page that continue.',
+        'Guidance when the page came back empty — nothing matched (naming every filter applied), or the requested page is past the last page of results — when rows was capped, naming the rows and page that continue, and when a sort field had no direction and was sent ascending; when several apply, this one string holds them all.',
       ),
   },
 
@@ -276,7 +312,7 @@ export const iaSearchItems = tool('ia_search_items', {
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: "Advanced Search failed, rate-limited the request, returned an unreadable response, timed out, did not finish within the call's 55 s deadline (the request timeout when that is longer), or could not be reached (network error).",
       recovery:
-        'The search backend fails on a bare operator (AND, OR, NOT), an empty field prefix (title:), a doubled operator (AND AND), or &, %, /, !, or ; inside a word (AT&T, 100%, 1/2): quote such a phrase behind a field prefix (title:"AT&T") or replace the character with a space. A query with none of these hit a backend fault; try a simpler query.',
+        'The search backend fails on a bare operator (AND, OR, NOT), an empty field prefix (title:), a doubled operator (AND AND), or &, %, /, !, or ; inside a word (AT&T, 100%, 1/2): quote such a phrase behind a field prefix (title:"AT&T") or replace the character with a space. A / in an identifier: or collection: value fails even quoted; no identifier holds one, so remove that clause. A query with none of these hit a backend fault; try a simpler query.',
       thrownBy: 'service',
     },
   ],
@@ -319,6 +355,8 @@ export const iaSearchItems = tool('ia_search_items', {
     const language = input.language?.trim() || undefined;
     const dateFrom = input.date_from?.trim() || undefined;
     const dateTo = input.date_to?.trim() || undefined;
+    const requestedSort = input.sort?.trim();
+    const sort = requestedSort ? normalizeSort(requestedSort) : undefined;
     const result = await svc.search(
       {
         query: input.query,
@@ -328,7 +366,7 @@ export const iaSearchItems = tool('ia_search_items', {
         dateFrom,
         dateTo,
         language,
-        sort: input.sort?.trim() || undefined,
+        sort: sort?.sort,
         rows,
         page: input.page,
       },
@@ -342,6 +380,10 @@ export const iaSearchItems = tool('ia_search_items', {
       returned: result.items.length,
     });
 
+    // One notice per page: `enrich.notice` and `enrich.truncated` each replace the last.
+    const notices: string[] = [];
+    const capped =
+      result.items.length > 0 && rows < input.rows && result.totalFound > result.items.length;
     if (result.items.length === 0) {
       const applied = Object.entries({
         mediatype,
@@ -353,18 +395,31 @@ export const iaSearchItems = tool('ia_search_items', {
       })
         .filter((entry): entry is [string, string] => entry[1] !== undefined)
         .map(([field, value]) => `${field} "${value}"`);
-      ctx.enrich.notice(
+      notices.push(
         result.totalFound > 0
           ? `Page ${result.page} is past the last page of ${result.totalFound.toLocaleString('en-US')} results at ${result.rows} per page; request page ${Math.ceil(result.totalFound / result.rows)} or lower.`
           : `No items matched "${input.query}"${applied.length > 0 ? ` with ${applied.join(', ')}` : ''}. Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).`,
       );
-    } else if (rows < input.rows && result.totalFound > result.items.length) {
+    } else if (capped) {
       const total = result.totalFound;
+      notices.push(
+        `rows ${input.rows} is above the cap of ${ROWS_CAP} per call, so this page holds results 1–${result.items.length} of ${total.toLocaleString('en-US')}. Request rows: ${ROWS_CAP}, page: 2 for results ${ROWS_CAP + 1}–${Math.min(2 * ROWS_CAP, total)}.`,
+      );
+    }
+    const undirected = sort?.undirected ?? [];
+    if (undirected.length > 0) {
+      notices.push(
+        `sort gives no direction for ${quoted(undirected)}, so ${undirected.length === 1 ? 'it was' : 'they were'} sent as ${quoted(undirected.map((field) => `${field} asc`))}, ascending; add desc for descending, e.g. "${undirected[0]} desc".`,
+      );
+    }
+    if (capped) {
       ctx.enrich.truncated({
         shown: result.items.length,
         cap: ROWS_CAP,
-        guidance: `rows ${input.rows} is above the cap of ${ROWS_CAP} per call, so this page holds results 1–${result.items.length} of ${total.toLocaleString('en-US')}. Request rows: ${ROWS_CAP}, page: 2 for results ${ROWS_CAP + 1}–${Math.min(2 * ROWS_CAP, total)}.`,
+        guidance: notices.join(' '),
       });
+    } else if (notices.length > 0) {
+      ctx.enrich.notice(notices.join(' '));
     }
 
     return {
@@ -394,6 +449,9 @@ export const iaSearchItems = tool('ia_search_items', {
       if (item.date) pushLabelledField(lines, 'Date', item.date);
       if (item.publicdate) pushLabelledField(lines, 'Public Date', item.publicdate);
       if (item.downloads != null) lines.push(`**Downloads:** ${item.downloads.toLocaleString()}`);
+      // As written, not toLocaleString(), which rounds to three decimals.
+      if (item.avg_rating != null) lines.push(`**Average Rating:** ${item.avg_rating}`);
+      if (item.num_reviews != null) lines.push(`**Reviews:** ${item.num_reviews.toLocaleString()}`);
       if (item.collection) pushLabelledField(lines, 'Collection', item.collection);
       // A list of two or more values already ends with the blank line between items.
       if (lines.at(-1) !== '') lines.push('');
