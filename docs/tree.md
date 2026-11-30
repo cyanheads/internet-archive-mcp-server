@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-11-22 12:16:27
+Generated on: 2026-11-30 05:23:34
 
 ```text
 internet-archive-mcp-server/
@@ -168,7 +168,6 @@ internet-archive-mcp-server/
 │   │   ├── archive-metadata/
 │   │   │   ├── archive-metadata-service.ts
 │   │   │   ├── item-reference.ts
-│   │   │   ├── phrase-matcher.ts
 │   │   │   ├── read-text-page.ts
 │   │   │   └── types.ts
 │   │   ├── archive-search/
@@ -184,6 +183,7 @@ internet-archive-mcp-server/
 │   │   ├── call-deadline.ts
 │   │   ├── html-entities.ts
 │   │   ├── html-text.ts
+│   │   ├── phrase-matcher.ts
 │   │   ├── string-or-list.ts
 │   │   └── upstream-errors.ts
 │   └── index.ts
