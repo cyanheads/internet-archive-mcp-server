@@ -464,12 +464,20 @@ describe('WaybackService exact collapsed continuation', () => {
     'CDX raw continuation can omit captures at page boundaries. Restarting without resume_key pages an exact URL through server resume keys, which omit none on a stable index.';
 
   it.each([
-    ['a domain wildcard', { url: '*.example.com' }, WILDCARD_NOTICE],
-    ['a prefix', { url: 'example.com/*' }, WILDCARD_NOTICE],
-    ['a prefix under digest', { url: 'example.com/*', collapse: 'digest' }, WILDCARD_NOTICE],
-    ['a prefix under urlkey', { url: 'example.com/*', collapse: 'urlkey' }, WILDCARD_NOTICE],
-    ['a raw CDX key on an exact URL', { resumeKey: RESUME_KEY }, LEGACY_NOTICE],
-  ])('pages %s by CDX’s own key with its notice', async (_label, options, notice) => {
+    ['a domain wildcard', { url: '*.example.com', resumeKey: RESUME_KEY }, WILDCARD_NOTICE],
+    ['a prefix', { url: 'example.com/*', resumeKey: RESUME_KEY }, WILDCARD_NOTICE],
+    [
+      'a prefix under digest',
+      { url: 'example.com/*', collapse: 'digest', resumeKey: RESUME_KEY },
+      WILDCARD_NOTICE,
+    ],
+    [
+      'a prefix under urlkey',
+      { url: 'example.com/*', collapse: 'urlkey', resumeKey: RESUME_KEY },
+      WILDCARD_NOTICE,
+    ],
+    ['an exact URL', { resumeKey: RESUME_KEY }, LEGACY_NOTICE],
+  ])('pages %s from a raw CDX key with its notice', async (_label, options, notice) => {
     fetchWithTimeout.mockResolvedValueOnce(
       cdxResponse([CDX_HEADER, capture('20000101000000'), [], [RESUME_KEY]]),
     );
@@ -499,6 +507,68 @@ describe('WaybackService exact collapsed continuation', () => {
     );
 
     expect(result).toEqual({ records: [expect.objectContaining({ timestamp: '20000101000000' })] });
+  });
+
+  it('continues a wildcard url from a CDX key it did not issue with the parameters as sent, binding none', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      cdxResponse([CDX_HEADER, capture('20000101000000'), [], ['NEXT_RAW_KEY']]),
+    );
+
+    const result = await buildService().fetchHistory(
+      {
+        url: 'example.com/*',
+        collapse: 'urlkey',
+        from: '2015',
+        statusFilter: '404',
+        limit: 1,
+        resumeKey: RESUME_KEY,
+      },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+
+    expect(result).toEqual({
+      records: [expect.objectContaining({ timestamp: '20000101000000' })],
+      resumeKey: 'NEXT_RAW_KEY',
+      notice: WILDCARD_NOTICE,
+    });
+    expect(Object.fromEntries(requestedUrl(0).searchParams)).toMatchObject({
+      url: 'example.com/*',
+      collapse: 'urlkey',
+      from: '2015',
+      filter: 'statuscode:404',
+      limit: '1',
+      resumeKey: RESUME_KEY,
+    });
+    expect(requestedUrl(0).searchParams.has('to')).toBe(false);
+  });
+
+  it('continues an exact-URL cursor stored without a mimetype filter, sending the status filter alone', async () => {
+    const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+    const key = `ia-history-v1/${crypto.randomUUID()}`;
+    await ctx.state.set(key, {
+      url: 'example.com',
+      collapse: 'timestamp:8',
+      from: '2015',
+      statusFilter: '200',
+      nextTimestamp: '20150601000000',
+    });
+    fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20150601000000')]));
+
+    const result = await buildService().fetchHistory(
+      { url: 'example.com', limit: 5, resumeKey: key },
+      ctx,
+    );
+
+    expect(result).toEqual({
+      records: [expect.objectContaining({ timestamp: '20150601000000' })],
+      complete: true,
+    });
+    expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:200']);
+    expect(Object.fromEntries(requestedUrl(0).searchParams)).toMatchObject({
+      from: '20150601000000',
+      collapse: 'timestamp:8',
+      limit: '6',
+    });
   });
 
   it('expires tenant-scoped cursors after one hour through the real serialized store', async () => {
@@ -568,9 +638,19 @@ describe('WaybackService exact collapsed continuation', () => {
     ]).toEqual(['2', '1']);
   });
 
-  it.each(['url', 'collapse', 'from', 'to', 'statusFilter'] as const)(
-    'rejects explicit conflicting %s without another HTTP request',
-    async (field) => {
+  /** Each field a server cursor binds, and the ia_find_snapshots input a conflict names. */
+  const BOUND_FIELDS = [
+    ['url', 'url'],
+    ['collapse', 'collapse'],
+    ['from', 'from'],
+    ['to', 'to'],
+    ['statusFilter', 'status_filter'],
+    ['mimetypeFilter', 'mimetype_filter'],
+  ] as const;
+
+  it.each(BOUND_FIELDS)(
+    'rejects explicit conflicting %s, naming %s, without another HTTP request',
+    async (field, name) => {
       const ctx = createMockContext({ errors: iaFindSnapshots.errors });
       const svc = buildService();
       fetchWithTimeout.mockResolvedValueOnce(
@@ -584,7 +664,11 @@ describe('WaybackService exact collapsed continuation', () => {
         ),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.ValidationError,
-        data: { reason: 'resume_key_conflict' },
+        message: `resume_key conflicts with ${name}.`,
+        data: {
+          reason: 'resume_key_conflict',
+          recovery: { hint: declaredRecovery(iaFindSnapshots.errors, 'resume_key_conflict') },
+        },
       });
       expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
     },
@@ -632,6 +716,228 @@ describe('WaybackService exact collapsed continuation', () => {
       limit: '6',
     });
     expect(requestedUrl(1).searchParams.has('resumeKey')).toBe(false);
+  });
+
+  describe('a mimetype filter (#81)', () => {
+    it.each([
+      ['application/pdf', 'mimetype:(?i)application/pdf(?:$|;)'],
+      ['image/svg+xml', 'mimetype:(?i)image/svg\\+xml(?:$|;)'],
+      ['application/vnd.ms-excel', 'mimetype:(?i)application/vnd\\.ms-excel(?:$|;)'],
+      ['unk', 'mimetype:(?i)unk(?:$|;)'],
+      ['x-a^b$c/d', 'mimetype:(?i)x-a\\^b\\$c/d(?:$|;)'],
+    ])('sends %s beside the status filter as a second filter: %s', async (mimetype, sent) => {
+      fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20000101000000')]));
+
+      await buildService().fetchHistory(
+        { url: 'example.com', statusFilter: '200', mimetypeFilter: mimetype, limit: 5 },
+        createMockContext({ errors: iaFindSnapshots.errors }),
+      );
+
+      expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:200', sent]);
+    });
+
+    it('percent-encodes the escaped media type, its + included, and sends no status filter it was not given', async () => {
+      fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20000101000000')]));
+
+      await buildService().fetchHistory(
+        { url: 'example.com/*', mimetypeFilter: 'image/svg+xml', limit: 5 },
+        createMockContext({ errors: iaFindSnapshots.errors }),
+      );
+
+      const sent = fetchWithTimeout.mock.calls[0]?.[0] as string;
+      expect(sent).toContain(
+        'filter=mimetype%3A%28%3Fi%29image%2Fsvg%5C%2Bxml%28%3F%3A%24%7C%3B%29',
+      );
+      expect(requestedUrl(0).searchParams.getAll('filter')).toEqual([
+        'mimetype:(?i)image/svg\\+xml(?:$|;)',
+      ]);
+    });
+
+    it('binds the filter in an exact-URL cursor and sends it again on resume_key alone', async () => {
+      const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+      const svc = buildService();
+      fetchWithTimeout.mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, capture('20000101000000'), capture('20000201000000')]),
+      );
+      const first = await svc.fetchHistory(
+        { url: 'example.com', mimetypeFilter: 'application/pdf', limit: 1 },
+        ctx,
+      );
+      expect(await ctx.state.get(first.resumeKey!)).toEqual({
+        url: 'example.com',
+        collapse: 'timestamp:8',
+        mimetypeFilter: 'application/pdf',
+        nextTimestamp: '20000201000000',
+      });
+
+      fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20000201000000')]));
+      const next = await svc.fetchHistory(
+        { url: 'example.com', mimetypeFilter: 'application/pdf', resumeKey: first.resumeKey },
+        ctx,
+      );
+
+      expect(next.records.map((r) => r.timestamp)).toEqual(['20000201000000']);
+      expect(requestedUrl(1).searchParams.getAll('filter')).toEqual([
+        'mimetype:(?i)application/pdf(?:$|;)',
+      ]);
+    });
+  });
+
+  describe('a wildcard url through a server cursor (#81)', () => {
+    /** A first page's query that sets every field a cursor binds. */
+    const QUERY = {
+      url: 'example.com/*',
+      collapse: 'urlkey',
+      from: '2015',
+      to: '2016',
+      statusFilter: '200',
+      mimetypeFilter: 'application/pdf',
+    } as const;
+
+    /** What every page of `QUERY` asks CDX for, page size and key aside. */
+    const SENT = {
+      url: 'example.com/*',
+      collapse: 'urlkey',
+      from: '2015',
+      to: '2016',
+    };
+    const SENT_FILTERS = ['statuscode:200', 'mimetype:(?i)application/pdf(?:$|;)'];
+
+    it('stores the query beside CDX’s key, so resume_key alone continues the same listing to its end', async () => {
+      const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+      const svc = buildService();
+      fetchWithTimeout
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20150101000000'), [], ['RAW_1']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20150201000000'), [], ['RAW_2']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20150301000000')]));
+
+      const first = await svc.fetchHistory({ ...QUERY, limit: 1 }, ctx);
+      expect(first).toEqual({
+        records: [expect.objectContaining({ timestamp: '20150101000000' })],
+        resumeKey: expect.stringMatching(/^ia-history-v1\/[0-9a-f-]{36}$/),
+        notice: WILDCARD_NOTICE,
+      });
+      expect(await ctx.state.get(first.resumeKey!)).toEqual({
+        ...QUERY,
+        cdxResumeKey: 'RAW_1',
+      });
+
+      const second = await svc.fetchHistory(
+        { url: 'example.com/*', limit: 2, resumeKey: first.resumeKey },
+        ctx,
+      );
+      expect(second.resumeKey).toMatch(/^ia-history-v1\//);
+      expect(second.resumeKey).not.toBe(first.resumeKey);
+      expect(second.notice).toBe(WILDCARD_NOTICE);
+      expect(await ctx.state.get(second.resumeKey!)).toEqual({
+        ...QUERY,
+        cdxResumeKey: 'RAW_2',
+      });
+
+      const last = await svc.fetchHistory({ ...QUERY, resumeKey: second.resumeKey }, ctx);
+      expect(last).toEqual({
+        records: [expect.objectContaining({ timestamp: '20150301000000' })],
+        notice: WILDCARD_NOTICE,
+      });
+
+      expect([0, 1, 2].map((n) => requestedUrl(n).searchParams.getAll('filter'))).toEqual([
+        SENT_FILTERS,
+        SENT_FILTERS,
+        SENT_FILTERS,
+      ]);
+      expect([0, 1, 2].map((n) => Object.fromEntries(requestedUrl(n).searchParams))).toEqual([
+        expect.objectContaining({ ...SENT, limit: '1' }),
+        expect.objectContaining({ ...SENT, limit: '2', resumeKey: 'RAW_1' }),
+        expect.objectContaining({ ...SENT, limit: '100', resumeKey: 'RAW_2' }),
+      ]);
+      expect(requestedUrl(0).searchParams.has('resumeKey')).toBe(false);
+    });
+
+    it('stores the collapse it applied when none was sent, and continues under it', async () => {
+      const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+      const svc = buildService();
+      fetchWithTimeout
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20150101000000'), [], ['RAW_1']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20150201000000')]));
+
+      const first = await svc.fetchHistory({ url: '*.example.com', limit: 1 }, ctx);
+      expect(await ctx.state.get(first.resumeKey!)).toEqual({
+        url: '*.example.com',
+        collapse: 'timestamp:8',
+        cdxResumeKey: 'RAW_1',
+      });
+      await svc.fetchHistory(
+        { url: '*.example.com', collapse: 'timestamp:8', resumeKey: first.resumeKey },
+        ctx,
+      );
+
+      expect(Object.fromEntries(requestedUrl(1).searchParams)).toMatchObject({
+        collapse: 'timestamp:8',
+        resumeKey: 'RAW_1',
+      });
+      expect(requestedUrl(1).searchParams.has('filter')).toBe(false);
+    });
+
+    it.each(BOUND_FIELDS)(
+      'rejects a conflicting %s, naming %s, without another HTTP request',
+      async (field, name) => {
+        const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+        const svc = buildService();
+        fetchWithTimeout.mockResolvedValueOnce(
+          cdxResponse([CDX_HEADER, capture('20150101000000'), [], ['RAW_1']]),
+        );
+        const first = await svc.fetchHistory({ ...QUERY, limit: 1 }, ctx);
+
+        await expect(
+          svc.fetchHistory(
+            { url: 'example.com/*', resumeKey: first.resumeKey, [field]: 'conflict' },
+            ctx,
+          ),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          message: `resume_key conflicts with ${name}.`,
+          data: { reason: 'resume_key_conflict' },
+        });
+        expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('returns CDX’s key with the fields to send beside it when the cursor cannot be stored, in one request', async () => {
+      const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+      vi.spyOn(ctx.state, 'set').mockRejectedValue(
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'store unavailable'),
+      );
+      fetchWithTimeout.mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, capture('20150101000000'), [], ['RAW_1']]),
+      );
+
+      const result = await buildService().fetchHistory({ ...QUERY, limit: 1 }, ctx);
+
+      expect(result).toEqual({
+        records: [expect.objectContaining({ timestamp: '20150101000000' })],
+        resumeKey: 'RAW_1',
+        notice: `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and collapse "urlkey", from "2015", to "2016", status_filter "200", mimetype_filter "application/pdf". ${WILDCARD_NOTICE}`,
+      });
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+      expect(requestedUrl(0).searchParams.get('limit')).toBe('1');
+    });
+
+    it('does not degrade a cancellation during the cursor write to a success carrying CDX’s key', async () => {
+      const controller = new AbortController();
+      const ctx = createMockContext({ signal: controller.signal });
+      vi.spyOn(ctx.state, 'set').mockImplementation(async () => {
+        controller.abort();
+        throw new McpError(JsonRpcErrorCode.InternalError, 'storage interrupted');
+      });
+      fetchWithTimeout.mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, capture('20150101000000'), [], ['RAW_1']]),
+      );
+
+      await expect(
+        buildService().fetchHistory({ url: 'example.com/*', limit: 1 }, ctx),
+      ).rejects.toMatchObject({ name: 'AbortError' });
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe('a digest cursor (#69)', () => {
@@ -834,7 +1140,11 @@ describe('WaybackService exact collapsed continuation', () => {
 
       expect(result.records.map((r) => r.digest)).toEqual(['L', 'M']);
       expect(result.resumeKey).toBe(RESUME_KEY);
-      expect(result.notice).toBe(`History cursor storage is unavailable. ${LEGACY_NOTICE}`);
+      // The cursor's query, original from included, and not the seek bound sent to CDX.
+      expect(result.notice).toBe(
+        `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and collapse "digest", from "2015". ${LEGACY_NOTICE}`,
+      );
+      expect(requestedUrl(1).searchParams.get('from')).toBe(SECOND);
       expect([
         requestedUrl(0).searchParams.get('limit'),
         requestedUrl(1).searchParams.get('limit'),

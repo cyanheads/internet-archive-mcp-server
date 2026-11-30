@@ -8,6 +8,7 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdown, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
+import { compilePhrase, findPhrase } from '@/services/phrase-matcher.js';
 import type { ArchivedRedirect, PageLink, RedirectDeadEnd } from '@/services/wayback/types.js';
 import { captureOf, readCaptureTarget } from '@/services/wayback/wayback-capture-url.js';
 import {
@@ -113,7 +114,7 @@ function linksOnPage(
 export const iaGetSnapshot = tool('ia_get_snapshot', {
   title: 'Get Wayback Machine Snapshot Content',
   description:
-    'Fetch the archived content of a URL at a specific Wayback Machine timestamp, or of the capture a Wayback capture URL such as a replay_url names. Resolves to the nearest available capture when the exact timestamp has no snapshot. Returns the capture as text — an HTML page as readable plain text in lines, its markup stripped and its table cells separated by tabs, another text type (plain text, JSON, XML, JavaScript) as stored — and the replay URL of the capture Wayback served, for browser access. With include_links, it also returns the links on the page as text and URL, so a linked page can be read next. A capture of a PDF, image, or other non-text file fails as non_text_capture. Long text comes one page at a time: has_more and total_chars say what remains, and char_offset reads further — pass it with the url and timestamp the notice names, so every page comes from the same capture; after an archived redirect that url differs from the one sent. Use ia_find_snapshots first to discover valid timestamps for a URL.',
+    'Fetch the archived content of a URL at a specific Wayback Machine timestamp, or of the capture a Wayback capture URL such as a replay_url names. Resolves to the nearest available capture when the exact timestamp has no snapshot. Returns the capture as text — an HTML page as readable plain text in lines, its markup stripped and its table cells separated by tabs, another text type (plain text, JSON, XML, JavaScript) as stored — and the replay URL of the capture Wayback served, for browser access. With include_links, it also returns the links on the page as text and URL, so a linked page can be read next. A capture of a PDF, image, or other non-text file fails as non_text_capture. Long text comes one page at a time: has_more and total_chars say what remains, and char_offset reads further — pass it with the url and timestamp the notice names, so every page comes from the same capture; after an archived redirect that url differs from the one sent. To jump to a passage, pass find with a phrase: the page starts at its first match at or after char_offset, and match_offset reports where; the char_offset the next-page notice names, passed with the same find, searches on from the end of that page. Use ia_find_snapshots first to discover valid timestamps for a URL.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -135,7 +136,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .min(0)
       .default(0)
       .describe(
-        "Character offset (UTF-16 code units) into the capture's text where this page starts. For the next page, pass the previous char_offset plus max_chars with the url and timestamp the previous page's notice names, so the page comes from the same capture; after an archived redirect that url differs from the one sent. An offset at or past total_chars returns empty text.",
+        "Character offset (UTF-16 code units) into the capture's text where this page starts; with find, where the search starts. For the next page, pass the previous char_offset plus max_chars with the url and timestamp the previous page's notice names, so the page comes from the same capture; after an archived redirect that url differs from the one sent. An offset at or past total_chars returns empty text.",
       ),
     max_chars: z
       .number()
@@ -151,6 +152,14 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .describe(
         "Also return the page's links: links holds each http(s) link target whose first occurrence starts in this page of text, as { text, url }, and total_links counts the links in the capture's whole text. It adds no request. Keep it set for the next page, as the next-page notice does, so a read that follows has_more lists each link once.",
       ),
+    find: z
+      .string()
+      .max(500)
+      .trim()
+      .optional()
+      .describe(
+        "A literal phrase of at most 500 characters to find in the capture's text; the page then starts at its first match at or after char_offset. Letters match regardless of case, one character to one (ß never matches ss); a whitespace run in the phrase matches any whitespace run in the text, line breaks and tabs included; every other character matches itself. It adds no request. Blank is omitted.",
+      ),
   }),
 
   output: z.object({
@@ -159,7 +168,17 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .describe(
         "One page of the capture's text: up to max_chars characters from char_offset. An HTML page is reduced to readable plain text in lines: scripts, styles, comments, and tags removed and character references decoded; each block element (paragraph, heading, list item, table row) and <br> starts a new line; the cells of a table row are separated by tabs, empty cells included; the tags of text-level elements (a, b, i, span, sup, …) add no space, so text the page writes without a space has none, though a link and the element beside it keep one space between two words outside CJK text; <pre> text keeps its spacing and line breaks, and elsewhere a whitespace run reads as one space and blank lines collapse to one. Left out are a <template>'s content, unless it declares a shadow root, and the content of an inline element (span, a, sup, …) the page hides with its own hidden attribute or inline display:none style; content hidden by a class, a stylesheet, or a hidden block element stays. Another text type (plain text, JSON, XML, JavaScript) is the body as archived, line breaks and markup kept. Taken from at most the first 4 MiB of the capture; a notice says so when it is longer.",
       ),
-    char_offset: z.number().describe('Character offset (UTF-16 code units) this page starts at.'),
+    char_offset: z
+      .number()
+      .describe(
+        'Character offset (UTF-16 code units) this page starts at: with find, where its first match begins (equal to match_offset), or where the search started when nothing matched.',
+      ),
+    match_offset: z
+      .number()
+      .optional()
+      .describe(
+        'With find, the character offset (UTF-16 code units) where its first match begins, equal to char_offset. Omitted when find matched nothing or was not given.',
+      ),
     max_chars: z
       .number()
       .describe(
@@ -209,7 +228,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       )
       .optional()
       .describe(
-        "Set when include_links is true: the links whose first occurrence starts in this page of text, in document order. Each http(s) target is listed once, with the first non-empty text it is linked by; the page's own URL is left out, and so is a link inside content the text leaves out (a template or a hidden inline element). The last page also takes the links at the very end of the text, so the pages of a read that follows has_more list each link once. Empty for a capture that is not HTML.",
+        "Set when include_links is true: the links whose first occurrence starts in this page of text, in document order. Each http(s) target is listed once, with the first non-empty text it is linked by; the page's own URL is left out, and so is a link inside content the text leaves out (a template or a hidden inline element). The last page also takes the links at the very end of the text, so the pages of a read that follows has_more list each link once. Empty for a capture that is not HTML, and when find matched nothing.",
       ),
     total_links: z
       .number()
@@ -224,7 +243,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .string()
       .optional()
       .describe(
-        "Set when the replay passed through an archived redirect (a capture of the site's own 3xx) — the capture requested is one, or Wayback first redirected the requested timestamp to a nearest capture that is one — naming each archived redirect's capture timestamp, HTTP status, and target, the text then coming from the capture Wayback served for the last target; when the capture is longer than the 4 MiB read limit (the text comes from its first bytes only); when max_chars is above the server maximum; or when more text follows this page — naming the url, char_offset, and timestamp that read the next one, and include_links when this call set it.",
+        "Set when the replay passed through an archived redirect (a capture of the site's own 3xx) — the capture requested is one, or Wayback first redirected the requested timestamp to a nearest capture that is one — naming each archived redirect's capture timestamp, HTTP status, and target, the text then coming from the capture Wayback served for the last target; when the capture is longer than the 4 MiB read limit (the text comes from its first bytes only); when max_chars is above the server maximum; when more text follows this page — naming the url, char_offset, and timestamp that read the next one, and include_links when this call set it; or when find matched nothing from char_offset to the end of the capture's text — naming the url and timestamp of the capture searched, and, for a capture cut at the 4 MiB read limit, that the search covered only its first bytes.",
       ),
   },
 
@@ -286,6 +305,8 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       throw ctx.fail('ambiguous_timestamp', target.message, ctx.recoveryFor('ambiguous_timestamp'));
     }
     const { url, timestamp } = target;
+    // The matcher's own test, not the schema's String#trim (which keeps U+0085): only White_Space is blank.
+    const phrase = input.find === undefined ? undefined : compilePhrase(input.find);
 
     // When the caller passes a full 14-digit timestamp (returned by ia_find_snapshots),
     // the Wayback Availability API can spuriously return {} for that exact timestamp —
@@ -317,8 +338,13 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       const ceiling = getServerConfig().maxSnapshotChars;
       const maxChars = Math.min(input.max_chars ?? ceiling, ceiling);
       const totalChars = content.text.length;
-      const nextOffset = input.char_offset + maxChars;
-      const hasMore = nextOffset < totalChars;
+      // With find, the page starts at the first match; a miss is an empty page with nothing after it.
+      const matchOffset =
+        phrase === undefined ? undefined : findPhrase(content.text, phrase, input.char_offset);
+      const missed = phrase !== undefined && matchOffset === undefined;
+      const charOffset = matchOffset ?? input.char_offset;
+      const nextOffset = charOffset + maxChars;
+      const hasMore = !missed && nextOffset < totalChars;
 
       const notices: string[] = [];
       if (content.redirects) {
@@ -338,19 +364,29 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
           `max_chars ${input.max_chars.toLocaleString('en-US')} is above this server's maximum of ${max} characters per call, so this page holds up to ${max}.`,
         );
       }
+      // The url that reads this capture again: the URL looked up — after an archived redirect, the
+      // original URL of the capture served, so the next page is one request to that capture —
+      // never the caller's capture URL, whose own timestamp could differ from the one served.
+      // When that URL is itself a Wayback capture URL (a capture of one), it would read at its
+      // own timestamp, so the capture served is named instead. As a code span, so it reads back
+      // exactly from either surface.
+      const lookedUp = (content.redirects && captureOf(content.replayUrl)?.original) ?? url;
+      const sameCapture = code(captureOf(lookedUp) ? content.replayUrl : lookedUp);
       if (hasMore) {
-        // Names the URL looked up — after an archived redirect, the original URL of the capture
-        // served, so the next page is one request to that capture — never the caller's capture
-        // URL, whose own timestamp could differ from the one served. When that URL is itself a
-        // Wayback capture URL (a capture of one), it would read at its own timestamp, so the
-        // capture served is named instead. As a code span, so it reads back exactly from either
-        // surface.
-        const lookedUp = (content.redirects && captureOf(content.replayUrl)?.original) ?? url;
-        const nextUrl = captureOf(lookedUp) ? content.replayUrl : lookedUp;
         notices.push(
-          `More text follows: call ia_get_snapshot again with url ${code(nextUrl)}, timestamp ${resolvedTimestamp} (resolved_timestamp), ${input.include_links ? `char_offset ${nextOffset}, and include_links true` : `and char_offset ${nextOffset}`} for the next page.`,
+          `More text follows: call ia_get_snapshot again with url ${sameCapture}, timestamp ${resolvedTimestamp} (resolved_timestamp), ${input.include_links ? `char_offset ${nextOffset}, and include_links true` : `and char_offset ${nextOffset}`} for the next page.`,
         );
       }
+      if (missed) {
+        const cut =
+          content.truncatedAtBytes === undefined
+            ? ''
+            : ` The search covered only the text of the page's first ${content.truncatedAtBytes.toLocaleString('en-US')} bytes; the phrase may still appear past them.`;
+        notices.push(
+          `No match for find in the capture of ${sameCapture} at ${resolvedTimestamp} (resolved_timestamp) from char_offset ${input.char_offset} to the end of its text.${cut}`,
+        );
+      }
+      // One string: a later ctx.enrich.notice() call replaces an earlier one.
       if (notices.length) ctx.enrich.notice(notices.join(' '));
       ctx.log.info('Snapshot content fetched', {
         url,
@@ -360,16 +396,17 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       });
 
       return {
-        text: content.text.slice(input.char_offset, nextOffset),
+        text: missed ? '' : content.text.slice(charOffset, nextOffset),
         replay_url: content.replayUrl,
         resolved_timestamp: resolvedTimestamp,
         resolved_status: content.status,
-        char_offset: input.char_offset,
+        char_offset: charOffset,
+        ...(matchOffset !== undefined && { match_offset: matchOffset }),
         max_chars: maxChars,
         has_more: hasMore,
         total_chars: totalChars,
         ...(content.links && {
-          links: linksOnPage(content.links, input.char_offset, nextOffset, totalChars),
+          links: missed ? [] : linksOnPage(content.links, charOffset, nextOffset, totalChars),
           total_links: content.links.length,
         }),
       };
@@ -450,10 +487,12 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
 
   format: (result) => {
     const count = (n: number) => n.toLocaleString('en-US');
+    const matchOffset =
+      result.match_offset === undefined ? '' : ` | **Match Offset:** ${count(result.match_offset)}`;
     const lines: string[] = [
       `**Replay URL:** ${markdownLink(result.replay_url, result.replay_url)}`,
       `**Resolved Timestamp:** ${escapeMarkdownInline(result.resolved_timestamp)} | **Status:** ${escapeMarkdownInline(result.resolved_status)}`,
-      `**Offset:** ${count(result.char_offset)} | **Max Chars:** ${count(result.max_chars)} | **Total Chars:** ${count(result.total_chars)}${result.has_more ? ` — more follows (next offset: ${count(result.char_offset + result.max_chars)})` : ' — end of text'}`,
+      `**Offset:** ${count(result.char_offset)} | **Max Chars:** ${count(result.max_chars)} | **Total Chars:** ${count(result.total_chars)}${result.has_more ? ` — more follows (next offset: ${count(result.char_offset + result.max_chars)})` : ' — end of text'}${matchOffset}`,
       '',
       '---',
       '',

@@ -1,11 +1,11 @@
 /**
- * @fileoverview Literal phrase matching for `ia_get_text`'s `find`. Letters compare under Unicode
- * simple case folding, one code point to one, so every offset stays an offset in the file's own
- * text; a White_Space run in the phrase matches any run of one or more White_Space characters in the
- * text; every other character matches itself. Text streams through a Knuth–Morris–Pratt matcher
- * over those tokens, whose time is linear in the text for any phrase and whose state is
- * proportional to the phrase. No regular expression is built from the phrase.
- * @module services/archive-metadata/phrase-matcher
+ * @fileoverview Literal phrase matching for `find` on `ia_get_text` and `ia_get_snapshot`. Letters
+ * compare under Unicode simple case folding, one code point to one, so every offset stays an
+ * offset in the text searched; a White_Space run in the phrase matches any run of one or more
+ * White_Space characters in the text; every other character matches itself. Text streams through
+ * a Knuth–Morris–Pratt matcher over those tokens, whose time is linear in the text for any phrase
+ * and whose state is proportional to the phrase. No regular expression is built from the phrase.
+ * @module services/phrase-matcher
  */
 
 /** The token a White_Space run becomes, in the phrase and in the text. */
@@ -183,4 +183,21 @@ export class PhraseMatcher {
   private slot(i: number): number {
     return (this.fed - this.matched + i) % this.phrase.tokens.length;
   }
+}
+
+/**
+ * The UTF-16 offset where the first match of `phrase` in `text` at or after `from` begins, or
+ * `undefined` when none does, `from` at or past the end of `text` included. The code points of
+ * `text` from `from` on stream through a `PhraseMatcher`, so a match beginning before `from` is
+ * never seen and time is linear in the text searched.
+ */
+export function findPhrase(text: string, phrase: Phrase, from: number): number | undefined {
+  const matcher = new PhraseMatcher(phrase);
+  for (let offset = from; offset < text.length; ) {
+    const cp = text.codePointAt(offset) as number;
+    // Byte offsets are for re-reading a download; nothing reads them from a held string.
+    if (matcher.push(cp, offset, 0)) return matcher.offsetOf(0);
+    offset += cp > 0xffff ? 2 : 1;
+  }
+  return undefined;
 }

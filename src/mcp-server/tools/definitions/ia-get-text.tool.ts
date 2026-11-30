@@ -12,8 +12,8 @@ import {
   type TextFileSummary,
 } from '@/services/archive-metadata/archive-metadata-service.js';
 import { requireItemReference } from '@/services/archive-metadata/item-reference.js';
-import { compilePhrase } from '@/services/archive-metadata/phrase-matcher.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
+import { compilePhrase } from '@/services/phrase-matcher.js';
 
 /** Quoted values as an "or" list: `"a"`, `"a" or "b"`, `"a", "b", or "c"`. */
 const orList = (values: string[]): string => {

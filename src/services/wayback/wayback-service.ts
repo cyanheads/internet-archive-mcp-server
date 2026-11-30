@@ -44,6 +44,8 @@ export interface FetchHistoryParams {
   collapse?: string | undefined;
   from?: string | undefined;
   limit?: number | undefined;
+  /** A lowercased media type, `type/subtype` or `unk`, sent as a CDX `mimetype` filter. */
+  mimetypeFilter?: string | undefined;
   resumeKey?: string | undefined;
   statusFilter?: string | undefined;
   to?: string | undefined;
@@ -123,9 +125,40 @@ const HISTORY_CURSOR_TTL = 3_600;
 /** The continuation notice for an exact URL paged by a CDX key the server did not issue. */
 const LEGACY_HISTORY_NOTICE =
   'CDX raw continuation can omit captures at page boundaries. Restarting without resume_key pages an exact URL through server resume keys, which omit none on a stable index.';
-/** The continuation notice for a wildcard url, which always pages by CDX's own key. */
+/**
+ * The continuation notice for a wildcard url, which pages by CDX's own key whether or not a
+ * server cursor holds it.
+ */
 const WILDCARD_HISTORY_NOTICE =
   'CDX raw continuation pages a wildcard url and can omit the row at each page boundary or return it as a later capture of the same URL; a limit that holds the whole listing (up to 10,000 rows) avoids both.';
+
+/**
+ * The typed storage failures a cursor write degrades on, returning CDX's own key instead. Cursor
+ * values are generated and JSON-safe, so any other failure is a fault and propagates.
+ */
+const STORAGE_OUTAGES: readonly JsonRpcErrorCode[] = [
+  JsonRpcErrorCode.InternalError,
+  JsonRpcErrorCode.ConfigurationError,
+  JsonRpcErrorCode.ServiceUnavailable,
+  JsonRpcErrorCode.Timeout,
+];
+
+/**
+ * Java-regex metacharacters. CDX reads a `filter` value as a Java regex, so each is escaped for
+ * a media type to match only itself.
+ */
+const REGEX_METACHARACTERS = /[\\^$.|?*+()[\]{}]/g;
+
+/**
+ * The CDX `mimetype` filter for one media type. CDX matches a filter value as a case-sensitive
+ * regex anchored only at the field's start (`application/p` matches `application/pdf`), so the
+ * value is escaped, matched in any case with `(?i)`, and ended at the field's end or at the `;`
+ * that opens its parameters (the index holds `application/http;msgtype=response`). One global
+ * replace over a single-character class: linear in the value, which the schema caps at 255.
+ */
+function cdxMimetypeFilter(mimetype: string): string {
+  return `mimetype:(?i)${mimetype.replace(REGEX_METACHARACTERS, '\\$&')}(?:$|;)`;
+}
 
 /**
  * Where a resumed `digest` page starts within the second it resumes at: the digest of the
@@ -138,20 +171,122 @@ const DigestResume = z.object({
 });
 type DigestResume = z.infer<typeof DigestResume>;
 
-/**
- * A server history cursor: the query it continues and the unreturned lookahead row's timestamp,
- * which the next page resumes at inclusively. Only a `digest` cursor carries `digestResume`, so a
- * cursor written before it existed still parses.
- */
-const HistoryCursor = z.object({
+/** The query a server history cursor continues, with the collapse it applied and `from` as sent. */
+const HistoryQuery = z.object({
   url: z.string(),
   collapse: z.string(),
   from: z.string().optional(),
   to: z.string().optional(),
   statusFilter: z.string().optional(),
-  nextTimestamp: z.string().regex(/^\d{14}$/),
-  digestResume: DigestResume.optional(),
+  mimetypeFilter: z.string().optional(),
 });
+type HistoryQuery = z.infer<typeof HistoryQuery>;
+
+/**
+ * A server history cursor: the query it continues and where it resumes. An exact URL resumes at
+ * the unreturned lookahead row's timestamp, inclusively, and only its `digest` cursor carries
+ * `digestResume`; a wildcard url resumes at the key CDX closed its page with. A cursor written
+ * before `mimetypeFilter`, `digestResume`, or the wildcard form existed still parses.
+ */
+const HistoryCursor = z.union([
+  HistoryQuery.extend({
+    nextTimestamp: z.string().regex(/^\d{14}$/),
+    digestResume: DigestResume.optional(),
+  }),
+  HistoryQuery.extend({ cdxResumeKey: z.string().min(1) }),
+]);
+type HistoryCursor = z.infer<typeof HistoryCursor>;
+
+/** Each field a server cursor binds, and the `ia_find_snapshots` input that sets it. */
+const BOUND_FIELDS = [
+  ['url', 'url'],
+  ['collapse', 'collapse'],
+  ['from', 'from'],
+  ['to', 'to'],
+  ['statusFilter', 'status_filter'],
+  ['mimetypeFilter', 'mimetype_filter'],
+] as const satisfies readonly (readonly [keyof HistoryQuery, string])[];
+
+/** The query a cursor stores: `query` with the collapse it applied, and `from` as first sent. */
+function historyQuery(query: FetchHistoryParams, from: string | undefined): HistoryQuery {
+  return {
+    url: query.url,
+    collapse: query.collapse ?? 'timestamp:8',
+    ...(from && { from }),
+    ...(query.to && { to: query.to }),
+    ...(query.statusFilter && { statusFilter: query.statusFilter }),
+    ...(query.mimetypeFilter && { mimetypeFilter: query.mimetypeFilter }),
+  };
+}
+
+/**
+ * The cursor `token` names, once it is a server key this caller can read and no field the call
+ * sets differs from the one it binds. Throws `invalid_resume_key` for a malformed, expired, or
+ * unreadable key, and `resume_key_conflict` naming the first differing input.
+ */
+async function readHistoryCursor(
+  token: string,
+  params: FetchHistoryParams,
+  ctx: Context,
+): Promise<HistoryCursor> {
+  const id = token.slice(HISTORY_CURSOR_PREFIX.length);
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ||
+    !ctx.state
+  ) {
+    throw validationError('resume_key is not a usable history cursor.', {
+      reason: 'invalid_resume_key',
+      ...ctx.recoveryFor('invalid_resume_key'),
+    });
+  }
+  const stored = await ctx.state.get(token, HistoryCursor);
+  if (!stored)
+    throw validationError('resume_key has expired or is unavailable for this caller.', {
+      reason: 'invalid_resume_key',
+      ...ctx.recoveryFor('invalid_resume_key'),
+    });
+  for (const [field, input] of BOUND_FIELDS) {
+    if (params[field] !== undefined && params[field] !== stored[field]) {
+      throw validationError(`resume_key conflicts with ${input}.`, {
+        reason: 'resume_key_conflict',
+        ...ctx.recoveryFor('resume_key_conflict'),
+      });
+    }
+  }
+  return stored;
+}
+
+/**
+ * Stores `cursor` under a new server resume key and returns the key, or `undefined` when the
+ * store is down (`STORAGE_OUTAGES`). A caller cancellation and any other failure propagate.
+ */
+async function storeHistoryCursor(
+  cursor: HistoryCursor,
+  ctx: Context,
+): Promise<string | undefined> {
+  const key = `${HISTORY_CURSOR_PREFIX}${crypto.randomUUID()}`;
+  try {
+    await ctx.state.set(key, cursor, { ttl: HISTORY_CURSOR_TTL });
+    return key;
+  } catch (error) {
+    ctx.signal.throwIfAborted();
+    if (!(error instanceof McpError) || !STORAGE_OUTAGES.includes(error.code)) throw error;
+    return;
+  }
+}
+
+/**
+ * The notice for a page returned with CDX's own key because its cursor could not be stored. That
+ * key holds no query, so the notice names the fields to send beside it, quoting the values as
+ * sent to CDX — never the URL, since a notice renders as live Markdown — then what CDX's
+ * continuation can omit.
+ */
+function storageFallbackNotice(query: HistoryQuery, omission: string): string {
+  const fields = BOUND_FIELDS.flatMap(([field, input]) =>
+    field === 'url' || query[field] === undefined ? [] : [`${input} "${query[field]}"`],
+  );
+  return `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and ${fields.join(', ')}. ${omission}`;
+}
 
 /**
  * How CDX reads a `url`: a leading `*.` asks for a domain and its subdomains, a trailing `*` for
@@ -320,9 +455,13 @@ export class WaybackService {
    * An exact URL pages through server cursors under every collapse: each page asks CDX for one
    * row past `limit`, and the next page resumes at that unreturned lookahead row's timestamp,
    * inclusively, sending no CDX key. A resumed `digest` page also drops what CDX re-lists ahead
-   * of the lookahead (`resumedDigestRows`), asking for that many more rows. A wildcard url, or a
-   * resume key the server did not issue, pages by CDX's own key, with a notice of what that can
-   * omit whenever a key is returned or consumed.
+   * of the lookahead (`resumedDigestRows`), asking for that many more rows. A wildcard url pages
+   * by CDX's own key, which a server cursor stores beside the query (`wildcardHistory`). Either
+   * cursor binds the query: `resume_key` alone continues it. A resume key the server did not
+   * issue, or a context with no store, pages by CDX's key with the parameters as sent. Paging by
+   * CDX's key carries a notice of what that can omit whenever a key is returned or consumed.
+   * When a cursor cannot be stored, the page returns CDX's key with a notice naming the fields
+   * to send beside it.
    */
   async fetchHistory(
     params: FetchHistoryParams,
@@ -335,29 +474,14 @@ export class WaybackService {
     const token = params.resumeKey;
     const serverCursor = token?.startsWith(HISTORY_CURSOR_PREFIX);
     if (token && serverCursor) {
-      const id = token.slice(HISTORY_CURSOR_PREFIX.length);
-      if (
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ||
-        !ctx.state
-      ) {
-        throw validationError('resume_key is not a usable history cursor.', {
-          reason: 'invalid_resume_key',
-          ...ctx.recoveryFor('invalid_resume_key'),
-        });
-      }
-      const stored = await ctx.state.get(token, HistoryCursor);
-      if (!stored)
-        throw validationError('resume_key has expired or is unavailable for this caller.', {
-          reason: 'invalid_resume_key',
-          ...ctx.recoveryFor('invalid_resume_key'),
-        });
-      for (const field of ['url', 'collapse', 'from', 'to', 'statusFilter'] as const) {
-        if (params[field] !== undefined && params[field] !== stored[field]) {
-          throw validationError(
-            `resume_key conflicts with ${field === 'statusFilter' ? 'status_filter' : field}.`,
-            { reason: 'resume_key_conflict', ...ctx.recoveryFor('resume_key_conflict') },
-          );
-        }
+      const stored = await readHistoryCursor(token, params, ctx);
+      if ('cdxResumeKey' in stored) {
+        const { cdxResumeKey, ...bound } = stored;
+        return this.wildcardHistory(
+          { ...bound, limit: params.limit, resumeKey: cdxResumeKey },
+          ctx,
+          deadline,
+        );
       }
       originalBounds = stored.from;
       if (stored.digestResume)
@@ -366,11 +490,12 @@ export class WaybackService {
     }
     const collapse = query.collapse ?? 'timestamp:8';
     const exact = cdxMatchType(query.url) === 'exact';
-    if (!exact || (token && !serverCursor) || !ctx.state) {
+    if ((token && !serverCursor) || !ctx.state) {
       const result = await this.historyPage(query, ctx, deadline);
       const notice = exact ? LEGACY_HISTORY_NOTICE : WILDCARD_HISTORY_NOTICE;
       return { ...result, ...((token || result.resumeKey) && { notice }) };
     }
+    if (!exact) return this.wildcardHistory(query, ctx, deadline);
     const limit = query.limit ?? 100;
     // At most the rows earlier pages returned at the resumed second, and one collapsed capture.
     const droppable = digestResume ? digestResume.returned + 1 : 0;
@@ -385,51 +510,55 @@ export class WaybackService {
         ...(page.resumeKey ? { notice: LEGACY_HISTORY_NOTICE } : { complete: true }),
       };
     const returned = records.slice(0, limit);
-    const key = `${HISTORY_CURSOR_PREFIX}${crypto.randomUUID()}`;
     // Preserve original bounds in the cursor, separately from the inclusive seek bound.
-    const cursor = {
-      url: query.url,
-      collapse,
-      ...(originalBounds && { from: originalBounds }),
-      ...(query.to && { to: query.to }),
-      ...(query.statusFilter && { statusFilter: query.statusFilter }),
-      nextTimestamp: lookahead.timestamp,
-      ...(collapse === 'digest' && {
-        digestResume: {
-          digest: lookahead.digest,
-          // The listing's rows at the lookahead's second before it: this page's, plus those
-          // earlier pages returned when this page resumed at that same second.
-          returned:
-            returned.filter((r) => r.timestamp === lookahead.timestamp).length +
-            (digestResume?.timestamp === lookahead.timestamp ? digestResume.returned : 0),
-        } satisfies DigestResume,
-      }),
+    const bound = historyQuery(query, originalBounds);
+    const key = await storeHistoryCursor(
+      {
+        ...bound,
+        nextTimestamp: lookahead.timestamp,
+        ...(collapse === 'digest' && {
+          digestResume: {
+            digest: lookahead.digest,
+            // The listing's rows at the lookahead's second before it: this page's, plus those
+            // earlier pages returned when this page resumed at that same second.
+            returned:
+              returned.filter((r) => r.timestamp === lookahead.timestamp).length +
+              (digestResume?.timestamp === lookahead.timestamp ? digestResume.returned : 0),
+          } satisfies DigestResume,
+        }),
+      },
+      ctx,
+    );
+    if (key) return { records: returned, resumeKey: key };
+    // Re-query at the original limit, plus the rows a resumed digest page dropped ahead of it,
+    // so CDX's key loses no extra row.
+    const raw = await this.historyPage({ ...query, limit: limit + dropped }, ctx, deadline);
+    return {
+      ...raw,
+      records: raw.records.slice(dropped),
+      notice: storageFallbackNotice(bound, LEGACY_HISTORY_NOTICE),
     };
-    try {
-      await ctx.state.set(key, cursor, { ttl: HISTORY_CURSOR_TTL });
-    } catch (error) {
-      ctx.signal.throwIfAborted();
-      // Generated cursor values are JSON-safe; a typed storage failure can degrade to the
-      // legacy path. Re-query at the original limit, plus the rows a resumed digest page
-      // dropped ahead of it, so its raw key loses no extra row.
-      if (
-        !(error instanceof McpError) ||
-        ![
-          JsonRpcErrorCode.InternalError,
-          JsonRpcErrorCode.ConfigurationError,
-          JsonRpcErrorCode.ServiceUnavailable,
-          JsonRpcErrorCode.Timeout,
-        ].includes(error.code)
-      )
-        throw error;
-      const raw = await this.historyPage({ ...query, limit: limit + dropped }, ctx, deadline);
-      return {
-        ...raw,
-        records: raw.records.slice(dropped),
-        notice: `History cursor storage is unavailable. ${LEGACY_HISTORY_NOTICE}`,
-      };
-    }
-    return { records: returned, resumeKey: key };
+  }
+
+  /**
+   * One page of a wildcard url, paged by CDX's own key: the key CDX closes the page with is
+   * stored beside the query in a server cursor, so `resume_key` alone continues the same listing.
+   * When the cursor cannot be stored, CDX's key is returned as is, with a notice naming the
+   * fields to send beside it.
+   */
+  private async wildcardHistory(
+    query: FetchHistoryParams,
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<CdxHistoryResult> {
+    const page = await this.historyPage(query, ctx, deadline);
+    if (!page.resumeKey)
+      return query.resumeKey ? { ...page, notice: WILDCARD_HISTORY_NOTICE } : page;
+    const bound = historyQuery(query, query.from);
+    const key = await storeHistoryCursor({ ...bound, cdxResumeKey: page.resumeKey }, ctx);
+    return key
+      ? { ...page, resumeKey: key, notice: WILDCARD_HISTORY_NOTICE }
+      : { ...page, notice: storageFallbackNotice(bound, WILDCARD_HISTORY_NOTICE) };
   }
 
   /** One CDX page, retaining the raw trailer for legacy paging and storage fallback. */
@@ -449,7 +578,9 @@ export class WaybackService {
       });
       if (params.from) qp.set('from', params.from);
       if (params.to) qp.set('to', params.to);
-      if (params.statusFilter) qp.set('filter', `statuscode:${params.statusFilter}`);
+      // CDX ANDs its filters, so each is a separate `filter` parameter.
+      if (params.statusFilter) qp.append('filter', `statuscode:${params.statusFilter}`);
+      if (params.mimetypeFilter) qp.append('filter', cdxMimetypeFilter(params.mimetypeFilter));
       if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
 
       // First row is the header: ["timestamp","statuscode","mimetype","original","digest","length"]

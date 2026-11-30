@@ -984,6 +984,134 @@ describe('ia_find_snapshots collapsed cursor contract', () => {
   });
 });
 
+describe('ia_find_snapshots history mode by media type (#81)', () => {
+  const PREFIX = 'www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/*';
+  const PDF = 'https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf';
+  const KEY_ONE =
+    'eJwdxkkKgCAUANCrtA2i75Cai-gskUOCYjhg3T7prV5Mdmp0hHY40AmKziXDc5Xg_xvndYakc6zp7LuVAVVDeOe-3WKxYSEZQ3wlciCIcIzJggSjDH20IRz5';
+  const KEY_TWO =
+    'eJzLL0rXKTfW1C9PzNRPLdIvSS0uKdavyCjJzQGz0zJzUov1i1KL80uLkoGsgpQ0_ZTS3NxKPSDLvsLWUMHIwMjMwMLQ0MDEwMDIHAB_ihq6';
+  const row = (original: string, timestamp: string) => [
+    original,
+    'application/pdf',
+    '200',
+    timestamp,
+  ];
+
+  /**
+   * CDX's first two pages of `PREFIX` under collapse=urlkey, filter=mimetype:application/pdf,
+   * and limit 5, as captured on 2026-11-30. They were asked for with
+   * fl=original,mimetype,statuscode,timestamp, so their rows carry no digest or length.
+   */
+  const PAGE_ONE = [
+    ['original', 'mimetype', 'statuscode', 'timestamp'],
+    row(PDF, '20190401234511'),
+    row(
+      `${PDF}?__cf_chl_rt_tk=8sdQpXcrXB9Xsfx7h3MmQ1QUL1IGvcPd89aGroun_ss-1780370343-1.0.1.1-aiDDpxc2ip_l3K42bMTiFGL6ffr_2Cap1CZWWGnbrd0`,
+      '20260610041138',
+    ),
+    row(`${PDF}?a=FIRST`, '20241130131051'),
+    row(`${PDF}?g17=1795506324`, '20261124074526'),
+    row(`${PDF}?g17=1795506589`, '20261124074950'),
+    [],
+    [KEY_ONE],
+  ];
+  const PAGE_TWO = [
+    ['original', 'mimetype', 'statuscode', 'timestamp'],
+    row(`${PDF}?g17=1795507069`, '20261124075750'),
+    row(`${PDF}?g17=1795507309`, '20261124080150'),
+    row(`${PDF}?g17=1795507549`, '20261124080632'),
+    row(`${PDF}?g17=1795507789`, '20261124080950'),
+    row(`${PDF}?g17=1795508029`, '20261124081350'),
+    [],
+    [KEY_TWO],
+  ];
+
+  type Page = {
+    snapshots: { original_url: string; mimetype: string }[];
+    resume_key?: string;
+    notice?: string;
+  };
+  const out = (result: ToolResult) => result.structuredContent as Page;
+
+  it('sends the escaped, lowercased media type on every page, and resume_key alone keeps it with the collapse, on both surfaces', async () => {
+    routeCdx((request) =>
+      Response.json(
+        new URL(request.url).searchParams.get('resumeKey') === KEY_ONE ? PAGE_TWO : PAGE_ONE,
+      ),
+    );
+    const shared = createMockContext();
+    const definition = {
+      ...iaFindSnapshots,
+      handler: (
+        input: Parameters<typeof iaFindSnapshots.handler>[0],
+        ctx: Parameters<typeof iaFindSnapshots.handler>[1],
+      ) => iaFindSnapshots.handler(input, { ...ctx, state: shared.state }),
+    };
+    const history = { url: PREFIX, mode: 'history', limit: 5 };
+
+    const first = await runToolContract(definition, {
+      ...history,
+      collapse: 'urlkey',
+      mimetype_filter: 'Application/PDF',
+    });
+    const second = await runToolContract(definition, {
+      ...history,
+      resume_key: out(first).resume_key,
+    });
+    const repeated = await runToolContract(definition, {
+      ...history,
+      collapse: 'urlkey',
+      mimetype_filter: 'APPLICATION/pdf',
+      resume_key: out(first).resume_key,
+    });
+    const conflict = await runToolContract(definition, {
+      ...history,
+      mimetype_filter: 'text/html',
+      resume_key: out(first).resume_key,
+    });
+
+    for (const [page, listed] of [
+      [first, PAGE_ONE],
+      [second, PAGE_TWO],
+      [repeated, PAGE_TWO],
+    ] as const) {
+      expect(page.isError, contentText(page)).toBeFalsy();
+      expect(out(page).snapshots.map((s) => [s.original_url, s.mimetype])).toEqual(
+        listed.slice(1, 6).map((r) => [r[0], r[1]]),
+      );
+      expect(out(page).resume_key).toMatch(/^ia-history-v1\//);
+      expect(out(page).notice).toContain('can omit the row at each page boundary');
+      const text = contentText(page);
+      expect(text.match(/\*\*MIME:\*\* application\/pdf/g)).toHaveLength(5);
+      expect(text).toContain(`**Resume Key:** ${out(page).resume_key}`);
+    }
+    const sent = calls(isCdx).map((c) => new URL(c.request.url).searchParams);
+    expect(sent).toHaveLength(3);
+    for (const params of sent) {
+      expect(params.getAll('filter')).toEqual(['mimetype:(?i)application/pdf(?:$|;)']);
+      expect(params.get('collapse')).toBe('urlkey');
+      expect(params.get('limit')).toBe('5');
+    }
+    expect(sent.map((params) => params.get('resumeKey'))).toEqual([null, KEY_ONE, KEY_ONE]);
+    expect(calls(isCdx)[0]!.request.url).toContain(
+      'filter=mimetype%3A%28%3Fi%29application%2Fpdf%28%3F%3A%24%7C%3B%29',
+    );
+
+    expect(conflict.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ValidationError,
+        message: 'resume_key conflicts with mimetype_filter.',
+        data: {
+          reason: 'resume_key_conflict',
+          recovery: { hint: hint(iaFindSnapshots.errors, 'resume_key_conflict') },
+        },
+      },
+    });
+    expect(contentText(conflict)).toMatch(/Recovery: .*mimetype_filter/);
+  });
+});
+
 describe('ia_find_snapshots history-mode collapse', () => {
   const sentCollapse = () =>
     calls(isCdx).map((c) => new URL(c.request.url).searchParams.get('collapse'));
@@ -1351,7 +1479,7 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
           '**MIME:** text/html',
           `**Original URL:** [${PLAIN}](<${PLAIN}>)`,
           `**Digest:** ${D_ONNC}`,
-          '**Length:** 3765',
+          '**Record Length:** 3765',
           '',
         ].join('\n'),
       },
@@ -1359,7 +1487,7 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
     expect(sentParams()).toEqual([expect.objectContaining({ collapse: 'urlkey', limit: '2' })]);
   });
 
-  it('pages a url ending in * under urlkey by CDX’s own key, with its notice on both surfaces', async () => {
+  it('pages a url ending in * under urlkey by CDX’s own key under a server resume_key, which alone keeps the query, with its notice on both surfaces', async () => {
     // CDX's two pages of info.cern.ch/hypertext/WWW/Summary* at limit 4, captured on 2026-11-22:
     // its timestamps, statuses, and originals, with digests cut short and one length throughout.
     const keyOne =
@@ -1401,10 +1529,20 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
       collapse: 'urlkey',
       limit: 4,
     };
+    const shared = createMockContext();
+    const definition = {
+      ...iaFindSnapshots,
+      handler: (
+        input: Parameters<typeof iaFindSnapshots.handler>[0],
+        ctx: Parameters<typeof iaFindSnapshots.handler>[1],
+      ) => iaFindSnapshots.handler(input, { ...ctx, state: shared.state }),
+    };
 
-    const first = await runToolContract(iaFindSnapshots, query);
-    const second = await runToolContract(iaFindSnapshots, {
-      ...query,
+    const first = await runToolContract(definition, query);
+    const second = await runToolContract(definition, {
+      url: query.url,
+      mode: 'history',
+      limit: 4,
       resume_key: out(first).resume_key,
     });
 
@@ -1413,10 +1551,15 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
     for (const page of [first, second]) {
       expect(out(page).snapshots).toHaveLength(4);
       expect(out(page).notice).toBe(notice);
+      expect(out(page).resume_key).toMatch(/^ia-history-v1\//);
       expect(contentText(page)).toContain(`> ${notice}`);
+      expect(contentText(page)).toContain(`**Resume Key:** ${out(page).resume_key}`);
     }
-    expect(out(first).resume_key).toBe(keyOne);
-    expect(sentParams()[1]).toMatchObject({ collapse: 'urlkey', limit: '4', resumeKey: keyOne });
+    expect(out(second).resume_key).not.toBe(out(first).resume_key);
+    expect(sentParams()).toEqual([
+      expect.not.objectContaining({ resumeKey: expect.anything() }),
+      expect.objectContaining({ collapse: 'urlkey', limit: '4', resumeKey: keyOne }),
+    ]);
   });
 
   it('pages timestamp:20, which CDX reads as timestamp:14, through server cursors without losing a capture', async () => {
@@ -3001,6 +3144,81 @@ anonymous FTP</a> , etc.</a>
       '**Links on this page:** 1 of 1\n\n- [About](<http://example.com/home/about.html>)',
     );
     expect(replayUrls()).toEqual([asked, target]);
+  });
+});
+
+describe('ia_get_snapshot find (#82)', () => {
+  const PRIVACY = { url: 'https://policies.google.com/privacy', timestamp: '20230101003632' };
+  const REPLAY = `https://web.archive.org/web/${PRIVACY.timestamp}/${PRIVACY.url}`;
+  const PAGE = `<html><body><h1>Google Privacy Policy</h1>
+<p>When you use our services, you are trusting us with your information.</p>
+<p>You can <a href="https://takeout.google.com/">export a copy</a> of your content.</p>
+<p>Exporting and deleting your information</p></body></html>`;
+  type Page = {
+    text: string;
+    char_offset: number;
+    match_offset?: number;
+    has_more: boolean;
+    total_chars: number;
+    links?: { text: string; url: string }[];
+    total_links?: number;
+    notice?: string;
+  };
+
+  it('starts the page at the first match, reading it as the call at that offset without find does, after the same one replay request, on both surfaces', async () => {
+    routeReplay(replay(PAGE));
+    const whole = (await runToolContract(iaGetSnapshot, PRIVACY)).structuredContent as Page;
+    const at = whole.text.toLowerCase().indexOf('export a copy');
+    expect(at).toBeGreaterThan(0);
+
+    const found = await runToolContract(iaGetSnapshot, {
+      ...PRIVACY,
+      char_offset: 10,
+      max_chars: 30,
+      include_links: true,
+      find: 'EXPORT  a\ncopy',
+    });
+    const there = await runToolContract(iaGetSnapshot, {
+      ...PRIVACY,
+      char_offset: at,
+      max_chars: 30,
+      include_links: true,
+    });
+
+    expect(found.structuredContent).toStrictEqual({
+      ...(there.structuredContent as Page),
+      match_offset: at,
+    });
+    const page = found.structuredContent as Page;
+    expect(page.text).toBe(whole.text.slice(at, at + 30));
+    expect(page.links).toStrictEqual([
+      { text: 'export a copy', url: 'https://takeout.google.com/' },
+    ]);
+    expect(page.notice).toContain(`char_offset ${at + 30}, and include_links true`);
+    expect(contentText(found)).toContain(`| **Match Offset:** ${at}`);
+    expect(contentText(found)).toContain(page.notice);
+    expect(replayUrls()).toEqual([REPLAY, REPLAY, REPLAY]);
+  });
+
+  it('answers a miss with empty text, no links on the page, the total kept, and the miss notice, after the same one replay request, on both surfaces', async () => {
+    routeReplay(replay(PAGE));
+
+    const result = await runToolContract(iaGetSnapshot, {
+      ...PRIVACY,
+      include_links: true,
+      find: 'right to be forgotten',
+    });
+
+    const page = result.structuredContent as Page;
+    const notice = `No match for find in the capture of \`${PRIVACY.url}\` at ${PRIVACY.timestamp} (resolved_timestamp) from char_offset 0 to the end of its text.`;
+    expect(page).toMatchObject({ text: '', char_offset: 0, has_more: false, links: [] });
+    expect(page.total_links).toBe(1);
+    expect(page.total_chars).toBeGreaterThan(100);
+    expect(page.match_offset).toBeUndefined();
+    expect(page.notice).toBe(notice);
+    expect(contentText(result)).toContain(`> ${notice}`);
+    expect(contentText(result)).toContain('**Links on this page:** 0 of 1');
+    expect(replayUrls()).toEqual([REPLAY]);
   });
 });
 

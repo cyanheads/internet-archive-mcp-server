@@ -7,7 +7,11 @@
 export interface CdxRecord {
   /** SHA-1 digest of the content. */
   digest: string;
-  /** Content length in bytes (may be missing for older records). */
+  /**
+   * Size in bytes of the compressed archive record holding the capture, headers included — not
+   * the page's size, and different between captures of the same content, which `digest`
+   * compares. May be missing for older records.
+   */
   length?: string;
   /** MIME type of the captured content. */
   mimetype: string;
@@ -33,7 +37,10 @@ export interface ClosestSnapshot {
 export interface CdxHistoryResult {
   /** True only when an exact-URL lookahead proves no further captures remain. */
   complete?: boolean;
-  /** What paging by CDX's own key can omit: a wildcard url, or a key the server did not issue. */
+  /**
+   * What paging by CDX's own key can omit — a wildcard url, or a key the server did not issue —
+   * led, when cursor storage was unavailable, by the fields to send beside the raw key returned.
+   */
   notice?: string;
   /** CDX records for this page. */
   records: CdxRecord[];

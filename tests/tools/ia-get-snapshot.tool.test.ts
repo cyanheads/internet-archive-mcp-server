@@ -1824,6 +1824,254 @@ describe('iaGetSnapshot', () => {
     });
   });
 
+  describe('find (#82)', () => {
+    const PAGE_URL = 'https://policies.google.com/privacy';
+    const TIMESTAMP = '20230101003632';
+    const REPLAY = `https://web.archive.org/web/${TIMESTAMP}/${PAGE_URL}`;
+    const TEXT = [
+      'Google Privacy Policy',
+      'When you use our services, you are trusting us with your information.',
+      'You can export a copy of your content in your Google Account.',
+      'We collect information to provide better services to all our users.',
+      'Exporting and deleting your information',
+      'You can EXPORT\tdata from Google products to back it up.',
+    ].join('\n');
+
+    type ServiceLink = { offset: number; text: string; url: string };
+    const link = (label: string, url: string): ServiceLink => ({
+      offset: TEXT.indexOf(label),
+      text: label,
+      url,
+    });
+    const LINKS = [
+      link('Google Account', 'https://myaccount.google.com/'),
+      link('better services', 'https://policies.google.com/technologies/'),
+      link('Google products', 'https://takeout.google.com/'),
+    ];
+
+    type Result = Awaited<ReturnType<typeof runToolContract>>;
+    const textOf = (result: Result) =>
+      result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+    /** Serves `text` as the capture, with `links` only when the fetch asks for them, as the service does. */
+    const serve = (extra: Record<string, unknown> = {}, text = TEXT) => {
+      mockService.buildReplayUrl.mockReturnValue(REPLAY);
+      mockService.fetchContent.mockImplementation(
+        async (_url: string, _ctx: unknown, _deadline: unknown, options?: { links?: boolean }) => ({
+          text,
+          replayUrl: REPLAY,
+          timestamp: TIMESTAMP,
+          status: '200',
+          ...(options?.links && { links: LINKS }),
+          ...extra,
+        }),
+      );
+    };
+    const read = (input: Record<string, unknown> = {}) =>
+      runToolContract(iaGetSnapshot, { url: PAGE_URL, timestamp: TIMESTAMP, ...input });
+
+    it('pins a page read without find, links and next-page notice included, on both surfaces', async () => {
+      serve();
+
+      const result = await read({ char_offset: 92, max_chars: 80, include_links: true });
+
+      const notice = `More text follows: call ia_get_snapshot again with url \`${PAGE_URL}\`, timestamp ${TIMESTAMP} (resolved_timestamp), char_offset 172, and include_links true for the next page.`;
+      expect(result.structuredContent).toStrictEqual({
+        text: 'You can export a copy of your content in your Google Account.\nWe collect informa',
+        replay_url: REPLAY,
+        resolved_timestamp: TIMESTAMP,
+        resolved_status: '200',
+        char_offset: 92,
+        max_chars: 80,
+        has_more: true,
+        total_chars: 317,
+        links: [{ text: 'Google Account', url: 'https://myaccount.google.com/' }],
+        total_links: 3,
+        notice,
+      });
+      expect(textOf(result)).toBe(
+        `**Replay URL:** [${REPLAY}](<${REPLAY}>)\n**Resolved Timestamp:** ${TIMESTAMP} | **Status:** 200\n**Offset:** 92 | **Max Chars:** 80 | **Total Chars:** 317 — more follows (next offset: 172)\n\n---\n\nYou can export a copy of your content in your Google Account.\\\nWe collect informa\n\n**Links on this page:** 1 of 3\n\n- [Google Account](<https://myaccount.google.com/>)\n\n\n> ${notice}`,
+      );
+    });
+
+    /** The notice of a miss from `from` in the capture of `url` at `timestamp`. */
+    const miss = (from: number, url = PAGE_URL, timestamp = TIMESTAMP) =>
+      `No match for find in the capture of \`${url}\` at ${timestamp} (resolved_timestamp) from char_offset ${from} to the end of its text.`;
+    const CUT =
+      " The search covered only the text of the page's first 4,194,304 bytes; the phrase may still appear past them.";
+
+    it('starts the page at the first match, reading it as the call at that offset without find does, with match_offset, on both surfaces', async () => {
+      serve();
+      const without = await read({ char_offset: 92, max_chars: 80, include_links: true });
+
+      const found = await read({
+        char_offset: 30,
+        max_chars: 80,
+        include_links: true,
+        find: ' you  CAN\nexport ',
+      });
+
+      expect(found.structuredContent).toStrictEqual({
+        ...without.structuredContent,
+        match_offset: 92,
+      });
+      expect(textOf(found)).toBe(
+        textOf(without).replace(
+          '— more follows (next offset: 172)\n',
+          '— more follows (next offset: 172) | **Match Offset:** 92\n',
+        ),
+      );
+    });
+
+    it('sends the same upstream requests with find as without it', async () => {
+      serve();
+
+      await read({ include_links: true });
+      await read({ include_links: true, find: 'export' });
+
+      expect(mockService.findClosest).not.toHaveBeenCalled();
+      expect(mockService.buildReplayUrl.mock.calls).toEqual([
+        [TIMESTAMP, PAGE_URL],
+        [TIMESTAMP, PAGE_URL],
+      ]);
+      const fetched = [REPLAY, expect.anything(), CALL_DEADLINE, { links: true }];
+      expect(mockService.fetchContent.mock.calls).toEqual([fetched, fetched]);
+    });
+
+    it('searches on to the next match when the same find is passed with the next-page notice’s char_offset', async () => {
+      serve();
+
+      const first = await read({ find: 'export', max_chars: 50 });
+      const firstPage = first.structuredContent as { match_offset?: number; notice?: string };
+      expect(firstPage.match_offset).toBe(100);
+      expect(firstPage.notice).toContain('char_offset 150 for the next page');
+      expect(firstPage.notice).not.toContain('find');
+
+      const second = await read({ find: 'export', max_chars: 50, char_offset: 150 });
+      expect(second.structuredContent).toMatchObject({
+        char_offset: 222,
+        match_offset: 222,
+        text: TEXT.slice(222, 272),
+      });
+
+      // The EXPORT at 270 begins inside that page, so the search from its end passes it.
+      const third = await read({ find: 'export', max_chars: 50, char_offset: 272 });
+      expect(third.structuredContent).toMatchObject({
+        text: '',
+        char_offset: 272,
+        notice: miss(272),
+      });
+    });
+
+    it.each([
+      [100, 100],
+      [101, undefined],
+    ])('from char_offset %i reports the match beginning at 100 as %s', async (from, match) => {
+      serve();
+
+      const result = await read({ find: 'export a copy', char_offset: from, max_chars: 20 });
+
+      const page = result.structuredContent as { char_offset: number; match_offset?: number };
+      expect(page.match_offset).toBe(match);
+      expect(page.char_offset).toBe(match ?? from);
+    });
+
+    it('returns empty text, no match_offset, no links on the page, the total kept, and the miss notice, on both surfaces', async () => {
+      serve();
+
+      const result = await read({
+        find: 'right to be forgotten',
+        char_offset: 5,
+        include_links: true,
+      });
+
+      expect(result.structuredContent).toStrictEqual({
+        text: '',
+        replay_url: REPLAY,
+        resolved_timestamp: TIMESTAMP,
+        resolved_status: '200',
+        char_offset: 5,
+        max_chars: 50_000,
+        has_more: false,
+        total_chars: 317,
+        links: [],
+        total_links: 3,
+        notice: miss(5),
+      });
+      expect(textOf(result)).toBe(
+        `**Replay URL:** [${REPLAY}](<${REPLAY}>)\n**Resolved Timestamp:** ${TIMESTAMP} | **Status:** 200\n**Offset:** 5 | **Max Chars:** 50,000 | **Total Chars:** 317 — end of text\n\n---\n\n\n\n**Links on this page:** 0 of 3\n\n\n> ${miss(5)}`,
+      );
+    });
+
+    it.each([317, 318, 9_999_999])(
+      'reads a char_offset of %i, at or past total_chars, as a miss',
+      async (char_offset) => {
+        serve();
+
+        const result = await read({ find: 'Google', char_offset });
+
+        expect(result.structuredContent).toStrictEqual({
+          text: '',
+          replay_url: REPLAY,
+          resolved_timestamp: TIMESTAMP,
+          resolved_status: '200',
+          char_offset,
+          max_chars: 50_000,
+          has_more: false,
+          total_chars: 317,
+          notice: miss(char_offset),
+        });
+        expect(textOf(result)).toContain(`> ${miss(char_offset)}`);
+      },
+    );
+
+    it('adds the read-limit clause to a miss only when the page was cut there, joined after every other notice, on both surfaces', async () => {
+      const target = 'https://policies.google.com/privacy?hl=en';
+      serve({
+        replayUrl: `https://web.archive.org/web/20230101003700/${target}`,
+        timestamp: '20230101003700',
+        redirects: [{ status: 301, captureTimestamp: TIMESTAMP, target }],
+        truncatedAtBytes: 4_194_304,
+      });
+
+      const result = await read({ find: 'right to be forgotten', max_chars: 60_000 });
+
+      const notice = `The capture at ${TIMESTAMP} is an archived HTTP 301 redirect to \`${target}\`, and the text comes from the capture Wayback served for that URL (replay_url). The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. ${miss(0, target, '20230101003700')}${CUT}`;
+      expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
+      expect(textOf(result)).toContain(`> ${notice}`);
+    });
+
+    it.each(['   ', '\n\t ', '\u0085', '　'])(
+      'returns exactly the output of the call without find for the blank find %j, on both surfaces',
+      async (find) => {
+        serve();
+        const without = await read({ char_offset: 92, max_chars: 80, include_links: true });
+
+        const blank = await read({ char_offset: 92, max_chars: 80, include_links: true, find });
+
+        expect(blank.structuredContent).toStrictEqual(without.structuredContent);
+        expect(blank.content).toStrictEqual(without.content);
+      },
+    );
+
+    it('accepts a find of 500 characters and rejects one of 501 before any request', async () => {
+      serve();
+
+      const accepted = await read({ find: 'x'.repeat(500) });
+      expect(accepted.isError).toBeFalsy();
+      expect(mockService.fetchContent).toHaveBeenCalledTimes(1);
+
+      const rejected = await read({ find: 'x'.repeat(501) });
+      expect(rejected.isError).toBe(true);
+      expect((rejected.structuredContent as { error: unknown }).error).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_arguments' },
+      });
+      expect(textOf(rejected)).toContain('find:');
+      expect(mockService.fetchContent).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('a replayed page read by the real WaybackService (#75, #76)', () => {
     const PAGE_URL = 'https://en.wikipedia.org/wiki/ISO_3166-1';
     const TIMESTAMP = '20141230091718';

@@ -19,6 +19,7 @@ import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
 import type { CallDeadline } from '../call-deadline.js';
 import { descriptionToText } from '../html-text.js';
+import { compilePhrase } from '../phrase-matcher.js';
 import { stringOrList } from '../string-or-list.js';
 import {
   bodyReadError,
@@ -29,7 +30,6 @@ import {
   transportError,
   transportFailure,
 } from '../upstream-errors.js';
-import { compilePhrase } from './phrase-matcher.js';
 import { findTextPage, readTextPage, type TextCheckpoint } from './read-text-page.js';
 import type { ArchiveFile, ArchiveItem, ArchiveItemMetadata, TextContent } from './types.js';
 

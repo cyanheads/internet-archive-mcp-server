@@ -9,10 +9,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   compilePhrase,
+  findPhrase,
   foldCodePoint,
   isWhiteSpace,
+  type Phrase,
   PhraseMatcher,
-} from '@/services/archive-metadata/phrase-matcher.js';
+} from '@/services/phrase-matcher.js';
 import { expectLinearDoubling } from '../helpers/cpu-time.js';
 
 /** Whether the `iu` flags treat code points `a` and `b` as one letter. */
@@ -33,6 +35,13 @@ const firstMatch = (text: string, find: string): number | undefined => {
     offset += ch.length;
   }
   return undefined;
+};
+
+/** `find` compiled, failing the test on a blank phrase. */
+const phraseOf = (find: string): Phrase => {
+  const phrase = compilePhrase(find);
+  if (!phrase) throw new Error(`blank phrase ${JSON.stringify(find)}`);
+  return phrase;
 };
 
 /** Every scalar value, surrogates skipped. */
@@ -228,6 +237,38 @@ describe('PhraseMatcher matching rules', () => {
   });
 });
 
+describe('findPhrase', () => {
+  it.each([
+    ['Pemberley', 'Pemberley and Pemberley', 0, 0],
+    ['Pemberley', 'Pemberley and Pemberley', 1, 14],
+    ['pemberley', 'Pemberley and Pemberley', 14, 14],
+    ['Mr. Darcy', 'so Mr.\n\n  Darcy', 0, 3],
+    ['abc', 'xabcx', 1, 1],
+    ['b', 'a  b', 2, 3],
+    ['x', '𝄞x', 1, 2],
+    ['x', '𝄞x', 0, 2],
+  ])('finds %j in %j from char %i at %i', (find, text, from, offset) => {
+    expect(findPhrase(text, phraseOf(find), from)).toBe(offset);
+  });
+
+  it.each([
+    ['a match beginning before the start', 'abc', 'xabcx', 2],
+    ['a match whose whitespace run straddles the start', 'a b', 'a  b', 1],
+    ['the start at the end of the text', 'abc', 'abc', 3],
+    ['the start past the end of the text', 'abc', 'abc', 10],
+    ['no match anywhere', 'Darcy', 'Mr. Darc y', 0],
+  ])('reports no match for %s', (_label, find, text, from) => {
+    expect(findPhrase(text, phraseOf(find), from)).toBeUndefined();
+  });
+
+  it('agrees with the streaming matcher fed the same text from the start', () => {
+    const text = 'İß ﬁ 𝄞 Straße — and then Pemberley.';
+    for (const find of ['PEMBERLEY', 'STRAẞE', 'ﬁ 𝄞', 'and  then']) {
+      expect(findPhrase(text, phraseOf(find), 0)).toBe(firstMatch(text, find));
+    }
+  });
+});
+
 describe('PhraseMatcher against a brute-force search', () => {
   /** Seeded PRNG (mulberry32) so the sweep is reproducible. */
   const seededRandom = (seed: number): (() => number) => {
@@ -309,6 +350,34 @@ describe('PhraseMatcher against a brute-force search', () => {
     }
     expect(matched).toBeGreaterThan(500);
   });
+
+  it('finds with findPhrase the same first match at or after every start offset as a search of the text from there', () => {
+    const random = seededRandom(82);
+    const alphabet = ['a', 'A', 'b', 'ſ', 's', 'ß', 'ẞ', 'ı', 'İ', '𝄞', ' ', '\n', '　'];
+    const pick = () => alphabet[Math.floor(random() * alphabet.length)] as string;
+    let matched = 0;
+    let skipped = 0;
+    for (let round = 0; round < 1_500; round++) {
+      const text = Array.from({ length: 5 + Math.floor(random() * 60) }, pick).join('');
+      const chars = [...text];
+      const at = Math.floor(random() * chars.length);
+      const find = chars.slice(at, at + 1 + Math.floor(random() * 6)).join('');
+      if (!compilePhrase(find)) continue;
+      // A UTF-16 start, so some fall between the halves of a surrogate pair.
+      const from = Math.floor(random() * (text.length + 2));
+      const inTail = bruteForce(text.slice(from), find);
+      const expected = inTail === undefined ? undefined : inTail + from;
+      const whole = bruteForce(text, find);
+      if (whole !== undefined && whole < from) skipped++;
+      if (expected !== undefined) matched++;
+      expect(
+        findPhrase(text, phraseOf(find), from),
+        `${JSON.stringify(find)} in ${JSON.stringify(text)} from ${from}`,
+      ).toBe(expected);
+    }
+    expect(matched).toBeGreaterThan(300);
+    expect(skipped).toBeGreaterThan(300);
+  });
 });
 
 describe('PhraseMatcher time', () => {
@@ -355,6 +424,28 @@ describe('PhraseMatcher time', () => {
           return () => firstMatch(text, find);
         },
         MAX_CPU_MS_PER_CHAR,
+        (large) => expect(large()).toBeUndefined(),
+      );
+    },
+    0,
+  );
+
+  /**
+   * Scales each doubling size so the text held runs 64 Ki to 4 Mi characters: an ASCII capture
+   * read to the 4 MiB read limit holds that many.
+   */
+  const TO_READ_LIMIT = 4_194_304 / 320_000;
+
+  it.each(WORST_CASES)(
+    'scans %s with findPhrase in linear time, over text up to the 4 MiB read limit',
+    async (_name, build) => {
+      await expectLinearDoubling(
+        (n) => {
+          const { text, find } = build(Math.round(n * TO_READ_LIMIT));
+          const phrase = phraseOf(find);
+          return () => findPhrase(text, phrase, 0);
+        },
+        MAX_CPU_MS_PER_CHAR * TO_READ_LIMIT,
         (large) => expect(large()).toBeUndefined(),
       );
     },

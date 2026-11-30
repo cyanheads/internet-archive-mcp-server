@@ -24,19 +24,25 @@ const LIMIT_CAP = 10_000;
 /** The largest `limit` accepted: the CDX server's documented per-query maximum. */
 const LIMIT_CEILING = 150_000;
 
+/** The `[field, value]` pairs of `fields` whose value is set, in order. */
+const setFields = (fields: Record<string, string | undefined>): [string, string][] =>
+  Object.entries(fields).filter((entry): entry is [string, string] => entry[1] !== undefined);
+
 /**
  * The one notice for a history page CDX listed no rows for — why it holds no captures, then
  * the continuation limitation the service reported, if any — since the framework keeps only
- * the last notice set. It names fields and quotes only values as sent to CDX (digits and a
- * status code), never the URL: a notice renders as live Markdown.
+ * the last notice set. It names fields and quotes only values as sent to CDX (digits, a status
+ * code, and a lowercased media type), never the URL: a notice renders as live Markdown.
  */
 function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): string {
   const matchType = cdxMatchType(query.url);
   const under = matchType === 'exact' ? '' : matchType;
-  const bounds = Object.entries({ from: query.from, to: query.to }).filter(
-    (entry): entry is [string, string] => entry[1] !== undefined,
-  );
-  const sent = query.statusFilter ? [...bounds, ['status_filter', query.statusFilter]] : bounds;
+  const bounds = setFields({ from: query.from, to: query.to });
+  const filters = setFields({
+    status_filter: query.statusFilter,
+    mimetype_filter: query.mimetypeFilter,
+  });
+  const sent = [...bounds, ...filters];
   let why: string;
   if (page.resumeKey) {
     why = `This page holds no captures; pass this response's resume_key as resume_key for the next page.`;
@@ -49,7 +55,7 @@ function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): str
   } else {
     const fixes = [
       ...(bounds.length > 0 ? [`widen ${bounds.map(([field]) => field).join(' and ')}`] : []),
-      ...(query.statusFilter ? ['remove status_filter'] : []),
+      ...filters.map(([field]) => `remove ${field}`),
     ];
     why = `No captures ${under ? `under this ${under}` : 'of this URL'} match ${sent.map(([field, value]) => `${field} "${value}"`).join(', ')}; ${fixes.join(', or ')}.`;
   }
@@ -59,7 +65,7 @@ function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): str
 export const iaFindSnapshots = tool('ia_find_snapshots', {
   title: 'Find Wayback Machine Snapshots',
   description:
-    'Find Wayback Machine snapshots of a URL. Mode "closest" returns the single nearest capture to a given timestamp, or the latest capture when timestamp is omitted, via the Availability API, falling back to a CDX closest-capture query when the Availability API finds no capture or answers with a rate limit, a server error, an unreadable response, or an error in place of a capture (one result). Mode "history" returns the full capture list via the CDX API — filterable by date range and HTTP status code, collapsed by default to one capture per day (collapse "timestamp:8"); collapse "timestamp:14" lists one row per distinct capture second, "digest" one row each time the content changed, and "urlkey" one row per URL, for a url ending in "*", which lists every URL under that prefix. Use history mode to survey how a page changed over time; use closest mode when you need the snapshot nearest a specific date. History mode returns up to limit records (at most 10,000 per call) and supports resume-key pagination for URLs with very large capture histories. A history query that no capture matches returns an empty snapshots list and a notice saying why.',
+    'Find Wayback Machine snapshots of a URL. Mode "closest" returns the single nearest capture to a given timestamp, or the latest capture when timestamp is omitted, via the Availability API, falling back to a CDX closest-capture query when the Availability API finds no capture or answers with a rate limit, a server error, an unreadable response, or an error in place of a capture (one result). Mode "history" returns the full capture list via the CDX API — filterable by date range, HTTP status code, and media type (mimetype_filter "application/pdf" lists only PDF captures), collapsed by default to one capture per day (collapse "timestamp:8"); collapse "timestamp:14" lists one row per distinct capture second, "digest" one row each time the content changed, and "urlkey" one row per URL, for a url ending in "*", which lists every URL under that prefix. Use history mode to survey how a page changed over time; use closest mode when you need the snapshot nearest a specific date. History mode returns up to limit records (at most 10,000 per call); the resume_key a page returns continues the same listing, for a url ending in "*" or starting with "*." too, and expires after one hour. A history query that no capture matches returns an empty snapshots list and a notice saying why.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -105,6 +111,20 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .describe(
         'Filter CDX results to a specific HTTP status code (history mode only). Must be a 3-digit numeric code. Example: "200" to return only successful captures.',
       ),
+    mimetype_filter: z
+      .union([
+        z.literal(''),
+        z
+          .string()
+          .max(255)
+          // No `i` flag: JSON Schema's `pattern` drops it, so a client would reject "UNK".
+          .regex(/^(?:[uU][nN][kK]|[\w!#$&^.+-]+\/[\w!#$&^.+-]+)$/)
+          .describe('A media type as CDX lists it, e.g. "application/pdf", or "unk".'),
+      ])
+      .optional()
+      .describe(
+        'Filter CDX results to one media type (history mode only): "type/subtype" as CDX lists it, such as "application/pdf", matched in any case and whether or not CDX lists parameters after it, or "unk" for captures CDX recorded no usable type for. A recapture of unchanged content is a "warc/revisit" row, which a filter for the page\'s own type leaves out. It applies alongside status_filter, before the collapse: with collapse "urlkey", a url ending in "*" lists each URL under the prefix that has a capture of that type.',
+      ),
     limit: z
       .number()
       .int()
@@ -130,7 +150,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .string()
       .optional()
       .describe(
-        "Opaque pagination key from a previous history mode response. Pass this to continue from where the last page left off. Server cursors expire after one hour and bind the URL and original filters; omit filters on continuation or repeat their original values. Page size may change. A wildcard url, or a key this server did not issue, pages by CDX's own key, which can omit the row at a page boundary; a wildcard page can instead return that row as a later capture of the same URL.",
+        "Opaque pagination key from a previous history mode response. Pass this to continue from where the last page left off. A key this server issues, for an exact url or a wildcard one, expires after one hour and binds the URL and original filters; omit filters on continuation or repeat their original values. Page size may change. A wildcard url pages by CDX's own key beneath it, which can omit the row at a page boundary or return it as a later capture of the same URL. A raw CDX key — one returned when cursor storage is unavailable, as its notice says, or one this server did not issue — holds no query, so send the same url, collapse, from, to, status_filter, and mimetype_filter with it; it can omit captures at page boundaries.",
       ),
   }),
 
@@ -154,7 +174,12 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
               .optional()
               .describe('Original URL as captured (history mode).'),
             digest: z.string().optional().describe('SHA-1 digest of the content (history mode).'),
-            length: z.string().optional().describe('Content length in bytes (history mode).'),
+            length: z
+              .string()
+              .optional()
+              .describe(
+                'Size in bytes of the compressed archive record that holds the capture, headers included (history mode): not the size of the page or file, and different between captures of the same content, so compare content with digest.',
+              ),
           })
           .describe('A single Wayback Machine snapshot record.'),
       )
@@ -183,7 +208,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .string()
       .optional()
       .describe(
-        "Why a history page holds no snapshots (no captures of the URL or under its wildcard, none matching the from, to, or status_filter sent, or none left past resume_key), pagination guidance, cap disclosure, or what CDX's own continuation can omit for a wildcard url or a resume_key the server did not issue, joined into one notice when several apply.",
+        "Why a history page holds no snapshots (no captures of the URL or under its wildcard, none matching the from, to, status_filter, or mimetype_filter sent, or none left past resume_key), pagination guidance, cap disclosure, that cursor storage is unavailable and which fields to send with the raw CDX key returned, or what CDX's own continuation can omit for a wildcard url or a raw CDX key, joined into one notice when several apply.",
       ),
   },
 
@@ -202,7 +227,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'An explicit URL or filter conflicts with the server history cursor.',
       recovery:
-        'Keep the original URL and omit collapse, from, to, and status_filter when continuing with resume_key, or restart without resume_key to change the query.',
+        'Keep the original URL and omit collapse, from, to, status_filter, and mimetype_filter when continuing with resume_key, or restart without resume_key to change the query.',
       severity: 'warning',
       thrownBy: 'service',
     },
@@ -313,6 +338,8 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       from: timestampOf('from'),
       to: timestampOf('to'),
       statusFilter: input.status_filter?.trim() || undefined,
+      // Media types are case-insensitive: lowercased, a value binds and quotes one way.
+      mimetypeFilter: input.mimetype_filter?.toLowerCase() || undefined,
       limit,
       collapse: collapseParam,
       resumeKey: input.resume_key?.trim() || undefined,
@@ -374,7 +401,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       if (snap.original_url)
         lines.push(`**Original URL:** ${markdownLink(snap.original_url, snap.original_url)}`);
       if (snap.digest) lines.push(`**Digest:** ${escapeMarkdownInline(snap.digest)}`);
-      if (snap.length) lines.push(`**Length:** ${escapeMarkdownInline(snap.length)}`);
+      if (snap.length) lines.push(`**Record Length:** ${escapeMarkdownInline(snap.length)}`);
       lines.push('');
     }
     if (result.resume_key) {

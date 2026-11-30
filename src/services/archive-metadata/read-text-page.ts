@@ -4,7 +4,7 @@
  * @module services/archive-metadata/read-text-page
  */
 
-import { type Phrase, PhraseMatcher } from './phrase-matcher.js';
+import { type Phrase, PhraseMatcher } from '../phrase-matcher.js';
 
 /** A restartable byte position, including the high surrogate already delivered to a caller. */
 export interface TextCheckpoint {

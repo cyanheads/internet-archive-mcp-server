@@ -3,6 +3,7 @@
  * @module tests/tools/ia-find-snapshots.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -376,7 +377,7 @@ describe('iaFindSnapshots', () => {
             '**MIME:** text/html',
             '**Original URL:** [https://example.com/](<https://example.com/>)',
             '**Digest:** ABCDEF1234',
-            '**Length:** 481',
+            '**Record Length:** 481',
             '',
             '## 20200602120000',
             `**Replay URL:** [${second}](<${second}>)`,
@@ -436,6 +437,18 @@ describe('iaFindSnapshots', () => {
           { url: 'example.com', from: '20160101', to: '20150101' },
           { records: [], complete: true },
           'No captures of this URL match from "20160101", to "20150101"; widen from and to.',
+        ],
+        [
+          'status_filter and mimetype_filter under a prefix, quoting the media type as sent',
+          { url: 'www.w3.org/WAI/*', status_filter: '200', mimetype_filter: 'Application/PDF' },
+          { records: [] },
+          'No captures under this prefix match status_filter "200", mimetype_filter "application/pdf"; remove status_filter, or remove mimetype_filter.',
+        ],
+        [
+          'from and mimetype_filter',
+          { url: 'example.com', from: '2015', mimetype_filter: 'unk' },
+          { records: [], complete: true },
+          'No captures of this URL match from "2015", mimetype_filter "unk"; widen from, or remove mimetype_filter.',
         ],
         [
           'a url ending in *',
@@ -735,6 +748,135 @@ describe('iaFindSnapshots', () => {
         expect(iaFindSnapshots.description).toContain('"digest"');
       });
     });
+
+    describe('mimetype_filter (#81)', () => {
+      /** A media type of 255 characters, the longest accepted. */
+      const LONGEST = `${'a'.repeat(127)}/${'b'.repeat(127)}`;
+
+      it.each([
+        ['application/pdf', 'application/pdf', 'application/pdf'],
+        ['Application/PDF', 'Application/PDF', 'application/pdf'],
+        ['image/svg+xml', 'image/svg+xml', 'image/svg+xml'],
+        ['application/vnd.ms-excel', 'application/vnd.ms-excel', 'application/vnd.ms-excel'],
+        ['unk', 'unk', 'unk'],
+        ['UNK', 'UNK', 'unk'],
+        ['warc/revisit', 'warc/revisit', 'warc/revisit'],
+        ['255 characters', LONGEST, LONGEST],
+      ])('sends %s to the service lowercased', async (_label, mimetype_filter, sent) => {
+        mockService.fetchHistory.mockResolvedValue(oneRecord);
+
+        const result = await runToolContract(iaFindSnapshots, {
+          url: 'example.com/*',
+          mode: 'history',
+          mimetype_filter,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockService.fetchHistory).toHaveBeenCalledWith(
+          expect.objectContaining({ mimetypeFilter: sent }),
+          expect.anything(),
+          CALL_DEADLINE,
+        );
+      });
+
+      it.each([
+        ['blank', { mimetype_filter: '' }],
+        ['omitted', {}],
+      ])('sends no mimetype filter when mimetype_filter is %s', async (_label, rest) => {
+        mockService.fetchHistory.mockResolvedValue(oneRecord);
+
+        await runToolContract(iaFindSnapshots, { url: 'example.com', mode: 'history', ...rest });
+
+        expect(mockService.fetchHistory).toHaveBeenCalledWith(
+          expect.objectContaining({ mimetypeFilter: undefined }),
+          expect.anything(),
+          CALL_DEADLINE,
+        );
+      });
+
+      it.each([
+        ['no "/"', 'pdf'],
+        ['a type alone', 'application'],
+        ['an empty subtype', 'application/'],
+        ['an empty type', '/pdf'],
+        ['a parameter', 'application/pdf;charset=utf-8'],
+        ['a wildcard subtype', 'application/*'],
+        ['a second "/"', 'text/html/x'],
+        ['inner whitespace', 'application/ pdf'],
+        ['leading whitespace', ' application/pdf'],
+        ['a trailing line break', 'application/pdf\n'],
+        ['256 characters', `${LONGEST}b`],
+      ])('rejects %s at the schema, before any lookup', async (_label, mimetype_filter) => {
+        const result = await runToolContract(iaFindSnapshots, {
+          url: 'example.com',
+          mode: 'history',
+          mimetype_filter,
+        });
+
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+        });
+        expect(contentText(result)).toMatch(
+          /mimetype_filter: (?:Invalid string: must match pattern|Too big: expected string to have <=255 characters)/,
+        );
+        expect(mockService.fetchHistory).not.toHaveBeenCalled();
+      });
+
+      it('is read in history mode only', async () => {
+        mockService.findClosest.mockResolvedValue({
+          snapshotUrl: 'https://web.archive.org/web/20200101120000/https://example.com',
+          timestamp: '20200101120000',
+          status: '200',
+        });
+
+        const result = await runToolContract(iaFindSnapshots, {
+          url: 'example.com',
+          mode: 'closest',
+          mimetype_filter: 'application/pdf',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockService.findClosest).toHaveBeenCalledWith(
+          'example.com',
+          undefined,
+          expect.anything(),
+          CALL_DEADLINE,
+        );
+      });
+
+      it('describes what a revisit row is, which a filter for the page’s own type leaves out', () => {
+        const described = iaFindSnapshots.input.shape.mimetype_filter.description ?? '';
+
+        expect(described).toContain('history mode only');
+        expect(described).toContain('"warc/revisit"');
+        expect(described).toContain('"unk"');
+      });
+
+      it('advertises a JSON Schema pattern that accepts what the server accepts', () => {
+        /** Every `pattern` under mimetype_filter in the input's JSON Schema, as a client reads it. */
+        const patterns: string[] = [];
+        const collect = (node: unknown): void => {
+          if (!node || typeof node !== 'object') return;
+          for (const [key, value] of Object.entries(node)) {
+            if (key === 'pattern' && typeof value === 'string') patterns.push(value);
+            else collect(value);
+          }
+        };
+        const schema = z.toJSONSchema(iaFindSnapshots.input, { io: 'input' }) as {
+          properties: Record<string, unknown>;
+        };
+        collect(schema.properties.mimetype_filter);
+
+        expect(patterns).toHaveLength(1);
+        const advertised = new RegExp(patterns[0] as string);
+        for (const value of ['application/pdf', 'Application/PDF', 'unk', 'UNK', 'Unk']) {
+          expect(advertised.test(value), value).toBe(true);
+        }
+        for (const value of ['pdf', 'application/', 'unknown', 'application/pdf;charset=utf-8']) {
+          expect(advertised.test(value), value).toBe(false);
+        }
+      });
+    });
   });
 
   describe('a Wayback capture URL as url (#59)', () => {
@@ -904,6 +1046,16 @@ describe('iaFindSnapshots', () => {
   });
 
   describe('format', () => {
+    it('describes length as the archive record’s size, not the page’s, pointing at digest (#80)', () => {
+      const snapshot = iaFindSnapshots.output.shape.snapshots.element;
+      const described = snapshot.shape.length.description ?? '';
+
+      expect(described).toContain('compressed archive record');
+      expect(described).toContain('headers included');
+      expect(described).toContain('not the size of the page');
+      expect(described).toContain('digest');
+    });
+
     it('renders snapshot timestamp and replay URL in text', () => {
       const result = {
         snapshots: [
