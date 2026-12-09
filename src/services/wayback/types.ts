@@ -110,13 +110,24 @@ export interface SnapshotContent {
    * it passed through none. Wayback's own redirects to a nearest capture are not listed.
    */
   redirects?: ArchivedRedirect[] | undefined;
-  /** Replay URL of the capture Wayback served — where the replay's redirects ended. */
+  /**
+   * Set only by an as-archived read (`fetchContent`'s `asArchived`): where the capture
+   * redirects, as an absolute http(s) URL without its fragment — an archived redirect's
+   * `Location` target, or the URL an HTML capture's meta refresh names when that is not the
+   * page's own URL. Absent when the capture names neither.
+   */
+  redirectTarget?: string | undefined;
+  /**
+   * Replay URL of the capture Wayback served — where the replay's redirects ended; its `id_`
+   * form after an as-archived read.
+   */
   replayUrl: string;
   /** HTTP status Wayback replayed the served capture with. */
   status: string;
   /**
    * The capture's whole text, read from at most `REPLAY_BYTE_CEILING` bytes: an HTML page
-   * stripped to plain text, or another text type's body as archived.
+   * stripped to plain text, or another text type's body as archived; empty for an archived
+   * redirect an as-archived read ended on.
    */
   text: string;
   /** Capture timestamp (YYYYMMDDHHMMSS) read from `replayUrl`, when it carries one. */

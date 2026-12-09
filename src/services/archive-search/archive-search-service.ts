@@ -144,13 +144,12 @@ function requireLetterOrDigit(value: string, field: 'creator' | 'language', ctx:
  * The Solr `q` for a search: the caller's query, then each filter ANDed. With a filter, the
  * query is parenthesized so the filter binds to all of it — `tesla OR edison AND
  * mediatype:"texts"` filters only `edison` (10,606 texts against 18,202). Every value is quoted
- * or validated to prevent query injection; an invalid date or filter value, or a query ending in
- * a backslash that escapes nothing, throws here, before any request. Advanced Search cannot
- * parse that backslash: alone it is a syntax error, and inside the wrap it escapes the `)`.
+ * or validated to prevent query injection: `bounds` come from `dateBoundary`, and an invalid
+ * filter value, or a query ending in a backslash that escapes nothing, throws here, before any
+ * request. Advanced Search cannot parse that backslash: alone it is a syntax error, and inside
+ * the wrap it escapes the `)`.
  */
-function searchQuery(params: SearchParams, ctx: Context): string {
-  const from = dateBoundary(params.dateFrom, 'date_from', ctx);
-  const to = dateBoundary(params.dateTo, 'date_to', ctx);
+function searchQuery(params: SearchParams, { from, to }: DateBounds, ctx: Context): string {
   const filters: string[] = [];
   if (params.mediatype) filters.push(`mediatype:"${solrEscape(params.mediatype)}"`);
   if (params.collection) filters.push(`collection:"${solrEscape(params.collection)}"`);
@@ -209,6 +208,22 @@ function dateBoundary(
   return `${match[1]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
 
+/** A search's inclusive date bounds as `dateBoundary` expands them, `*` for an open side. */
+interface DateBounds {
+  from: string;
+  to: string;
+}
+
+/**
+ * Whether both bounds are set and `from` is a later day than `to`, a range Advanced Search
+ * answers with no items. Both are `YYYY-MM-DD`, which sorts as the days do, and a year or month
+ * has already been expanded to its first day as `from` and its last as `to`: `2020-07` /
+ * `2020-06-30` is inverted, while `2015-06` / `2015` and `2020-12-31` / `2020` are not.
+ */
+function inverted({ from, to }: DateBounds): boolean {
+  return from !== '*' && to !== '*' && from > to;
+}
+
 /** Parameters for the search method. */
 export interface SearchParams {
   collection?: string | undefined;
@@ -253,9 +268,16 @@ export class ArchiveSearchService {
    * Each row's title, creator, mediatype, date, publicdate, and collection are read through
    * `stringOrList`: a value of any other shape, and a mediatype list, is left out of that row.
    * Its downloads, avg_rating, and num_reviews are kept only when each is a number.
+   * A date range whose `dateFrom` starts after its `dateTo` ends is sent as given, matches
+   * nothing, and is reported as `dateRangeInverted`.
    */
   search(params: SearchParams, ctx: Context, deadline: CallDeadline): Promise<SearchResult> {
-    const q = searchQuery(params, ctx);
+    const bounds: DateBounds = {
+      from: dateBoundary(params.dateFrom, 'date_from', ctx),
+      to: dateBoundary(params.dateTo, 'date_to', ctx),
+    };
+    const q = searchQuery(params, bounds, ctx);
+    const dateRangeInverted = inverted(bounds);
     return withRetry(
       async ({ signal }) => {
         deadline.assertTimeLeft();
@@ -312,7 +334,7 @@ export class ArchiveSearchService {
         });
 
         ctx.log.debug('Search completed', { query: q, totalFound, count: items.length });
-        return { items, totalFound, page, rows };
+        return { items, totalFound, page, rows, dateRangeInverted };
       },
       {
         // No `operation` label: withRetry copies it into an exhausted error's data, which reaches the caller.

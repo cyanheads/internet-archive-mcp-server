@@ -41,18 +41,28 @@ export interface ArchiveItemMetadata {
   /** When the item was added: `YYYY-MM-DD HH:MM:SS` in UTC, on some records a bare date. */
   addeddate?: string | string[];
   collection?: string | string[];
+  /** Who supplied the item, such as the library holding a scanned book. */
+  contributor?: string | string[];
+  /** Place or period the item covers, as free text. */
+  coverage?: string | string[];
   creator?: string | string[];
   date?: string | string[];
   /** Plain-text lines converted from the stored HTML (`descriptionToText`). */
   description?: string | string[];
   identifier: string;
+  /** Archival Resource Key(s), from the `identifier-ark` key. */
+  identifier_ark?: string | string[];
   /** `imagecount` of a `texts` item: scanned page images, covers and calibration cards included. */
   image_count?: number;
   isbn?: string | string[];
   language?: string | string[];
   lccn?: string | string[];
   licenseurl?: string | string[];
+  /** Transfer chain of a recording, e.g. `MC>CDR>EAC>WAV>FLAC`. */
+  lineage?: string | string[];
   mediatype?: string | string[];
+  /** Free text relayed as stored, line breaks included; never converted like `description`. */
+  notes?: string | string[];
   /** OCLC number(s), from the `oclc-id` key. */
   oclc_id?: string | string[];
   openlibrary_edition?: string | string[];
@@ -63,8 +73,19 @@ export interface ArchiveItemMetadata {
   rights?: string | string[];
   /** Running time of an audio or video item as catalogued: `HH:MM:SS`, `MM:SS`, or free text. */
   runtime?: string | string[];
+  /**
+   * Where the item came from, such as a recording chain or an origin URL: free text relayed as
+   * stored, never converted like `description`.
+   */
+  source?: string | string[];
   subject?: string | string[];
+  /** Who recorded a performance. */
+  taper?: string | string[];
   title?: string | string[];
+  /** Who transferred a recording to digital files. */
+  transferer?: string | string[];
+  /** Venue of a recorded performance. */
+  venue?: string | string[];
   volume?: string | string[];
 }
 
@@ -94,4 +115,9 @@ export interface TextContent {
   sourceFileBytes?: number;
   /** Extracted text slice. */
   text: string;
+  /**
+   * The file's length, the first offset whose slice is empty: present only on a slice read without
+   * `find` that reached the end of the file (`hasMore` false). Absent, the length is unknown.
+   */
+  totalChars?: number;
 }

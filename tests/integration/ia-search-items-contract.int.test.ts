@@ -306,6 +306,113 @@ describe('ia_search_items Gregorian date bounds', () => {
   });
 });
 
+describe('ia_search_items inverted date range (#91)', () => {
+  const BROADEN =
+    'Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).';
+  const SWAP = 'date_from is after date_to, so swap them or correct one.';
+
+  /** Answers every request with an empty page, so the request list shows any request made. */
+  const routeAllEmpty = () =>
+    http.route({
+      match: () => true,
+      respond: () => Response.json({ response: { numFound: 0, start: 0, docs: [] } }),
+    });
+
+  /** Each request made, as origin and path. */
+  const requested = () =>
+    http.calls.map((c) => {
+      const url = new URL(c.request.url);
+      return `${url.origin}${url.pathname}`;
+    });
+
+  it.each([
+    ['2025', '2020', '2025-01-01 TO 2020-12-31', true],
+    ['2021', '2020-12-31', '2021-01-01 TO 2020-12-31', true],
+    ['2020-07', '2020-06-30', '2020-07-01 TO 2020-06-30', true],
+    ['2020-07-01', '2020-06', '2020-07-01 TO 2020-06-30', true],
+    ['2024-02-29', '2023-01-01', '2024-02-29 TO 2023-01-01', true],
+    ['2015', '2015', '2015-01-01 TO 2015-12-31', false],
+    ['2020-06-15', '2020-06-15', '2020-06-15 TO 2020-06-15', false],
+    ['2015-06', '2015', '2015-06-01 TO 2015-12-31', false],
+    ['2015', '2015-06', '2015-01-01 TO 2015-06-30', false],
+    ['2020-12-31', '2020', '2020-12-31 TO 2020-12-31', false],
+    ['2020-06-15', '2020-06', '2020-06-15 TO 2020-06-30', false],
+  ])(
+    'date_from %j, date_to %j (sent as %s), inverted: %s, after one request',
+    async (date_from, date_to, range, inverted) => {
+      routeAllEmpty();
+
+      const result = await runToolContract(iaSearchItems, {
+        query: 'seattle',
+        mediatype: 'texts',
+        date_from,
+        date_to,
+      });
+
+      const notice = `No items matched "seattle" with mediatype "texts", date_from "${date_from}", date_to "${date_to}"${inverted ? `; ${SWAP}` : `. ${BROADEN}`}`;
+      expect(result.isError).toBeFalsy();
+      expect(requested()).toEqual(['https://archive.org/advancedsearch.php']);
+      expect(solrQueries()).toEqual([`(seattle) AND mediatype:"texts" AND date:[${range}]`]);
+      expect(result.structuredContent).toEqual({
+        items: [],
+        total_found: 0,
+        page: 1,
+        rows: 50,
+        notice,
+      });
+      expect(contentText(result)).toContain(notice);
+    },
+  );
+
+  it.each([
+    [{ date_from: '2025' }, 'date:[2025-01-01 TO *]', 'date_from "2025"'],
+    [{ date_to: '2020' }, 'date:[* TO 2020-12-31]', 'date_to "2020"'],
+  ])('keeps the broader-terms advice for the one-sided range %j', async (bounds, clause, named) => {
+    routeAllEmpty();
+
+    const result = await runToolContract(iaSearchItems, { query: 'seattle', ...bounds });
+
+    const notice = `No items matched "seattle" with ${named}. ${BROADEN}`;
+    expect(requested()).toEqual(['https://archive.org/advancedsearch.php']);
+    expect(solrQueries()).toEqual([`(seattle) AND ${clause}`]);
+    expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
+    expect(contentText(result)).toContain(notice);
+  });
+
+  it('rejects an impossible bound before any request, naming no inverted range', async () => {
+    routeAllEmpty();
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'seattle',
+      date_from: '2025',
+      date_to: '2020-02-30',
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_date_range', field: 'date_to' } },
+    });
+    expect(contentText(result)).not.toContain('swap');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('joins the direction notice after the inverted-range notice', async () => {
+    routeAllEmpty();
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'seattle',
+      date_from: '2025',
+      date_to: '2020',
+      sort: 'downloads',
+    });
+
+    const notice = `No items matched "seattle" with date_from "2025", date_to "2020"; ${SWAP} sort gives no direction for "downloads", so it was sent as "downloads asc", ascending; add desc for descending, e.g. "downloads desc".`;
+    expect(requested()).toEqual(['https://archive.org/advancedsearch.php']);
+    expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
+    expect(contentText(result)).toContain(notice);
+  });
+});
+
 describe('ia_search_items sort order sent upstream', () => {
   it.each([
     ['the default', {}, ['downloads desc', 'identifier asc']],
@@ -332,7 +439,24 @@ describe('ia_search_items sort order sent upstream', () => {
     ['downloads asc', ['downloads asc', 'identifier asc']],
     ['random', ['random']],
     [' random asc ', ['random asc']],
-    ['RANDOM', ['RANDOM']],
+    ['RANDOM', ['random']],
+    ['Random DESC', ['random desc']],
+    ['-RANDOM', ['random desc']],
+    ['random:ASC', ['random asc']],
+    ['-downloads', ['downloads desc', 'identifier asc']],
+    ['downloads:desc', ['downloads desc', 'identifier asc']],
+    ['downloads:DESC', ['downloads desc', 'identifier asc']],
+    ['downloads:Desc', ['downloads desc', 'identifier asc']],
+    ['downloads:ASC', ['downloads asc', 'identifier asc']],
+    ['downloads :desc', ['downloads desc', 'identifier asc']],
+    ['downloads: DESC', ['downloads desc', 'identifier asc']],
+    ['downloads \t:  desc', ['downloads desc', 'identifier asc']],
+    ['-downloads, publicdate:DESC', ['downloads desc,publicdate desc', 'identifier asc']],
+    ['-downloads asc', ['-downloads asc', 'identifier asc']],
+    ['-downloads desc', ['-downloads desc', 'identifier asc']],
+    ['downloads:desc asc', ['downloads:desc asc', 'identifier asc']],
+    ['- downloads', ['- downloads', 'identifier asc']],
+    ['downloads desc,,publicdate desc', ['downloads desc,,publicdate desc', 'identifier asc']],
     ['date desc extra', ['date desc extra', 'identifier asc']],
   ])('sends sort %j with its direction normalized and no notice', async (sort, sorts) => {
     routeSearch(1, [{ identifier: 'a' }]);
@@ -355,6 +479,11 @@ describe('ia_search_items sort order sent upstream', () => {
       'downloads,date DESC, publicdate',
       ['downloads asc,date desc,publicdate asc', 'identifier asc'],
       'sort gives no direction for "downloads", "publicdate", so they were sent as "downloads asc", "publicdate asc", ascending; add desc for descending, e.g. "downloads desc".',
+    ],
+    [
+      '-downloads,publicdate,date:desc',
+      ['downloads desc,publicdate asc,date desc', 'identifier asc'],
+      'sort gives no direction for "publicdate", so it was sent as "publicdate asc", ascending; add desc for descending, e.g. "publicdate desc".',
     ],
   ])('sends a field with no direction in %j ascending, noting it', async (sort, sorts, notice) => {
     routeSearch(1, [{ identifier: 'a' }]);
@@ -441,6 +570,8 @@ describe('ia_search_items sort order sent upstream', () => {
     const description = iaSearchItems.input.shape.sort.description ?? '';
     expect(description).toContain('asc or desc in any case');
     expect(description).toContain('a field with no direction sorts ascending, with a notice');
+    expect(description).toContain('"-downloads" and "downloads:desc" also mean "downloads desc"');
+    expect(description).toContain('random in any case');
   });
 });
 
@@ -862,6 +993,27 @@ describe('ia_search_items filter and sort text in linear time', () => {
     ['sort', 'a field and a whitespace run', (n: number) => `1${' '.repeat(n - 2)}x`],
     ['sort', 'fields with no direction', (n: number) => fill('1,', n)],
     ['sort', 'commas only', (n: number) => ','.repeat(n)],
+    ['sort', 'a dash and one digit run', (n: number) => `-${'1'.repeat(n - 1)}`],
+    ['sort', 'one digit run, a colon, and a direction', (n: number) => `${'1'.repeat(n - 5)}:DESC`],
+    [
+      'sort',
+      'whitespace runs around a colon',
+      (n: number) =>
+        `1${' '.repeat(Math.floor((n - 6) / 2))}:${' '.repeat(Math.ceil((n - 6) / 2))}desc`,
+    ],
+    ['sort', 'a colon and a whitespace run', (n: number) => `1:${' '.repeat(n - 3)}x`],
+    [
+      'sort',
+      'a dash, one digit run, and a colon direction',
+      (n: number) => `-${'1'.repeat(n - 6)}:desc`,
+    ],
+    [
+      'sort',
+      'a dash and one long line ending in a break',
+      (n: number) => `-${'1'.repeat(n - 3)}\ny`,
+    ],
+    ['sort', 'line breaks throughout after a colon', (n: number) => `1:${fill('  \r\n', n - 3)}x`],
+    ['sort', 'dashed and colon-directed fields', (n: number) => fill('-1,1:desc,', n)],
   ])(
     'handles a %s of %s in linear time',
     async (field, _shape, build) => {
@@ -1210,6 +1362,21 @@ describe('ia_search_items row fields of another shape', () => {
       field: 'creator',
       shape: 'a list holding a number',
       value: ['Dickens, Charles, 1812-1870', 1812],
+      item: {
+        identifier: 'achristmascarol19505gut',
+        title: 'A Christmas Carol',
+        mediatype: 'texts',
+        date: '1843-01-01T00:00:00Z',
+        publicdate: '2014-10-24T16:15:43Z',
+        downloads: 812,
+        collection: ['gutenberg', 'americana'],
+      },
+      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
+    },
+    {
+      field: 'creator',
+      shape: 'an empty list',
+      value: [],
       item: {
         identifier: 'achristmascarol19505gut',
         title: 'A Christmas Carol',

@@ -8,7 +8,8 @@
  * page's own markup leaves unrendered — a `<template>` that declares no
  * shadow root, or a phrasing element its start tag hides — reads as nothing;
  * `htmlToTextAndAnchors` also returns, from the same scan, where each rendered `<a href>`
- * sits in that text and the page's first `<base href>`. `descriptionToText` reads an item
+ * sits in that text, the page's first `<base href>`, and the URL its meta refresh names.
+ * `descriptionToText` reads an item
  * description — HTML from the Archive's upload editor, or plain text — as lines by its own
  * rules. The result is plain text for a model to read — it is never rendered as HTML.
  *
@@ -594,27 +595,43 @@ export interface PageAnchor {
   text: string;
 }
 
-/** A page's text with its `<a href>` elements and the `href` of its first `<base href>`. */
+/**
+ * A page's text with its `<a href>` elements, the `href` of its first `<base href>`, and the
+ * URL its meta refresh names.
+ */
 export interface AnchoredText {
   /** The page's `<a href>` elements in document order. */
   anchors: PageAnchor[];
   /** The `href` of the first `<base>` element that has one, character references decoded. */
   baseHref: string | undefined;
+  /**
+   * The URL the page's meta refresh names, as written after its delay (`refreshUrl`),
+   * character references decoded; undefined when the page has none or its refresh names no
+   * URL. The refresh read is the first `<meta>` whose `http-equiv` is `refresh` in any ASCII
+   * case and whose `content` the refresh steps accept, as a browser applies only that one;
+   * one inside a `<template>` or a `<noscript>` is not read, since a browser running scripts
+   * reads neither as markup.
+   */
+  refresh: string | undefined;
   /** The page text, exactly as `htmlToText` reads it. */
   text: string;
 }
 
 /**
- * A page's `<a href>` elements and first `<base href>`, recorded as the scan passes their
- * tags by the length of the page text written at each. An anchor holds the text written
- * between its start tag and its end tag, the next `<a>` start tag (which closes it, as in a
- * browser), or the end of the page.
+ * A page's `<a href>` elements, first `<base href>`, and meta refresh, recorded as the scan
+ * passes their tags, an anchor by the length of the page text written at each. An anchor
+ * holds the text written between its start tag and its end tag, the next `<a>` start tag
+ * (which closes it, as in a browser), or the end of the page.
  */
 class PageAnchors {
   private readonly spans: { href: string; from: number; to: number }[] = [];
   /** The anchor whose end has not come yet, and the text length at its start tag. */
   private open: { href: string; from: number } | undefined;
   private baseHref: string | undefined;
+  /** The accepted meta refresh, once one has come: the URL it names, if any. */
+  private refresh: { url: string | undefined } | undefined;
+  /** A `<noscript>` start tag has come with no end tag since. */
+  private inNoscript = false;
 
   /** An `<a>` start tag: it closes the open anchor, and opens one when it has an `href`. */
   start(href: string | undefined, at: number): void {
@@ -634,6 +651,36 @@ class PageAnchors {
     this.baseHref ??= href;
   }
 
+  /** A `<noscript>` start or end tag: what lies between is text to a browser running scripts. */
+  noscript(kind: TagKind): void {
+    this.inNoscript = kind === 'start';
+  }
+
+  /**
+   * A `<meta>` start tag whose attributes run from `from` to `to`. Until a refresh has been
+   * accepted, one outside `<noscript>` whose first `http-equiv` is `refresh` in any ASCII
+   * case and whose first `content`, references decoded, `refreshUrl` accepts is the page's
+   * refresh; any other is passed over, as a browser passes over a refresh it cannot parse.
+   */
+  meta(html: string, from: number, to: number): void {
+    if (this.refresh || this.inNoscript) return;
+    let equiv: string | undefined;
+    let content: string | undefined;
+    readAttributes(html, from, to, (nameStart, nameEnd, valueStart, valueEnd) => {
+      const value = valueStart < 0 ? '' : html.slice(valueStart, valueEnd);
+      if (equiv === undefined && attributeNameIs(html, nameStart, nameEnd, 'http-equiv')) {
+        equiv = value;
+      } else if (content === undefined && attributeNameIs(html, nameStart, nameEnd, 'content')) {
+        content = value;
+      }
+      return equiv !== undefined && content !== undefined;
+    });
+    if (equiv === undefined || decodeReferences(equiv).toLowerCase() !== 'refresh' || !content) {
+      return;
+    }
+    this.refresh = refreshUrl(decodeReferences(content));
+  }
+
   /**
    * The anchors in `text`, the page text the scan wrote, an open one ending with it. Text
    * written after a start tag begins with the separators that waited before it, so an
@@ -647,8 +694,54 @@ class PageAnchors {
       return { href: decodeReferences(href), offset, text: collapseSpace(text.slice(offset, to)) };
     });
     const baseHref = this.baseHref === undefined ? undefined : decodeReferences(this.baseHref);
-    return { anchors, baseHref, text };
+    return { anchors, baseHref, refresh: this.refresh?.url, text };
   }
+}
+
+/**
+ * The URL a meta refresh's `content` names, read by the HTML standard's shared declarative
+ * refresh steps; undefined when they reject it. After leading ASCII whitespace comes the
+ * delay — digits, or a `.` when there are none, then any run of digits and dots — which
+ * ends the content or is followed by `;`, `,`, or whitespace; anything else rejects it. With
+ * nothing after the delay and its separator, the refresh reloads the page itself and names
+ * no URL (`{ url: undefined }`). Otherwise the rest is the URL, unless it starts with `url`
+ * in any case followed, after optional whitespace, by `=`: then the URL starts after the
+ * `=` and the whitespace after it. A URL starting with `'` or `"` (any rest that does not
+ * start with `u` included) runs to the next such quote, or to the end. One forward pass and
+ * one search for the closing quote, so linear in the length of `content`.
+ */
+function refreshUrl(content: string): { url: string | undefined } | undefined {
+  const isDigit = (code: number) => code >= 0x30 && code <= 0x39;
+  let at = 0;
+  const skipSpace = () => {
+    while (at < content.length && isSpace(content.charCodeAt(at))) at++;
+  };
+  skipSpace();
+  if (!isDigit(content.charCodeAt(at)) && content[at] !== '.') return;
+  while (at < content.length && (isDigit(content.charCodeAt(at)) || content[at] === '.')) at++;
+  if (at < content.length) {
+    const separator = content[at];
+    if (separator !== ';' && separator !== ',' && !isSpace(content.charCodeAt(at))) return;
+    skipSpace();
+    if (content[at] === ';' || content[at] === ',') at++;
+    skipSpace();
+  }
+  if (at >= content.length) return { url: undefined };
+  const rest = content.slice(at);
+  const quoted = () => {
+    const quote = content[at];
+    if (quote !== "'" && quote !== '"') return content.slice(at);
+    const close = content.indexOf(quote, at + 1);
+    return content.slice(at + 1, close < 0 ? undefined : close);
+  };
+  if (content[at]?.toLowerCase() !== 'u') return { url: quoted() };
+  if (content.slice(at + 1, at + 3).toLowerCase() !== 'rl') return { url: rest };
+  at += 3;
+  skipSpace();
+  if (content[at] !== '=') return { url: rest };
+  at++;
+  skipSpace();
+  return { url: quoted() };
 }
 
 /** Whether a markup construct is a start tag or an end tag; a comment, declaration, or processing instruction is neither. */
@@ -774,7 +867,7 @@ class UnrenderedParts {
   }
 }
 
-/** A page's text, built by one scan that also hands its `<a>` and `<base>` tags to `anchors` when given. */
+/** A page's text, built by one scan that also hands its `<a>`, `<base>`, `<meta>`, and `<noscript>` tags to `anchors` when given. */
 function pageText(html: string, anchors?: PageAnchors): string {
   const lines = new PageLines();
   const unrendered = new UnrenderedParts();
@@ -789,9 +882,11 @@ function pageText(html: string, anchors?: PageAnchors): string {
       const name = elementName(html, nameAt);
       const isTag = isAsciiLetter(html.charCodeAt(nameAt));
       const kind = isTag ? (isEndTag ? 'end' : 'start') : undefined;
-      // Hiding an element changes how it renders, not the page's base URL; a template's content is not in the page.
-      if (anchors && name === 'base' && kind === 'start' && !unrendered.inTemplate) {
-        anchors.base(hrefOf(html, nameAt + 4, end));
+      // Hiding an element changes how it renders, not the page's base URL or its refresh; a template's content is not in the page.
+      if (anchors && kind !== undefined && !unrendered.inTemplate) {
+        if (name === 'noscript') anchors.noscript(kind);
+        else if (kind === 'start' && name === 'base') anchors.base(hrefOf(html, nameAt + 4, end));
+        else if (kind === 'start' && name === 'meta') anchors.meta(html, nameAt + 4, end);
       }
       // An `</a>` with no `<a>` open is one the HTML parser drops, so it ends no link.
       const endsLink = kind === 'end' && name === 'a' && unrendered.inAnchor;
@@ -846,13 +941,13 @@ export function htmlToText(html: string): string {
 
 /**
  * The text `htmlToText` reads from a page, with the page's `<a href>` elements (each
- * anchor's `href`, where its text starts, and that text on one line) and the `href` of its
- * first `<base href>`, from the same scan. An `<a>` without an `href` is no link, but its
- * start tag still closes an open one; a hidden `<a>` closes the open one and is no link.
- * An `<a>` inside a comment or a script or style body is not markup, and one inside a
- * `<template>` or a hidden element's content is not rendered, so neither is a link; one
- * inside a declarative shadow root is rendered and is a link. A `<base>` inside a template
- * is not read either.
+ * anchor's `href`, where its text starts, and that text on one line), the `href` of its
+ * first `<base href>`, and the URL its meta refresh names (`AnchoredText.refresh`), from
+ * the same scan. An `<a>` without an `href` is no link, but its start tag still closes an
+ * open one; a hidden `<a>` closes the open one and is no link. An `<a>` inside a comment or
+ * a script or style body is not markup, and one inside a `<template>` or a hidden element's
+ * content is not rendered, so neither is a link; one inside a declarative shadow root is
+ * rendered and is a link. A `<base>` or `<meta>` inside a template is not read either.
  */
 export function htmlToTextAndAnchors(html: string): AnchoredText {
   const anchors = new PageAnchors();

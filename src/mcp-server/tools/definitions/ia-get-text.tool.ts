@@ -60,7 +60,7 @@ export const iaGetText = tool('ia_get_text', {
       .min(0)
       .optional()
       .describe(
-        'Character offset to start reading from (default 0); with find, where the search starts. For sequential pages use next_continuation as continuation instead. Omit char_offset when using continuation.',
+        "Character offset to start reading from (default 0); with find, where the search starts. For sequential pages use next_continuation as continuation instead. Omit char_offset when using continuation. Without find, an offset above 0 at or past the end of the file returns empty text and a notice giving the file's length in characters.",
       ),
     continuation: z
       .string()
@@ -128,7 +128,7 @@ export const iaGetText = tool('ia_get_text', {
       .string()
       .optional()
       .describe(
-        'Explains a max_chars clamp or why efficient continuation is unavailable, with the next char_offset or end-of-document status; that find matched nothing from char_offset to the end of source_file; or — when file was omitted — how many readable text files the item holds and how to list them.',
+        "Explains a max_chars clamp; why efficient continuation is unavailable, with the char_offset to continue from; that a char_offset above 0, read without find, is at or past the end of source_file, giving the file's length in characters; that find matched nothing from char_offset to the end of source_file; or — when file was omitted — how many readable text files the item holds and how to list them.",
       ),
   },
 
@@ -257,13 +257,23 @@ export const iaGetText = tool('ia_get_text', {
         `No match for find in "${result.sourceFile}" from char_offset ${result.charOffset.toLocaleString('en-US')} to its end. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`,
       );
     }
-    if (result.continuationNotice) notices.push(result.continuationNotice);
-    if (input.max_chars !== undefined && input.max_chars > ceiling) {
-      const next = result.hasMore
-        ? `Continue from char_offset ${(result.charOffset + maxChars).toLocaleString('en-US')}.`
-        : 'This page reaches the end of the document.';
+    // totalChars comes only with a page read to the end without find; the empty page at 0 of an empty file needs no notice.
+    if (
+      result.totalChars !== undefined &&
+      result.charOffset > 0 &&
+      result.charOffset >= result.totalChars
+    ) {
       notices.push(
-        `max_chars ${input.max_chars.toLocaleString('en-US')} is above this server's maximum of ${ceiling.toLocaleString('en-US')} characters per call, so this page holds up to ${ceiling.toLocaleString('en-US')}. ${next}`,
+        result.totalChars === 0
+          ? `char_offset ${result.charOffset} is past the end of "${result.sourceFile}", which is empty.`
+          : `char_offset ${result.charOffset} is at or past the end of "${result.sourceFile}" (${result.totalChars} characters); use a char_offset below ${result.totalChars}.`,
+      );
+    }
+    if (result.continuationNotice) notices.push(result.continuationNotice);
+    // The clamp stops at the clamp: has_more, next_continuation, and the service's continuation notice say where to go next.
+    if (input.max_chars !== undefined && input.max_chars > ceiling) {
+      notices.push(
+        `max_chars ${input.max_chars.toLocaleString('en-US')} is above this server's maximum of ${ceiling.toLocaleString('en-US')} characters per call, so this page holds up to ${ceiling.toLocaleString('en-US')}.`,
       );
     }
     if (result.textFiles) notices.push(textFilesNotice(result.textFiles));

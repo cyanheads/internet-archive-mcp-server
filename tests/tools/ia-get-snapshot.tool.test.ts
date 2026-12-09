@@ -13,7 +13,7 @@ import {
   getEnrichment,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { markdown } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
@@ -967,6 +967,117 @@ describe('iaGetSnapshot', () => {
     );
   });
 
+  describe('a wildcard url (#89)', () => {
+    const errorOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      (result.structuredContent as { error: { message: string } }).error;
+    const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+    const recovery = iaGetSnapshot.errors?.find((e) => e.reason === 'wildcard_url')?.recovery;
+
+    it('declares wildcard_url as a ValidationError warning whose recovery routes through history mode and the literal read', () => {
+      expect(iaGetSnapshot.errors?.find((e) => e.reason === 'wildcard_url')).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        severity: 'warning',
+        recovery: expect.stringMatching(
+          /history mode.*collapse "urlkey".*original_url.*full 14-digit timestamp/,
+        ),
+      });
+    });
+
+    it.each([
+      ['a trailing * and a blank timestamp', 'https://example.com/*', '', 'https://example.com/*'],
+      [
+        'a trailing * and a 4-digit timestamp',
+        'https://example.com/*',
+        '2020',
+        'https://example.com/*',
+      ],
+      ['a leading *. and a blank timestamp', '*.example.com', '', '*.example.com'],
+      [
+        'a capture URL whose 4-digit timestamp leaves the lookup to run on its wildcard original',
+        'web.archive.org/web/2020/https://example.com/*',
+        '',
+        'https://example.com/*',
+      ],
+    ])(
+      'fails %s as wildcard_url on both surfaces, before any request',
+      async (_label, url, timestamp, named) => {
+        const result = await runToolContract(iaGetSnapshot, { url, timestamp });
+
+        expect(mockService.findClosest).not.toHaveBeenCalled();
+        expect(mockService.buildReplayUrl).not.toHaveBeenCalled();
+        expect(mockService.fetchContent).not.toHaveBeenCalled();
+        expect(recovery).toBeDefined();
+        const error = errorOf(result);
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'wildcard_url', recovery: { hint: recovery } },
+        });
+        expect(error.message.startsWith(`${named} `)).toBe(true);
+        expect(error.message).toContain('a full 14-digit timestamp reads the URL literally');
+        // content[] carries the message and recovery Markdown-escaped, so each `*` reads back as itself.
+        const text = textOf(result);
+        expect(text).toContain(`Error: ${escapeMarkdownInline(error.message)}`);
+        expect(text).toContain(`Recovery: ${escapeMarkdownInline(recovery ?? '')}`);
+        expect(text).toContain('(reason wildcard_url');
+      },
+    );
+
+    it.each([
+      ['a wildcard url', 'https://example.com/*', '20130828073248', 'https://example.com/*'],
+      [
+        'a capture URL whose 14-digit timestamp names its wildcard original',
+        'https://web.archive.org/web/20130828073248/https://example.com/*',
+        '',
+        'https://example.com/*',
+      ],
+    ])(
+      'reads %s literally with a 14-digit timestamp, skipping the lookup',
+      async (_label, url, timestamp, literal) => {
+        const replayUrl = `https://web.archive.org/web/20130828073248/${literal}`;
+        mockService.buildReplayUrl.mockReturnValue(replayUrl);
+        mockService.fetchContent.mockResolvedValue({ text: 'page', replayUrl, status: '200' });
+
+        const result = await runToolContract(iaGetSnapshot, { url, timestamp });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockService.buildReplayUrl).toHaveBeenCalledWith('20130828073248', literal);
+        expect(mockService.findClosest).not.toHaveBeenCalled();
+      },
+    );
+
+    it('says on the url description that wildcards are history-mode syntax a 14-digit read takes literally', () => {
+      const described = iaGetSnapshot.input.shape.url.description ?? '';
+
+      expect(described).toContain('wildcard syntax only ia_find_snapshots history mode reads');
+      expect(described).toContain('with a full 14-digit timestamp it is read literally');
+      expect(described).toContain('with a blank or shorter timestamp it fails as wildcard_url');
+    });
+
+    it('looks up a url with a * inside it unchanged when the timestamp is blank', async () => {
+      const replayUrl = 'https://web.archive.org/web/20200101000000/https://example.com/*/page';
+      mockService.findClosest.mockResolvedValue({
+        snapshotUrl: replayUrl,
+        timestamp: '20200101000000',
+        status: '200',
+      });
+      mockService.fetchContent.mockResolvedValue({ text: 'page', replayUrl, status: '200' });
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: 'https://example.com/*/page',
+        timestamp: '',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockService.findClosest).toHaveBeenCalledWith(
+        'https://example.com/*/page',
+        undefined,
+        expect.anything(),
+        CALL_DEADLINE,
+      );
+    });
+  });
+
   describe('Wayback URLs that name no single capture', () => {
     it('looks up a timegate URL itself, unchanged', async () => {
       const url = 'https://web.archive.org/web/https://digital.ucd.ie/';
@@ -1144,21 +1255,39 @@ describe('iaGetSnapshot', () => {
     });
 
     it.each([177_671, 177_672, 9_999_999])(
-      'serves empty text with has_more false for char_offset %i, at or past the end',
+      'serves empty text with has_more false and a notice naming total_chars for char_offset %i, at or past the end, on both surfaces',
       async (char_offset) => {
         serve();
 
-        const { page } = await read({ char_offset });
+        const { page, content } = await read({ char_offset });
 
-        expect(page).toMatchObject({
+        const notice = `char_offset ${char_offset} is at or past the end of this capture's 177671 characters; use a char_offset below 177671.`;
+        expect(page).toStrictEqual({
           text: '',
+          replay_url: REPLAY,
+          resolved_timestamp: '20200101030920',
+          resolved_status: '200',
           char_offset,
+          max_chars: 50_000,
           has_more: false,
           total_chars: 177_671,
+          notice,
         });
-        expect(page.notice).toBeUndefined();
+        expect(content).toContain(`> ${notice}`);
+        expect(content).toContain(
+          `**Offset:** ${char_offset.toLocaleString('en-US')} | **Max Chars:** 50,000 | **Total Chars:** 177,671 — end of text`,
+        );
       },
     );
+
+    it('adds no notice at char_offset 177670, the last character', async () => {
+      serve();
+
+      const { page } = await read({ char_offset: 177_670 });
+
+      expect(page).toMatchObject({ text: TEXT.slice(-1), has_more: false, total_chars: 177_671 });
+      expect(page.notice).toBeUndefined();
+    });
 
     it('serves an empty capture as one empty page', async () => {
       serve('');
@@ -1166,8 +1295,51 @@ describe('iaGetSnapshot', () => {
       const { page, content } = await read();
 
       expect(page).toMatchObject({ text: '', has_more: false, total_chars: 0 });
+      expect(page.notice).toBeUndefined();
       expect(content).toContain('**Total Chars:** 0 — end of text');
     });
+
+    it('says an empty capture is empty for a char_offset past 0, on both surfaces', async () => {
+      serve('');
+
+      const { page, content } = await read({ char_offset: 5 });
+
+      const notice = "char_offset 5 is past the end of this capture's text, which is empty.";
+      expect(page).toMatchObject({
+        text: '',
+        char_offset: 5,
+        has_more: false,
+        total_chars: 0,
+        notice,
+      });
+      expect(content).toContain(`> ${notice}`);
+    });
+
+    it.each([
+      [
+        'text',
+        TEXT,
+        200_000,
+        "char_offset 200000 is at or past the end of the 177671 characters read from this capture's first 4,194,304 bytes; use a char_offset below 177671.",
+      ],
+      [
+        'no text',
+        '',
+        5,
+        "char_offset 5 is past the end of the text read from this capture's first 4,194,304 bytes, which is empty.",
+      ],
+    ])(
+      'names the read limit, not the capture’s length, for a past-end char_offset on a capture cut there with %s, joined after the cut and clamp notices',
+      async (_label, text, char_offset, pastEnd) => {
+        serve(text, { truncatedAtBytes: 4_194_304 });
+
+        const { page, content } = await read({ char_offset, max_chars: 60_000 });
+
+        const notice = `The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. ${pastEnd}`;
+        expect(page.notice).toBe(notice);
+        expect(content).toContain(`> ${notice}`);
+      },
+    );
 
     it('serves a smaller max_chars as asked and names the next offset', async () => {
       serve();
@@ -1384,6 +1556,16 @@ describe('iaGetSnapshot', () => {
 
       const notice = `${NOTICE} The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000.`;
       expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
+      expect(textOf(result)).toContain(`> ${notice}`);
+    });
+
+    it('follows the archived redirect with the past-end notice, naming the served capture’s total_chars', async () => {
+      serveRedirected('home page', [TO_TARGET]);
+
+      const result = await read({ char_offset: 9 });
+
+      const notice = `${NOTICE} char_offset 9 is at or past the end of this capture's 9 characters; use a char_offset below 9.`;
+      expect(result.structuredContent).toMatchObject({ text: '', total_chars: 9, notice });
       expect(textOf(result)).toContain(`> ${notice}`);
     });
 
@@ -2199,6 +2381,8 @@ describe('iaGetSnapshot', () => {
       );
       expect(`${first.page.text}${second.page.text}`).toBe(TEXT);
 
+      const pastEnd =
+        "char_offset 56 is at or past the end of this capture's 55 characters; use a char_offset below 55.";
       expect(past.page).toMatchObject({
         text: '',
         char_offset: 56,
@@ -2206,10 +2390,10 @@ describe('iaGetSnapshot', () => {
         total_chars: 55,
         links: [],
         total_links: 3,
+        notice: pastEnd,
       });
-      expect(past.page).not.toHaveProperty('notice');
       expect(past.content).toBe(
-        `${HEADER}\n**Offset:** 56 | **Max Chars:** 28 | **Total Chars:** 55 — end of text\n\n---\n\n\n\n**Links on this page:** 0 of 3`,
+        `${HEADER}\n**Offset:** 56 | **Max Chars:** 28 | **Total Chars:** 55 — end of text\n\n---\n\n\n\n**Links on this page:** 0 of 3\n\n\n> ${pastEnd}`,
       );
       expect(http.calls).toHaveLength(3);
     });
@@ -2283,6 +2467,234 @@ describe('iaGetSnapshot', () => {
       expect(second.content).toContain(
         `**Offset:** 4 | **Max Chars:** 4 | **Total Chars:** 11 — more follows (next offset: 8)\n\n---\n\name&#32;\n\n**Links on this page:** 1 of 3\n\n- [ame](<${AME.url}>)`,
       );
+    });
+  });
+
+  describe('as_archived (#87)', () => {
+    const PAGE_URL = 'https://example.gov/';
+    const TIMESTAMP = '20250203014353';
+    const REPLAY = `https://web.archive.org/web/${TIMESTAMP}/${PAGE_URL}`;
+    const RAW = `https://web.archive.org/web/${TIMESTAMP}id_/${PAGE_URL}`;
+    const TEXT =
+      'Example Agency for International Development\nExample Agency for International Development';
+    const TARGET = 'https://www.example.gov/';
+
+    type Page = Record<string, unknown> & { notice?: string };
+
+    /** Serves the capture as the service reads it: its id_ form and redirect target only when the fetch asks for an as-archived read. */
+    const serve = (text = TEXT, extra: Record<string, unknown> = {}) => {
+      mockService.buildReplayUrl.mockReturnValue(REPLAY);
+      mockService.fetchContent.mockImplementation(
+        async (
+          _url: string,
+          _ctx: unknown,
+          _deadline: unknown,
+          options?: { asArchived?: boolean; links?: boolean },
+        ) => ({
+          text,
+          replayUrl: options?.asArchived ? RAW : REPLAY,
+          timestamp: TIMESTAMP,
+          status: '200',
+          ...(options?.links && { links: [] }),
+          ...(options?.asArchived && { redirectTarget: TARGET }),
+          ...extra,
+        }),
+      );
+    };
+    const read = async (input: Record<string, unknown> = {}) => {
+      const result = await runToolContract(iaGetSnapshot, {
+        url: PAGE_URL,
+        timestamp: TIMESTAMP,
+        ...input,
+      });
+      expect(result.isError).toBeFalsy();
+      const content = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      return { page: result.structuredContent as Page, content };
+    };
+
+    it.each<[input: Record<string, unknown>, options: unknown[]]>([
+      [{ as_archived: true }, [{ asArchived: true }]],
+      [{ as_archived: true, include_links: true }, [{ links: true, asArchived: true }]],
+      [{ as_archived: false, include_links: true }, [{ links: true }]],
+      [{ as_archived: false }, []],
+      [{}, []],
+    ])('asks the page fetch for %o with options %o', async (input, options) => {
+      serve();
+
+      await read(input);
+
+      expect(mockService.fetchContent.mock.calls).toEqual([
+        [REPLAY, expect.anything(), CALL_DEADLINE, ...options],
+      ]);
+      expect(mockService.findClosest).not.toHaveBeenCalled();
+    });
+
+    it('returns redirect_target and the id_ replay URL on both surfaces', async () => {
+      serve();
+
+      const { page, content } = await read({ as_archived: true });
+
+      expect(page).toStrictEqual({
+        text: TEXT,
+        replay_url: RAW,
+        resolved_timestamp: TIMESTAMP,
+        resolved_status: '200',
+        redirect_target: TARGET,
+        char_offset: 0,
+        max_chars: 50_000,
+        has_more: false,
+        total_chars: TEXT.length,
+      });
+      expect(content).toBe(
+        `**Replay URL:** [${RAW.replace('id_', 'id\\_')}](<${RAW}>)\n**Resolved Timestamp:** ${TIMESTAMP} | **Status:** 200\n**Redirect Target:** [${TARGET}](<${TARGET}>)\n**Offset:** 0 | **Max Chars:** 50,000 | **Total Chars:** ${TEXT.length} — end of text\n\n---\n\nExample Agency for International Development\\\nExample Agency for International Development`,
+      );
+    });
+
+    it('returns an archived redirect as the capture: its status, empty text, and redirect_target, with no notice', async () => {
+      const PDF = 'http://www.example.org/documents/workflow.pdf';
+      const PDF_RAW = `https://web.archive.org/web/20250805171636id_/${PDF}`;
+      mockService.buildReplayUrl.mockReturnValue(
+        `https://web.archive.org/web/20250805171636/${PDF}`,
+      );
+      mockService.fetchContent.mockResolvedValue({
+        text: '',
+        replayUrl: PDF_RAW,
+        timestamp: '20250805171636',
+        status: '301',
+        redirectTarget: 'http://www.example.org/',
+      });
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: PDF,
+        timestamp: '20250805171636',
+        as_archived: true,
+      });
+
+      expect(result.structuredContent).toStrictEqual({
+        text: '',
+        replay_url: PDF_RAW,
+        resolved_timestamp: '20250805171636',
+        resolved_status: '301',
+        redirect_target: 'http://www.example.org/',
+        char_offset: 0,
+        max_chars: 50_000,
+        has_more: false,
+        total_chars: 0,
+      });
+      const content = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+      expect(content).toContain('**Resolved Timestamp:** 20250805171636 | **Status:** 301');
+      expect(content).toContain(
+        '**Redirect Target:** [http://www.example.org/](<http://www.example.org/>)',
+      );
+    });
+
+    it('keys the past-end notice on the total_chars of the text the read sliced, as archived or replayed', async () => {
+      const replayed = `${TEXT}\nreplay banner`;
+      mockService.buildReplayUrl.mockReturnValue(REPLAY);
+      mockService.fetchContent.mockImplementation(
+        async (
+          _url: string,
+          _ctx: unknown,
+          _deadline: unknown,
+          options?: { asArchived?: boolean },
+        ) => ({
+          text: options?.asArchived ? TEXT : replayed,
+          replayUrl: options?.asArchived ? RAW : REPLAY,
+          timestamp: TIMESTAMP,
+          status: '200',
+        }),
+      );
+
+      const archived = await read({ as_archived: true, char_offset: TEXT.length });
+      const replay = await read({ char_offset: TEXT.length });
+
+      const notice = `char_offset ${TEXT.length} is at or past the end of this capture's ${TEXT.length} characters; use a char_offset below ${TEXT.length}.`;
+      expect(archived.page).toMatchObject({ text: '', total_chars: TEXT.length, notice });
+      expect(archived.content).toContain(`> ${notice}`);
+      expect(replay.page).toMatchObject({ text: replayed.slice(TEXT.length) });
+      expect(replay.page.notice).toBeUndefined();
+    });
+
+    it('says an archived redirect read as archived holds no text for a char_offset past 0', async () => {
+      mockService.buildReplayUrl.mockReturnValue(REPLAY);
+      mockService.fetchContent.mockResolvedValue({
+        text: '',
+        replayUrl: RAW,
+        timestamp: TIMESTAMP,
+        status: '301',
+        redirectTarget: TARGET,
+      });
+
+      const { page, content } = await read({ as_archived: true, char_offset: 5 });
+
+      const notice = "char_offset 5 is past the end of this capture's text, which is empty.";
+      expect(page).toMatchObject({ text: '', resolved_status: '301', total_chars: 0, notice });
+      expect(content).toContain(`> ${notice}`);
+    });
+
+    it('leaves redirect_target out, on both surfaces, when the service reads none', async () => {
+      serve(TEXT, { redirectTarget: undefined });
+
+      const { page, content } = await read({ as_archived: true });
+
+      expect(page).not.toHaveProperty('redirect_target');
+      expect(content).not.toContain('Redirect Target');
+    });
+
+    const NEXT_PAGE = (charOffset: number, options: string) =>
+      `More text follows: call ia_get_snapshot again with url \`${PAGE_URL}\`, timestamp ${TIMESTAMP} (resolved_timestamp), char_offset ${charOffset}, ${options} for the next page.`;
+
+    it.each([
+      [{ as_archived: true }, NEXT_PAGE(10, 'and as_archived true')],
+      [
+        { as_archived: true, include_links: true },
+        NEXT_PAGE(10, 'include_links true, and as_archived true'),
+      ],
+    ])(
+      'names as_archived true in the next-page notice for %o, on both surfaces',
+      async (input, notice) => {
+        serve();
+
+        const { page, content } = await read({ ...input, max_chars: 10 });
+
+        expect(page.notice).toBe(notice);
+        expect(content).toContain(`> ${notice}`);
+      },
+    );
+
+    it('names as_archived true in the find-miss notice, on both surfaces', async () => {
+      serve();
+
+      const { page, content } = await read({ as_archived: true, find: 'not there' });
+
+      const notice = `No match for find in the capture of \`${PAGE_URL}\` at ${TIMESTAMP} (resolved_timestamp), read with as_archived true, from char_offset 0 to the end of its text.`;
+      expect(page).toMatchObject({ text: '', has_more: false, notice });
+      expect(content).toContain(`> ${notice}`);
+    });
+
+    it('joins the cut and next-page notices of an as-archived read into one', async () => {
+      serve(TEXT, { truncatedAtBytes: 4_194_304 });
+
+      const { page } = await read({ as_archived: true, max_chars: 10 });
+
+      expect(page.notice).toBe(
+        `The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. ${NEXT_PAGE(10, 'and as_archived true')}`,
+      );
+    });
+
+    it('keeps the notices of a read without as_archived as they were', async () => {
+      serve();
+
+      const next = await read({ max_chars: 10 });
+      const missed = await read({ find: 'not there' });
+
+      expect(next.page.notice).toBe(
+        `More text follows: call ia_get_snapshot again with url \`${PAGE_URL}\`, timestamp ${TIMESTAMP} (resolved_timestamp), and char_offset 10 for the next page.`,
+      );
+      expect(missed.page.notice).toBe(
+        `No match for find in the capture of \`${PAGE_URL}\` at ${TIMESTAMP} (resolved_timestamp) from char_offset 0 to the end of its text.`,
+      );
+      expect(next.page).not.toHaveProperty('redirect_target');
     });
   });
 

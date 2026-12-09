@@ -55,7 +55,7 @@ const CANONICAL_MEDIATYPES = [
   'account',
 ];
 
-const EMPTY_PAGE = { items: [], totalFound: 0, page: 1, rows: 50 };
+const EMPTY_PAGE = { items: [], totalFound: 0, page: 1, rows: 50, dateRangeInverted: false };
 
 /** The mediatype the handler forwarded to the service on its only call. */
 const forwardedMediatype = () => {
@@ -256,6 +256,22 @@ describe('iaSearchItems empty-result notice (assembled result)', () => {
     expect(noticeOf(result)).toContain('No items matched "zzz". Try');
   });
 
+  it('names an inverted date range as the whole remedy, still naming every filter, when the service reports one', async () => {
+    mockService.search.mockResolvedValue({ ...EMPTY_PAGE, dateRangeInverted: true });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'seattle',
+      mediatype: 'texts',
+      date_from: '2025',
+      date_to: '2020',
+    });
+
+    const expected =
+      'No items matched "seattle" with mediatype "texts", date_from "2025", date_to "2020"; date_from is after date_to, so swap them or correct one.';
+    expect(noticeOf(result)).toBe(expected);
+    expect(contentText(result)).toContain(expected);
+  });
+
   it('says the page is past the end, not that nothing matched, when results exist', async () => {
     mockService.search.mockResolvedValue({ items: [], totalFound: 120, page: 5, rows: 50 });
 
@@ -412,6 +428,9 @@ describe('iaSearchItems', () => {
   it.each([
     ['date DESC', 'date desc', false],
     ['downloads', 'downloads asc', true],
+    ['-downloads', 'downloads desc', false],
+    ['downloads:DESC', 'downloads desc', false],
+    ['RANDOM', 'random', false],
     ['   ', undefined, false],
   ])('forwards sort %j as %j, with a direction notice: %s', async (sort, forwarded, notice) => {
     mockService.search.mockResolvedValue({

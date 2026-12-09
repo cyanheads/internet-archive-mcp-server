@@ -6,6 +6,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshots.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
@@ -436,7 +437,31 @@ describe('iaFindSnapshots', () => {
           'a reversed range',
           { url: 'example.com', from: '20160101', to: '20150101' },
           { records: [], complete: true },
-          'No captures of this URL match from "20160101", to "20150101"; widen from and to.',
+          'No captures of this URL match from "20160101", to "20150101"; from is after to, so swap them or correct one.',
+        ],
+        [
+          'a reversed range with status_filter and mimetype_filter, still naming both',
+          {
+            url: 'example.com',
+            from: '2025',
+            to: '2020',
+            status_filter: '200',
+            mimetype_filter: 'Text/HTML',
+          },
+          { records: [], complete: true },
+          'No captures of this URL match from "2025", to "2020", status_filter "200", mimetype_filter "text/html"; from is after to, so swap them or correct one.',
+        ],
+        [
+          'a reversed range under a prefix',
+          { url: 'example.com/*', from: '2025', to: '2020' },
+          { records: [] },
+          'No captures under this prefix match from "2025", to "2020"; from is after to, so swap them or correct one.',
+        ],
+        [
+          'a reversed range sent with a CDX key, which keeps the resume_key notice',
+          { url: 'example.com', resume_key: 'RAW', from: '2025', to: '2020' },
+          { records: [], notice: OMISSION },
+          `No captures remain past this resume_key. ${OMISSION}`,
         ],
         [
           'status_filter and mimetype_filter under a prefix, quoting the media type as sent',
@@ -503,6 +528,65 @@ describe('iaFindSnapshots', () => {
           expect(mockService.fetchHistory).toHaveBeenCalledTimes(1);
         },
       );
+
+      describe('an inverted from/to range (#91)', () => {
+        it.each([
+          ['2025', '2020', '2025', '2020', true],
+          ['2016', '20151231235959', '2016', '20151231235959', true],
+          ['20160101000000', '2015', '20160101000000', '2015', true],
+          ['20150615120000', '20150615115959', '20150615120000', '20150615115959', true],
+          ['2015-07', '2015-06-30T23:59:59Z', '201507', '20150630235959', true],
+          ['2016-01-01', '20150101', '20160101', '20150101', true],
+          ['2015', '2015', '2015', '2015', false],
+          ['20150615120000', '20150615120000', '20150615120000', '20150615120000', false],
+          ['2015', '20151231235959', '2015', '20151231235959', false],
+          ['2014-12-31T23:59:59Z', '2015', '20141231235959', '2015', false],
+          ['2015-06', '2015', '201506', '2015', false],
+          ['20150615', '2015', '20150615', '2015', false],
+          ['201', '2015', '201', '2015', false],
+          ['2015', '2015-06', '2015', '201506', false],
+        ])(
+          'from %j, to %j (sent as %s, %s), inverted: %s',
+          async (from, to, cdxFrom, cdxTo, inverted) => {
+            mockService.fetchHistory.mockResolvedValue({ records: [], complete: true });
+
+            const result = await runToolContract(iaFindSnapshots, {
+              url: 'example.com',
+              mode: 'history',
+              from,
+              to,
+            });
+
+            const notice = `No captures of this URL match from "${cdxFrom}", to "${cdxTo}"; ${inverted ? 'from is after to, so swap them or correct one' : 'widen from and to'}.`;
+            expect(result.structuredContent).toEqual({ snapshots: [], notice });
+            expect(result.content).toEqual([
+              { type: 'text', text: '**0 snapshots**\n' },
+              { type: 'text', text: `\n\n> ${notice}` },
+            ]);
+            expect(mockService.fetchHistory).toHaveBeenCalledOnce();
+            expect(mockService.fetchHistory).toHaveBeenCalledWith(
+              expect.objectContaining({ from: cdxFrom, to: cdxTo }),
+              expect.anything(),
+              CALL_DEADLINE,
+            );
+          },
+        );
+
+        it('rejects a bound no date begins with before any query, naming no inverted range', async () => {
+          const result = await runToolContract(iaFindSnapshots, {
+            url: 'example.com',
+            mode: 'history',
+            from: '2025',
+            to: '20152',
+          });
+
+          expect((result.structuredContent as { error: unknown }).error).toMatchObject({
+            data: { reason: 'invalid_timestamp', field: 'to' },
+          });
+          expect(contentText(result)).not.toContain('swap');
+          expect(mockService.fetchHistory).not.toHaveBeenCalled();
+        });
+      });
 
       it('returns the resume_key CDX sent with a page holding no rows, with a rule under the count', async () => {
         mockService.fetchHistory.mockResolvedValue({
@@ -995,6 +1079,101 @@ describe('iaFindSnapshots', () => {
         expect(mockService.fetchHistory).not.toHaveBeenCalled();
       },
     );
+  });
+
+  describe('a wildcard url (#89)', () => {
+    const errorOf = (result: ToolResult) => (result.structuredContent as { error: unknown }).error;
+    const recovery = iaFindSnapshots.errors?.find((e) => e.reason === 'wildcard_url')?.recovery;
+
+    it('declares wildcard_url as a ValidationError warning whose recovery routes through history mode', () => {
+      expect(iaFindSnapshots.errors?.find((e) => e.reason === 'wildcard_url')).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        severity: 'warning',
+        recovery: expect.stringMatching(/history mode.*collapse "urlkey".*original_url/),
+      });
+    });
+
+    it.each([
+      ['a trailing *', 'https://example.com/*', 'https://example.com/* ends in "*"'],
+      ['a leading *.', '*.example.com', '*.example.com starts with "*."'],
+      [
+        'a capture URL whose original ends in *',
+        'web.archive.org/web/2020/https://example.com/*',
+        'https://example.com/* ends in "*"',
+      ],
+    ])(
+      'closest mode fails %s as wildcard_url on both surfaces, without a lookup',
+      async (_label, url, opening) => {
+        const result = await runToolContract(iaFindSnapshots, { url, mode: 'closest' });
+
+        expect(mockService.findClosest).not.toHaveBeenCalled();
+        expect(recovery).toBeDefined();
+        const error = errorOf(result) as { message: string };
+        expect(error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'wildcard_url', recovery: { hint: recovery } },
+        });
+        expect(error.message.startsWith(opening)).toBe(true);
+        expect(error.message).toMatch(/Wildcards apply to history mode only\.$/);
+        // content[] carries the message and recovery Markdown-escaped, so each `*` reads back as itself.
+        const text = contentText(result);
+        expect(text).toContain(`Error: ${escapeMarkdownInline(error.message)}`);
+        expect(text).toContain(`Recovery: ${escapeMarkdownInline(recovery ?? '')}`);
+        expect(text).toContain('(reason wildcard_url');
+      },
+    );
+
+    it('says on the tool, url, and mode descriptions that wildcards apply to history mode only', () => {
+      const { url, mode } = iaFindSnapshots.input.shape;
+
+      expect(iaFindSnapshots.description).toContain(
+        'a wildcard url, ending in "*" or starting with "*.", fails it as wildcard_url, since wildcards apply to history mode only',
+      );
+      expect(url.description).toContain('Wildcards apply to history mode only');
+      expect(url.description).toContain('closest mode fails either form as wildcard_url');
+      expect(mode.description).toContain('fails a wildcard url as wildcard_url');
+    });
+
+    it('closest mode looks up a url with a * inside it unchanged', async () => {
+      mockService.findClosest.mockResolvedValue({
+        snapshotUrl: 'https://web.archive.org/web/20200101120000/https://example.com/a*b',
+        timestamp: '20200101120000',
+        status: '200',
+      });
+
+      const result = await runToolContract(iaFindSnapshots, {
+        url: 'https://example.com/a*b',
+        mode: 'closest',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockService.findClosest).toHaveBeenCalledWith(
+        'https://example.com/a*b',
+        undefined,
+        expect.anything(),
+        CALL_DEADLINE,
+      );
+    });
+
+    it('history mode still lists the captures under a wildcard url', async () => {
+      mockService.fetchHistory.mockResolvedValue({
+        records: [
+          { timestamp: '20200601120000', statuscode: '200', original: 'https://example.com/a' },
+        ],
+      });
+
+      const result = await runToolContract(iaFindSnapshots, {
+        url: 'https://example.com/*',
+        mode: 'history',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockService.fetchHistory).toHaveBeenCalledWith(
+        expect.objectContaining({ url: 'https://example.com/*' }),
+        expect.anything(),
+        CALL_DEADLINE,
+      );
+    });
   });
 
   describe('blank url', () => {

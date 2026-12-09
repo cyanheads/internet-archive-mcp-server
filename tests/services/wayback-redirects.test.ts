@@ -1043,6 +1043,183 @@ describe('fetchContent following replay redirects (#63)', () => {
   });
 });
 
+describe('fetchContent as archived, through the replay’s redirects (#87)', () => {
+  beforeAll(() => upstream.install());
+  afterAll(() => upstream.restore());
+  beforeEach(() => upstream.reset());
+  afterEach(() => vi.useRealTimers());
+
+  /** The `id_` form of the capture of `url` at `timestamp`. */
+  const raw = (timestamp: string, url: string) => `${WEB}/${timestamp}id_/${url}`;
+  const TS = '20250805171636';
+  const ASKED = 'http://example.com/docs/report.pdf';
+  const TARGET = 'http://redirected.example.org/';
+
+  /** fetchContent of the replay URL of `url` at `timestamp` as archived, as ia_get_snapshot calls it. */
+  const fetchArchived = (timestamp: string, url: string, links = false) => {
+    const ctx = createMockContext({ errors: iaGetSnapshot.errors });
+    return buildService().fetchContent(at(timestamp, url), ctx, startCallDeadline(ctx.signal), {
+      asArchived: true,
+      ...(links && { links: true }),
+    });
+  };
+
+  describe('an archived redirect is the capture: its status, empty text, and where its Location points, after one request', () => {
+    const locations: [form: string, location: string][] = [
+      ['a root-relative id_ Location, as Wayback writes one', `/web/${TS}id_/${TARGET}`],
+      ['an absolute id_ Location', raw(TS, TARGET)],
+      ['an absolute replay-form Location', at(TS, TARGET)],
+    ];
+
+    it.each(
+      [300, 301, 302, 303, 307, 308].flatMap((status) =>
+        locations.map(([form, location]) => [status, form, location] as const),
+      ),
+    )('an archived %i with %s', async (status, _form, location) => {
+      serve({ [raw(TS, ASKED)]: archived(status, TS, location) });
+
+      const content = await fetchArchived(TS, ASKED);
+
+      expect(content).toEqual({
+        text: '',
+        replayUrl: raw(TS, ASKED),
+        timestamp: TS,
+        status: String(status),
+        redirectTarget: TARGET,
+      });
+      expect(requested()).toEqual([raw(TS, ASKED)]);
+    });
+
+    it.each<[form: string, location: string | undefined, target: string | undefined]>([
+      [
+        'a relative Location, against the URL the capture archives',
+        'summary.html',
+        'http://example.com/docs/summary.html',
+      ],
+      [
+        'a root-relative Location, against the URL the capture archives',
+        '/home',
+        'http://example.com/home',
+      ],
+      [
+        'a protocol-relative Location, with the scheme of the URL the capture archives',
+        '//cdn.example.org/files/report.pdf',
+        'http://cdn.example.org/files/report.pdf',
+      ],
+      [
+        'a Location off the Wayback Machine, as sent',
+        'https://redirected.example.org/home?q=1',
+        'https://redirected.example.org/home?q=1',
+      ],
+      ['a Location with a fragment, dropped', `/web/${TS}id_/${TARGET}#top`, TARGET],
+      [
+        'an archived Location naming another scheme',
+        `/web/${TS}id_/ftp://files.example.org/`,
+        undefined,
+      ],
+      ['a Location naming another scheme', 'mailto:webmaster@example.org', undefined],
+      ['no Location', undefined, undefined],
+    ])('an archived 301 with %s', async (_form, location, target) => {
+      serve({ [raw(TS, ASKED)]: archived(301, TS, location) });
+
+      const content = await fetchArchived(TS, ASKED);
+
+      expect(content).toMatchObject({ text: '', replayUrl: raw(TS, ASKED), status: '301' });
+      if (target === undefined) expect(content).not.toHaveProperty('redirectTarget');
+      else expect(content.redirectTarget).toBe(target);
+      expect(content).not.toHaveProperty('redirects');
+      expect(requested()).toEqual([raw(TS, ASKED)]);
+    });
+
+    it('returns no links for it, with links asked for', async () => {
+      serve({ [raw(TS, ASKED)]: archived(301, TS, `/web/${TS}id_/${TARGET}`) });
+
+      const content = await fetchArchived(TS, ASKED, true);
+
+      expect(content).toMatchObject({ status: '301', links: [], redirectTarget: TARGET });
+      expect(requested()).toEqual([raw(TS, ASKED)]);
+    });
+  });
+
+  it.each([301, 302, 307])(
+    'follows Wayback’s own %i to the capture, keeping the id_ form, in two requests',
+    async (status) => {
+      const CAPTURE = '20250203014353';
+      serve({
+        [raw('20250203014354', 'https://example.gov/')]: nearest(
+          raw(CAPTURE, 'https://example.gov/'),
+          status,
+        ),
+        [raw(CAPTURE, 'https://example.gov/')]: page('<p>moved</p>'),
+      });
+
+      const content = await fetchArchived('20250203014354', 'https://example.gov/');
+
+      expect(content).toEqual({
+        text: 'moved',
+        replayUrl: raw(CAPTURE, 'https://example.gov/'),
+        timestamp: CAPTURE,
+        status: '200',
+      });
+      expect(requested()).toEqual([
+        raw('20250203014354', 'https://example.gov/'),
+        raw(CAPTURE, 'https://example.gov/'),
+      ]);
+    },
+  );
+
+  it('follows Wayback’s own redirect with a root-relative Location to an archived redirect, and ends there', async () => {
+    serve({
+      [raw('20250805171637', ASKED)]: nearest(`/web/${TS}id_/${ASKED}`),
+      [raw(TS, ASKED)]: archived(301, TS, `/web/${TS}id_/${TARGET}`),
+    });
+
+    const content = await fetchArchived('20250805171637', ASKED);
+
+    expect(content).toEqual({
+      text: '',
+      replayUrl: raw(TS, ASKED),
+      timestamp: TS,
+      status: '301',
+      redirectTarget: TARGET,
+    });
+    expect(requested()).toEqual([raw('20250805171637', ASKED), raw(TS, ASKED)]);
+  });
+
+  it('follows Wayback’s own redirect away from a redirect within one URL key to the capture it names', async () => {
+    serve({
+      [raw('20250201221017', 'http://www.example.gov/')]: nearest(
+        raw('20250201213328', 'https://www.example.gov/'),
+      ),
+      [raw('20250201213328', 'https://www.example.gov/')]: page('<p>home</p>'),
+    });
+
+    const content = await fetchArchived('20250201221017', 'http://www.example.gov/');
+
+    expect(content).toMatchObject({
+      text: 'home',
+      replayUrl: raw('20250201213328', 'https://www.example.gov/'),
+      timestamp: '20250201213328',
+    });
+    expect(content).not.toHaveProperty('redirectTarget');
+    expect(requested()).toHaveLength(2);
+  });
+
+  it('fails Wayback’s own redirects that loop as no readable capture, as a replay does', async () => {
+    const a = raw('20250203014354', 'https://example.gov/');
+    const b = raw('20250203014355', 'https://example.gov/');
+    serve({ [a]: nearest(b), [b]: nearest(a) });
+
+    const err = await failure(fetchArchived('20250203014354', 'https://example.gov/'));
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { status: 302, redirects: [], deadEnd: { kind: 'loop', url: a } },
+    });
+    expect(requested()).toEqual([a, b]);
+  });
+});
+
 describe('fetchContent on the runtime’s own fetch (#63)', () => {
   /** Answers as Wayback does for an archived 301 whose site sent a relative Location: root-relative, scheme embedded. */
   let server: Server;

@@ -50,25 +50,42 @@ const collectionIdentifier = (value: string): string => {
   return ref.kind === 'item' && ref.route === 'details' ? ref.identifier : value;
 };
 
+/**
+ * A sort key that carries its direction without a direction word: `-<field>`, or a field, a
+ * colon, and asc or desc in any case, with whitespace allowed around the colon.
+ */
+const MARKED_SORT_KEY = /^(?:-([^\s:-][^\s:]*)|([^\s:-][^\s:]*)\s*:\s*(asc|desc))$/i;
+
 /** A sort key of one field, optionally followed by whitespace and asc or desc in any case. */
 const SORT_KEY = /^(\S+)(?:\s+(asc|desc))?$/i;
+
+/** A field as sent: random, which Advanced Search accepts only in lowercase, lowercased; any other as given. */
+const sortField = (field: string): string => (field.toLowerCase() === 'random' ? 'random' : field);
 
 /**
  * `sort` as Advanced Search reads it, with the fields it named no direction for. Advanced Search
  * honors desc only in lowercase after one space: it sorts `DESC`, `Desc`, a doubled space, and a
- * field with no direction ascending, and answers a tab with `[UNSUPPORTED_SORT]`. Each
- * comma-separated key is trimmed; a field and its direction are sent as `<field> asc` or
- * `<field> desc`, and a lone field other than random as `<field> asc`, what Advanced Search
- * does with it anyway. Any other key is sent as written.
+ * field with no direction ascending, and answers a tab with `[UNSUPPORTED_SORT]`. It reads
+ * `-<field>` and `<field>:desc` as descending, but `<field>:DESC` and a colon with whitespace
+ * around it ascending, and rejects random in any case but lowercase. Each comma-separated key is
+ * trimmed; `-<field>` is sent as `<field> desc`, a field and its direction after whitespace or a
+ * colon as `<field> asc` or `<field> desc`, random lowercase, and a lone field other than random
+ * as `<field> asc`, what Advanced Search does with it anyway. Any other key is sent as written.
  */
 function normalizeSort(sort: string): { sort: string; undirected: string[] } {
   const undirected: string[] = [];
   const keys = sort.split(',').map((raw) => {
     const key = raw.trim();
+    const [, descending, colonField, colonDirection] = MARKED_SORT_KEY.exec(key) ?? [];
+    if (descending) return `${sortField(descending)} desc`;
+    if (colonField && colonDirection) {
+      return `${sortField(colonField)} ${colonDirection.toLowerCase()}`;
+    }
     const [, field, direction] = SORT_KEY.exec(key) ?? [];
     if (!field) return key;
-    if (direction) return `${field} ${direction.toLowerCase()}`;
-    if (field.toLowerCase() === 'random') return key;
+    const name = sortField(field);
+    if (direction) return `${name} ${direction.toLowerCase()}`;
+    if (name === 'random') return name;
     undirected.push(field);
     return `${field} asc`;
   });
@@ -136,7 +153,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Sort order in Solr format: a sortable field followed by asc or desc, e.g. "downloads desc", "date asc", "publicdate desc", "titleSorter asc", or "random". The server reads asc or desc in any case after any whitespace and sends it lowercase; a field with no direction sorts ascending, with a notice. Default: "downloads desc". Advanced Search has no relevance sort. Except under random, results tied under the sort are ordered by identifier, so consecutive pages neither repeat nor skip an item.',
+        'Sort order in Solr format: a sortable field followed by asc or desc, e.g. "downloads desc", "date asc", "publicdate desc", "titleSorter asc", or "random"; "-downloads" and "downloads:desc" also mean "downloads desc". The server reads asc or desc in any case after any whitespace or a colon, and random in any case, and sends them lowercase; a field with no direction sorts ascending, with a notice. Default: "downloads desc". Advanced Search has no relevance sort. Except under random, results tied under the sort are ordered by identifier, so consecutive pages neither repeat nor skip an item.',
       ),
     rows: z
       .number()
@@ -395,10 +412,14 @@ export const iaSearchItems = tool('ia_search_items', {
       })
         .filter((entry): entry is [string, string] => entry[1] !== undefined)
         .map(([field, value]) => `${field} "${value}"`);
+      // An inverted range matches nothing whatever else is sent, so the swap is the whole remedy.
+      const remedy = result.dateRangeInverted
+        ? '; date_from is after date_to, so swap them or correct one.'
+        : '. Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).';
       notices.push(
         result.totalFound > 0
           ? `Page ${result.page} is past the last page of ${result.totalFound.toLocaleString('en-US')} results at ${result.rows} per page; request page ${Math.ceil(result.totalFound / result.rows)} or lower.`
-          : `No items matched "${input.query}"${applied.length > 0 ? ` with ${applied.join(', ')}` : ''}. Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).`,
+          : `No items matched "${input.query}"${applied.length > 0 ? ` with ${applied.join(', ')}` : ''}${remedy}`,
       );
     } else if (capped) {
       const total = result.totalFound;

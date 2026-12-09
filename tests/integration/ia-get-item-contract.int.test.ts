@@ -46,13 +46,53 @@ const DESCRIPTIONS = {
   ],
 } as const;
 
+/**
+ * gd1977-05-08.shure57.stevenson.29303.flac16’s recording provenance, as the Metadata API returns
+ * it (2026-12-09); its route serves it beside the item's description.
+ */
+const STEVENSON = 'gd1977-05-08.shure57.stevenson.29303.flac16';
+const STEVENSON_RECORDING = {
+  venue: 'Barton Hall - Cornell University',
+  coverage: 'Ithaca, NY',
+  source: "Handheld Shure 57's,10 Feet From Stage,DFC>TC152>MC",
+  lineage: 'MC>CDR>EAC>WAV>FLAC',
+  taper: 'Jeff Stevenson',
+  transferer: 'Jeff Stevenson',
+} as const;
+
+/**
+ * A source holding markup, an entity reference, and runs of spaces; notes holding entity
+ * references, edge spaces, and line breaks; and a list-valued lineage.
+ */
+const PROVENANCE_MARKUP_RECORD = {
+  identifier: 'provenance-markup',
+  source: 'Mics <b>AKG</b> &gt; DAT  (2 runs)   x',
+  lineage: ['DAT > CDR', 'CDR > FLAC'],
+  notes: 'Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.\n  Indented  line \n\nlast',
+} as const;
+
+/** A book with list-valued contributor and notes, as the Metadata API returns it (2026-12-09). */
+const LIST_PROVENANCE_RECORD = {
+  identifier: '30081000007843',
+  mediatype: 'texts',
+  contributor: ['Spencer, Theodore, 1902-1949', 'Savitsky, Ludmila, 1881-'],
+  notes: [
+    'Translation of Stephen hero, a part of the first draft of A portrait of the artist as a young man, ed. by Theodore Spencer.',
+    '"Il a été tiré de cet ouvrage mille quarante exemplaires sur vélin alfa des Papeteries Navarre."',
+    'Uploaded from Google Books digitization package via upload_books.py',
+  ],
+  'identifier-ark': 'ark:/13960/s20znvc59g1',
+} as const;
+
 /** Catalog and access fields with part of each manifest, as the Metadata API returns them (2026-11-12). */
 const CATALOG_RECORDS = {
   prideprejudice00aust: {
     metadata: {
       mediatype: 'texts',
       creator: ['Austen, Jane, 1775-1817', 'Thomson, Hugh, 1860-1920, ill'],
+      contributor: 'New York Public Library',
       publisher: 'London : George Allen',
+      'identifier-ark': 'ark:/13960/t7mp4z90b',
       openlibrary_edition: 'OL7173379M',
       openlibrary_work: 'OL66554W',
       imagecount: '518',
@@ -354,8 +394,19 @@ const http = createFetchMock([
   },
   ...Object.entries(DESCRIPTIONS).map(([identifier, description]) => ({
     match: `${METADATA}/${identifier}`,
-    respond: Response.json({ metadata: { identifier, description }, files: [] }),
+    respond: Response.json({
+      metadata: { identifier, description, ...(identifier === STEVENSON && STEVENSON_RECORDING) },
+      files: [],
+    }),
   })),
+  {
+    match: `${METADATA}/provenance-markup`,
+    respond: Response.json({ metadata: PROVENANCE_MARKUP_RECORD, files: [] }),
+  },
+  {
+    match: `${METADATA}/30081000007843`,
+    respond: Response.json({ metadata: LIST_PROVENANCE_RECORD, files: [] }),
+  },
 ]);
 
 beforeAll(() => {
@@ -743,5 +794,56 @@ describe('ia_get_item catalog identifiers and access restriction', () => {
     expect(sc).not.toHaveProperty('image_count');
     expect(sc.access_restricted).toBe(true);
     expect(text).not.toContain('1255');
+  });
+});
+
+describe('ia_get_item provenance and citation fields (#83)', () => {
+  it('returns gd1977-05-08.shure57.stevenson.29303.flac16’s venue, coverage, source, lineage, taper, and transferer on both surfaces', async () => {
+    const result = await runToolContract(iaGetItem, { identifier: STEVENSON });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject(STEVENSON_RECORDING);
+    expect(contentText(result)).toContain(
+      `# ${STEVENSON}\n**Identifier:** ${STEVENSON}\n**Venue:** Barton Hall - Cornell University\n**Coverage:** Ithaca, NY\n**Source:** Handheld Shure 57's,10 Feet From Stage,DFC>TC152>MC\n**Lineage:** MC>CDR>EAC>WAV>FLAC\n**Taper:** Jeff Stevenson\n**Transferer:** Jeff Stevenson\n\n**Description:** Set 1\\\n`,
+    );
+  });
+
+  it('returns prideprejudice00aust’s contributor and ARK on both surfaces', async () => {
+    const result = await runToolContract(iaGetItem, { identifier: 'prideprejudice00aust' });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      contributor: 'New York Public Library',
+      identifier_ark: 'ark:/13960/t7mp4z90b',
+    });
+    expect(contentText(result)).toContain(
+      '\n**Publisher:** London : George Allen\n**Contributor:** New York Public Library\n**ARK:** ark:/13960/t7mp4z90b\n**Open Library Edition:** OL7173379M\n',
+    );
+  });
+
+  it('returns a source and notes holding markup, entity references, runs of spaces, and line breaks as stored, and a list lineage, on both surfaces', async () => {
+    const result = await runToolContract(iaGetItem, { identifier: 'provenance-markup' });
+
+    expect(result.isError).toBeFalsy();
+    expect(JSON.stringify(result.structuredContent)).toBe(
+      '{"identifier":"provenance-markup","source":"Mics <b>AKG</b> &gt; DAT  (2 runs)   x","lineage":["DAT > CDR","CDR > FLAC"],"notes":"Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.\\n  Indented  line \\n\\nlast","file_count":0,"files":[]}',
+    );
+    expect(contentText(result)).toBe(
+      '# provenance-markup\n**Identifier:** provenance-markup\n**Source:** Mics \\<b>AKG\\</b> \\&gt; DAT  (2 runs)   x\n**Lineage:**\n\n- DAT > CDR\n- CDR > FLAC\n\n**Notes:** Issued as \\&lt;i\\&gt;Carlstadt progress\\&lt;/i\\&gt;.\\\n&#32;&#32;Indented  line&#32;\\\n\\\nlast\n\n**Files (0):**',
+    );
+  });
+
+  it('returns 30081000007843’s contributor and notes lists through output validation, one item per value', async () => {
+    const result = await runToolContract(iaGetItem, { identifier: '30081000007843' });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      contributor: LIST_PROVENANCE_RECORD.contributor,
+      identifier_ark: 'ark:/13960/s20znvc59g1',
+      notes: LIST_PROVENANCE_RECORD.notes,
+    });
+    expect(contentText(result)).toBe(
+      '# 30081000007843\n**Identifier:** 30081000007843\n**Media Type:** texts\n**Contributor:**\n\n- Spencer, Theodore, 1902-1949\n- Savitsky, Ludmila, 1881-\n\n**ARK:** ark:/13960/s20znvc59g1\n\n**Notes:**\n\n- Translation of Stephen hero, a part of the first draft of A portrait of the artist as a young man, ed. by Theodore Spencer.\n- "Il a été tiré de cet ouvrage mille quarante exemplaires sur vélin alfa des Papeteries Navarre."\n- Uploaded from Google Books digitization package via upload_books.py\n\n**Files (0):**',
+    );
   });
 });

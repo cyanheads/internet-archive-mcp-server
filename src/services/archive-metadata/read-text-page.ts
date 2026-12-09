@@ -119,17 +119,20 @@ class Utf8Decoder {
  */
 class PageWindow implements ScalarSink {
   checkpoint: TextCheckpoint;
+  /**
+   * The UTF-16 offset of the next unit the stream delivers, counting each surrogate pair as 2 and
+   * each malformed decoding unit as one U+FFFD; once the body has ended, the text's length.
+   */
+  decoded: number;
   hasMore: boolean;
   text: string;
   private readonly asciiDecoder = new TextDecoder();
   private readonly charOffset: number;
-  private decoded: number;
   private readonly end: number;
 
   /**
-   * `decoded` is the UTF-16 offset of the next unit the stream delivers. A page that starts
-   * mid-stream comes with its text so far, or with all of it and its checkpoint when `decoded` is
-   * already past its end.
+   * A page that starts mid-stream comes with its text so far, or with all of it and its
+   * checkpoint when `decoded` is already past its end.
    */
   constructor(
     charOffset: number,
@@ -429,16 +432,28 @@ async function pump(
   }
 }
 
-/** Decode one UTF-16 page, retaining no prefix and at most one scalar of lookahead. */
+/**
+ * Decode one UTF-16 page, retaining no prefix and at most one scalar of lookahead. A page with no
+ * unit past it was read to the end of the body, so it also reports `endOffset`: the offset where
+ * the text ends, counted from the read's start as `charOffset` is, and so the first offset whose
+ * page is empty.
+ */
 export async function readTextPage(
   response: Response,
   charOffset: number,
   maxChars: number,
   start: TextCheckpoint = { byteOffset: 0, skip: 0 },
-): Promise<{ bytesRead: number; hasMore: boolean; text: string; checkpoint: TextCheckpoint }> {
+): Promise<{
+  bytesRead: number;
+  checkpoint: TextCheckpoint;
+  endOffset?: number;
+  hasMore: boolean;
+  text: string;
+}> {
   const page = new PageWindow(charOffset, maxChars, -start.skip, start);
   const { bytesRead } = await pump(response, new Utf8Decoder(start.byteOffset), page);
-  return { bytesRead, hasMore: page.hasMore, text: page.text, checkpoint: page.checkpoint };
+  const { checkpoint, decoded, hasMore, text } = page;
+  return { bytesRead, hasMore, text, checkpoint, ...(!hasMore && { endOffset: decoded }) };
 }
 
 /** What a phrase search found. Offsets count UTF-16 units from the read's start, as `readTextPage`'s do. */

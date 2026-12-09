@@ -248,6 +248,87 @@ describe('iaItemResource', () => {
     );
   });
 
+  it('returns prideprejudice00aust’s contributor and ARK read by the real ArchiveMetadataService, and names the nine provenance fields in its description', async () => {
+    const { ArchiveMetadataService } = await vi.importActual<
+      typeof import('@/services/archive-metadata/archive-metadata-service.js')
+    >('@/services/archive-metadata/archive-metadata-service.js');
+    (getArchiveMetadataService as ReturnType<typeof vi.fn>).mockReturnValue(
+      new ArchiveMetadataService(
+        { mcpServerVersion: '0.0.0-test' } as AppConfig,
+        createInMemoryStorage(),
+      ),
+    );
+    // Part of the record as the Metadata API returns it (2026-12-09).
+    const http = createFetchMock([
+      {
+        method: 'GET',
+        match: 'https://archive.org/metadata/prideprejudice00aust',
+        respond: Response.json({
+          metadata: {
+            identifier: 'prideprejudice00aust',
+            title: 'Pride and prejudice',
+            mediatype: 'texts',
+            contributor: 'New York Public Library',
+            publisher: 'London : George Allen',
+            'identifier-ark': 'ark:/13960/t7mp4z90b',
+          },
+          files: [{ name: 'prideprejudice00aust_djvu.txt', format: 'DjVuTXT' }],
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      const ctx = createMockContext({ errors: iaItemResource.errors });
+      const result = await iaItemResource.handler({ identifier: 'prideprejudice00aust' }, ctx);
+
+      expect(result).toStrictEqual({
+        identifier: 'prideprejudice00aust',
+        title: 'Pride and prejudice',
+        mediatype: 'texts',
+        publisher: 'London : George Allen',
+        contributor: 'New York Public Library',
+        identifier_ark: 'ark:/13960/t7mp4z90b',
+        file_count: 1,
+      });
+      expect(http.calls).toHaveLength(1);
+    } finally {
+      http.restore();
+    }
+    expect(iaItemResource.description).toContain(
+      ', publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier (identifier_ark), Open Library edition and work IDs,',
+    );
+    expect(iaItemResource.description).toContain(
+      ', the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted,',
+    );
+  });
+
+  it('returns a recording’s venue, coverage, source, lineage, taper, transferer, and notes as the service maps them', async () => {
+    const metadata = {
+      identifier: 'gd77-05-08.sbd.hicks.4982.sbeok.shnf',
+      venue: 'Barton Hall, Cornell University',
+      coverage: 'Ithaca, NY',
+      source: 'Matrix (see notes)',
+      lineage: ['MP4 > MP4box > MP4', 'WAV > Audacity > FLAC'],
+      taper: 'Steve Maizner',
+      transferer: 'Rob Eaton',
+      notes:
+        'freshly remastered Betty Board with AUD splices, by Rob Eaton;\n\nBetty Board Portion',
+    };
+    mockService.getItem.mockResolvedValue({ metadata, files: [] });
+
+    const ctx = createMockContext({ errors: iaItemResource.errors });
+    const result = await iaItemResource.handler({ identifier: metadata.identifier }, ctx);
+
+    expect(result).toEqual({ ...metadata, file_count: 0 });
+  });
+
+  it('describes what it holds, not who reads it', () => {
+    expect(iaItemResource.description).toMatch(
+      /, and file count, without the file manifest, which ia_get_item lists\.$/,
+    );
+    expect(iaItemResource.description).not.toMatch(/agents|injectable/);
+  });
+
   it('returns only identifier and file_count=0 for sparse metadata ({})', async () => {
     mockService.getItem.mockResolvedValue({
       metadata: { identifier: 'sparse-item' },

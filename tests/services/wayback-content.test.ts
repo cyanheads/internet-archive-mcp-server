@@ -1152,3 +1152,193 @@ describe('fetchContent media-type routing (#49)', () => {
     expect(pdf.stats).toEqual({ pulled: 0, cancelled: true });
   });
 });
+
+describe('fetchContent as archived (#87)', () => {
+  const REPLAY = 'https://web.archive.org/web/20250203014353/https://example.gov/';
+  const RAW = 'https://web.archive.org/web/20250203014353id_/https://example.gov/';
+  /** A meta-refresh page as its id_ form serves it, shaped as the 2025-02-03 capture of a US agency's bare domain. */
+  const STUB = `<html>
+<head>
+<title>Example Agency for International Development</title>
+<meta http-equiv="refresh" content="0;URL='https://www.example.gov/'" />
+<script>
+  window.location.href = 'https://www.example.gov/';
+</script>
+</head>
+<body>
+  <a href="https://www.example.gov/">Example Agency for International Development</a><br />
+</body>
+</html>
+`;
+  const utf8 = (text: string) => new TextEncoder().encode(text);
+
+  /** fetchContent of `snapshotUrl` with `options`, the upstream answering each request in turn with `responses`. */
+  const fetchWith = (
+    options: { asArchived?: boolean; links?: boolean } | undefined,
+    snapshotUrl: string,
+    ...responses: Response[]
+  ) => {
+    for (const response of responses) fetchWithTimeout.mockResolvedValueOnce(response);
+    const ctx = createMockContext({ errors: iaGetSnapshot.errors });
+    return buildService().fetchContent(snapshotUrl, ctx, startCallDeadline(ctx.signal), options);
+  };
+  const requestedUrls = () => fetchWithTimeout.mock.calls.map((call) => String(call[0]));
+
+  it('reads an HTML capture from its id_ form in one request, with the URL its meta refresh names', async () => {
+    const result = await fetchWith(
+      { asArchived: true },
+      REPLAY,
+      served(utf8(STUB), { contentType: 'text/html; charset=UTF-8' }),
+    );
+
+    expect(result).toEqual({
+      text: 'Example Agency for International Development\nExample Agency for International Development',
+      replayUrl: RAW,
+      timestamp: '20250203014353',
+      status: '200',
+      redirectTarget: 'https://www.example.gov/',
+    });
+    expect(requestedUrls()).toEqual([RAW]);
+  });
+
+  it('lists the links of an id_ read as the URLs the page names, beside its redirect target', async () => {
+    const result = await fetchWith({ asArchived: true, links: true }, REPLAY, served(utf8(STUB)));
+
+    expect(result.links).toEqual([
+      {
+        offset: 45,
+        text: 'Example Agency for International Development',
+        url: 'https://www.example.gov/',
+      },
+    ]);
+    expect(result.redirectTarget).toBe('https://www.example.gov/');
+    expect(requestedUrls()).toEqual([RAW]);
+  });
+
+  it.each<[name: string, html: string, target: string | undefined]>([
+    [
+      'an absolute URL',
+      '<meta http-equiv=refresh content="0; url=https://www.example.gov/home">',
+      'https://www.example.gov/home',
+    ],
+    [
+      'a root-relative URL, against the page URL',
+      '<meta http-equiv=refresh content="0;url=/home">',
+      'https://example.gov/home',
+    ],
+    [
+      'a relative query after a long delay, against the page URL',
+      '<meta http-equiv=refresh content="1800;url=?refresh=1">',
+      'https://example.gov/?refresh=1',
+    ],
+    [
+      'a relative URL, against the <base href>',
+      '<base href="https://cdn.example.net/site/"><meta http-equiv=refresh content="0;url=next.html">',
+      'https://cdn.example.net/site/next.html',
+    ],
+    [
+      'a URL with surrounding whitespace, trimmed as a URL parser does',
+      '<meta http-equiv=refresh content="0; url=  next.html  ">',
+      'https://example.gov/next.html',
+    ],
+    [
+      'a URL with a fragment, dropped',
+      '<meta http-equiv=refresh content="0;url=https://www.example.gov/#top">',
+      'https://www.example.gov/',
+    ],
+    [
+      'a rewritten /web/ URL, read as the URL it archives',
+      '<meta http-equiv=refresh content="0;url=/web/20250203014353/https://www.example.gov/">',
+      'https://www.example.gov/',
+    ],
+    [
+      'the page itself, which it only reloads',
+      '<meta http-equiv=refresh content="0;url=https://example.gov/">',
+      undefined,
+    ],
+    ['a fragment of the page itself', '<meta http-equiv=refresh content="0;url=#main">', undefined],
+    ['a delay alone', '<meta http-equiv=refresh content="300">', undefined],
+    ['another scheme', '<meta http-equiv=refresh content="0;url=javascript:void(0)">', undefined],
+    [
+      'a refresh inside <noscript>',
+      '<noscript><meta http-equiv=refresh content="0;url=/nojs"></noscript>',
+      undefined,
+    ],
+  ])('takes the redirect target of a meta refresh naming %s', async (_name, html, target) => {
+    const result = await fetchWith({ asArchived: true }, REPLAY, served(utf8(html)));
+
+    if (target === undefined) expect(result).not.toHaveProperty('redirectTarget');
+    else expect(result.redirectTarget).toBe(target);
+    expect(result.replayUrl).toBe(RAW);
+    expect(requestedUrls()).toEqual([RAW]);
+  });
+
+  it('reads another text type from that one id_ response, as stored, with no second request', async () => {
+    const body = 'a <b>c</b>\n  &amp; d <meta http-equiv=refresh content="0;url=/x">';
+    const plain = 'https://web.archive.org/web/20201230144805/https://example.org/notes.txt';
+
+    const result = await fetchWith(
+      { asArchived: true, links: true },
+      plain,
+      served(utf8(body), { contentType: 'text/plain; charset=utf-8' }),
+    );
+
+    expect(result).toEqual({
+      text: body,
+      replayUrl: 'https://web.archive.org/web/20201230144805id_/https://example.org/notes.txt',
+      timestamp: '20201230144805',
+      status: '200',
+      links: [],
+    });
+    expect(requestedUrls()).toEqual([
+      'https://web.archive.org/web/20201230144805id_/https://example.org/notes.txt',
+    ]);
+  });
+
+  it('fails a non-text capture as non-text, naming its id_ URL, in one request', async () => {
+    const err = await fetchWith(
+      { asArchived: true },
+      REPLAY,
+      served(latin1('%PDF-1.7'), { contentType: 'application/pdf' }),
+    ).catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { mediaType: 'application/pdf', replayUrl: RAW },
+    });
+    expect(requestedUrls()).toEqual([RAW]);
+  });
+
+  it.each<[name: string, body: Uint8Array, contentType: string, text: string]>([
+    ['an HTML body that is valid UTF-8, as UTF-8', utf8('<p>café</p>'), 'text/html', 'café'],
+    [
+      'an HTML body that is not UTF-8, as windows-1252',
+      latin1('<p>caf\xe9 \x93q\x94</p>'),
+      'text/html',
+      'café “q”',
+    ],
+    ['a text body that is valid UTF-8, as UTF-8', utf8('café'), 'text/plain', 'café'],
+    ['a text body that is not UTF-8, as windows-1252', latin1('caf\xe9'), 'text/plain', 'café'],
+  ])(
+    'decodes %s when no charset is declared, as an id_ response carries no guess',
+    async (_name, body, contentType, text) => {
+      const result = await fetchWith({ asArchived: true }, REPLAY, served(body, { contentType }));
+      expect(result.text).toBe(text);
+      expect(requestedUrls()).toEqual([RAW]);
+    },
+  );
+
+  it('reads no redirect target, and the page as before, without asArchived', async () => {
+    const omitted = await fetchWith(undefined, REPLAY, served(utf8(STUB)));
+    const off = await fetchWith({ asArchived: false, links: true }, REPLAY, served(utf8(STUB)));
+
+    expect(omitted).toEqual({
+      text: 'Example Agency for International Development\nExample Agency for International Development',
+      replayUrl: REPLAY,
+      timestamp: '20250203014353',
+      status: '200',
+    });
+    expect(off).not.toHaveProperty('redirectTarget');
+    expect(requestedUrls()).toEqual([REPLAY, REPLAY]);
+  });
+});

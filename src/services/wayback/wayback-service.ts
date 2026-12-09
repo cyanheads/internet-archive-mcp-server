@@ -16,7 +16,12 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, isRecord, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
 import type { CallDeadline } from '../call-deadline.js';
-import { type AnchoredText, htmlToText, htmlToTextAndAnchors } from '../html-text.js';
+import {
+  type AnchoredText,
+  htmlToText,
+  htmlToTextAndAnchors,
+  type PageAnchor,
+} from '../html-text.js';
 import {
   bodyReadError,
   isHtmlPage,
@@ -291,12 +296,23 @@ function storageFallbackNotice(query: HistoryQuery, omission: string): string {
 /**
  * How CDX reads a `url`: a leading `*.` asks for a domain and its subdomains, a trailing `*` for
  * every URL under a prefix, and anything else is one exact URL — a `*` elsewhere in it included,
- * which CDX matches literally.
+ * which CDX matches literally. The closest-capture lookup reads a url the same way and answers a
+ * wildcard with a capture of any URL it matches, so `ia_find_snapshots` closest mode and
+ * `ia_get_snapshot` without a 14-digit timestamp refuse a url that is not `exact` as
+ * `wildcard_url` before any request; history mode and the replay keep their own readings.
  */
 export function cdxMatchType(url: string): 'domain' | 'exact' | 'prefix' {
   if (url.startsWith('*.')) return 'domain';
   return url.endsWith('*') ? 'prefix' : 'exact';
 }
+
+/** How the closest-capture lookup reads each wildcard form of `cdxMatchType`, as the rest of a sentence naming the url. */
+export const WILDCARD_READING = {
+  prefix:
+    'ends in "*", which the closest-capture lookup reads as a wildcard for every URL under that prefix',
+  domain:
+    'starts with "*.", which the closest-capture lookup reads as a wildcard for that domain and its subdomains',
+} as const;
 
 /**
  * The rows of a resumed `digest` page from its lookahead row on. CDX restarts the collapse at the
@@ -352,6 +368,16 @@ interface ServedReplay {
   redirects: ArchivedRedirect[];
   replayUrl: string;
   response: Response;
+}
+
+/**
+ * An as-archived replay that ended on an archived redirect, the capture itself: the URL that
+ * served it, its status, and where its `Location` points (`locationTarget`).
+ */
+interface ArchivedRedirectReplay {
+  replayUrl: string;
+  status: number;
+  target: string | undefined;
 }
 
 /** A replay 3xx: its status, its `Location`, and its capture timestamp when it is an archived redirect. */
@@ -646,6 +672,17 @@ export class WaybackService {
    * same bytes, and so the same scan, as its text; a capture read as another text type has
    * none, `[]`. Without it no link is read and `links` is absent.
    *
+   * With `options.asArchived`, the capture is read as archived: the request goes to the `id_`
+   * form of `snapshotUrl` (`rawReplayUrl`), whose body Wayback serves as stored, and
+   * `followReplay` still follows Wayback's own redirects (keeping the `id_` form, as Wayback
+   * writes them) but ends at an archived redirect, which is then the capture: its status,
+   * empty text, and `redirectTarget` from its `Location` (`locationTarget`), with no further
+   * request and no `redirects`. Another text type is read from that one response, with no
+   * second request. An HTML page also gets `redirectTarget` from its meta refresh
+   * (`refreshTarget`). The `id_` response carries no guessed charset, so an HTML or text body
+   * that declares none is decoded as UTF-8 when it is valid, else as windows-1252.
+   * `replayUrl` is the `id_` URL. Without the option no `redirectTarget` is read.
+   *
    * A non-2xx carrying `Memento-Datetime` is an archived error page, not a Wayback failure:
    * it is not retried and throws `NotFound` with `status` and `captureTimestamp`. Any other
    * 4xx but a 404, 408, 425, or 429 is Wayback refusing the request — a 403 is its answer
@@ -663,22 +700,33 @@ export class WaybackService {
     snapshotUrl: string,
     ctx: Context,
     deadline: CallDeadline,
-    options: { links?: boolean } = {},
+    options: { asArchived?: boolean; links?: boolean } = {},
   ): Promise<SnapshotContent> {
+    const { asArchived = false, links = false } = options;
+    const start = asArchived ? rawReplayUrl(snapshotUrl) : snapshotUrl;
     const served = await this.retry(REPLAY, ctx, deadline, async (limits) => {
-      const { response, replayUrl, redirects } = await this.followReplay(
-        snapshotUrl,
-        ctx,
-        deadline,
-        limits,
-      );
+      const replay = await this.followReplay(start, ctx, deadline, limits, asArchived);
+      if (!('response' in replay)) {
+        const { replayUrl, status, target } = replay;
+        const body: ReplayBody = {
+          text: '',
+          truncated: false,
+          ...(target !== undefined && { redirectTarget: target }),
+        };
+        return { replayUrl, status: String(status), redirects: [], body };
+      }
+      const { response, replayUrl, redirects } = replay;
       const guessedCharset = response.headers.get('x-archive-guessed-charset');
       const capture = { replayUrl, status: String(response.status), guessedCharset, redirects };
       const mediaType = mediaTypeOf(response.headers.get('content-type'));
       const kind = bodyKind(mediaType);
       if (kind === 'html') {
-        const linksOf = options.links ? replayUrl : undefined;
-        return { ...capture, body: await readBody(response, 'html', guessedCharset, linksOf) };
+        const page = links || asArchived ? { replayUrl, links, refresh: asArchived } : undefined;
+        return { ...capture, body: await readBody(response, 'html', guessedCharset, page) };
+      }
+      // An `id_` response already holds the body as stored.
+      if (kind === 'text' && asArchived) {
+        return { ...capture, body: await readBody(response, 'text', guessedCharset) };
       }
       await response.body?.cancel();
       if (kind === 'other') {
@@ -702,7 +750,8 @@ export class WaybackService {
       status: served.status,
       ...(served.redirects.length > 0 && { redirects: served.redirects }),
       ...(body.truncated && { truncatedAtBytes: REPLAY_BYTE_CEILING }),
-      ...(options.links && { links: body.links ?? [] }),
+      ...(links && { links: body.links ?? [] }),
+      ...(body.redirectTarget !== undefined && { redirectTarget: body.redirectTarget }),
     };
   }
 
@@ -765,7 +814,8 @@ export class WaybackService {
    * while the call `deadline` has time left, with the request timeout or what remains,
    * whichever is less. A 3xx carrying `Memento-Datetime` replays a capture that is itself an
    * archived redirect, and is recorded in `redirects`; one without it is Wayback's own
-   * redirect to the nearest capture.
+   * redirect to the nearest capture. With `asArchived`, an archived redirect is not followed
+   * but returned as the capture the chain ended on, sending nothing more.
    *
    * A chain that cannot reach a readable capture throws `NotFound`, which the retry loop does
    * not retry, carrying `deadEnd`, the archived `redirects` passed, and the last answer's
@@ -773,12 +823,26 @@ export class WaybackService {
    * redirect, which concerns its target rather than the URL requested. Every other failure
    * propagates as `fetchUpstream` threw it.
    */
+  private followReplay(
+    url: string,
+    ctx: Context,
+    deadline: CallDeadline,
+    first: RequestLimits,
+  ): Promise<ServedReplay>;
+  private followReplay(
+    url: string,
+    ctx: Context,
+    deadline: CallDeadline,
+    first: RequestLimits,
+    asArchived: boolean,
+  ): Promise<ServedReplay | ArchivedRedirectReplay>;
   private async followReplay(
     url: string,
     ctx: Context,
     deadline: CallDeadline,
     first: RequestLimits,
-  ): Promise<ServedReplay> {
+    asArchived = false,
+  ): Promise<ServedReplay | ArchivedRedirectReplay> {
     const requested = new Set<string>();
     const redirects: ArchivedRedirect[] = [];
     let current = withoutFragment(new URL(url));
@@ -796,6 +860,10 @@ export class WaybackService {
       }
 
       const { status, location, captureTimestamp } = redirect;
+      if (asArchived && captureTimestamp !== undefined) {
+        const target = location === undefined ? undefined : locationTarget(location, current);
+        return { replayUrl: waybackUrl(current) ?? current, status, target };
+      }
       const archived = captureTimestamp === undefined ? {} : { captureTimestamp };
       if (location === undefined) {
         throw deadEnd(status, redirects, { kind: 'no_location', status, ...archived });
@@ -1446,25 +1514,35 @@ function bodyKind(mediaType: string | undefined): 'html' | 'text' | 'other' {
 }
 
 /**
- * The text of a replay body, whether the read stopped at `REPLAY_BYTE_CEILING`, and an HTML
- * page's links when they were asked for.
+ * The text of a replay body, whether the read stopped at `REPLAY_BYTE_CEILING`, an HTML
+ * page's links when they were asked for, and where the capture redirects when an
+ * as-archived read found it (`SnapshotContent.redirectTarget`).
  */
 interface ReplayBody {
   links?: PageLink[];
+  redirectTarget?: string;
   text: string;
   truncated: boolean;
+}
+
+/** What an HTML read takes beside the text: the page's links, its meta refresh, and the replay URL it was served from. */
+interface PageReads {
+  links: boolean;
+  refresh: boolean;
+  replayUrl: string;
 }
 
 /**
  * A replay body streamed up to `REPLAY_BYTE_CEILING` and decoded with the charset its
  * response declares, else `guessedCharset`; an HTML body is then stripped to its text, and
- * given `linksOf`, the replay URL it was served from, its links are read with that text.
+ * given `page`, its links and the URL its meta refresh names are read with that text, as
+ * `page` asks, against the page URL its replay URL names.
  */
 async function readBody(
   response: Response,
   kind: 'html' | 'text',
   guessedCharset: string | null,
-  linksOf?: string,
+  page?: PageReads,
 ): Promise<ReplayBody> {
   const { bytes, truncated } = await readCapped(response, REPLAY_BYTE_CEILING).catch(
     (err: unknown) => {
@@ -1474,23 +1552,83 @@ async function readBody(
   const source = { contentType: response.headers.get('content-type'), guessedCharset, truncated };
   if (kind === 'text') return { text: decodeText(bytes, source), truncated };
   const html = decodeHtml(bytes, source);
-  if (linksOf === undefined) return { text: htmlToText(html), truncated };
-  const page = htmlToTextAndAnchors(html);
-  return { text: page.text, truncated, links: pageLinks(page, linksOf) };
+  if (page === undefined) return { text: htmlToText(html), truncated };
+  const scan = htmlToTextAndAnchors(html);
+  const { base, self } = pageBase(scan, page.replayUrl);
+  const redirectTarget = page.refresh ? refreshTarget(scan.refresh, base, self) : undefined;
+  return {
+    text: scan.text,
+    truncated,
+    ...(page.links && { links: pageLinks(scan.anchors, base, self) }),
+    ...(redirectTarget !== undefined && { redirectTarget }),
+  };
 }
 
 /**
- * The links of a page served from `replayUrl`: each anchor's target read by `hrefTarget`
- * against the page's base — the first `<base href>`, read the same way against the page's
- * own URL, or else that URL, the original `replayUrl` names. A target is kept when it is
- * http(s) and, its fragment dropped, is not the page's own URL. Each target is listed once,
- * at its first anchor, with the first non-empty text among its anchors.
+ * A page served from `replayUrl`: its own URL, the original `replayUrl` names, without its
+ * fragment (`self`), and the base its relative URLs resolve against — its first
+ * `<base href>`, read by `hrefTarget` against that URL, or else that URL.
  */
-function pageLinks({ anchors, baseHref }: AnchoredText, replayUrl: string): PageLink[] {
+function pageBase(
+  { baseHref }: AnchoredText,
+  replayUrl: string,
+): { base: URL | undefined; self: string | undefined } {
   const original = captureOf(replayUrl)?.original;
   const page = original === undefined ? undefined : (URL.parse(original) ?? undefined);
-  const base = (baseHref !== undefined && hrefTarget(baseHref, page)) || page;
-  const self = page && withoutFragment(page);
+  return {
+    base: (baseHref !== undefined && hrefTarget(baseHref, page)) || page,
+    self: page && withoutFragment(page),
+  };
+}
+
+/**
+ * The URL a page's meta refresh names (`AnchoredText.refresh`), read by `hrefTarget`
+ * against the page's `base` as a link is, as an http(s) URL without its fragment; undefined
+ * when it names none or another scheme, or names the page itself, `self`, which it only
+ * reloads.
+ */
+function refreshTarget(
+  refresh: string | undefined,
+  base: URL | undefined,
+  self: string | undefined,
+): string | undefined {
+  if (refresh === undefined) return;
+  const target = hrefTarget(refresh, base);
+  if (!target || !HTTP_PROTOCOLS.has(target.protocol)) return;
+  const url = withoutFragment(target);
+  return url === self ? undefined : url;
+}
+
+/**
+ * Where an archived redirect's `Location` points, as an http(s) URL without its fragment;
+ * undefined when it resolves to no such URL. A `Location` that resolves against `replayUrl`,
+ * the URL that answered it, to a Wayback capture URL names the original inside it; any other
+ * is the site's own and resolves against the URL the capture archives, as a browser resolves
+ * it, so a root-relative or protocol-relative one names that site and its scheme, never
+ * web.archive.org's; against `replayUrl` only when that URL does not parse (a scheme-less one).
+ */
+function locationTarget(location: string, replayUrl: string): string | undefined {
+  const onWayback = URL.parse(location, replayUrl);
+  const original = onWayback ? captureOf(withoutFragment(onWayback))?.original : undefined;
+  const page = captureOf(replayUrl)?.original;
+  const target =
+    original === undefined
+      ? URL.parse(location, (page !== undefined && URL.parse(page)) || replayUrl)
+      : URL.parse(original);
+  return target && HTTP_PROTOCOLS.has(target.protocol) ? withoutFragment(target) : undefined;
+}
+
+/**
+ * A page's links: each anchor's target read by `hrefTarget` against the page's `base`
+ * (`pageBase`). A target is kept when it is http(s) and, its fragment dropped, is not the
+ * page's own URL, `self`. Each target is listed once, at its first anchor, with the first
+ * non-empty text among its anchors.
+ */
+function pageLinks(
+  anchors: readonly PageAnchor[],
+  base: URL | undefined,
+  self: string | undefined,
+): PageLink[] {
   const links = new Map<string, PageLink>();
   for (const { href, offset, text } of anchors) {
     const target = hrefTarget(href, base);

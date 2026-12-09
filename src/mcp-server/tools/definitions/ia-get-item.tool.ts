@@ -32,7 +32,7 @@ const urlLink = (url: string): string => {
 export const iaGetItem = tool('ia_get_item', {
   title: 'Get Internet Archive Item',
   description:
-    'Retrieve metadata and the file manifest for an Internet Archive item by identifier. Returns title, creator, description (as plain text), the publication date, when the item was made public and when it was added to the Archive, subjects, collections, license, language, publisher, ISBN, OCLC and LCCN numbers, Open Library edition and work IDs, volume, the running time of an audio or video item, the page-image count of a text item, whether the item is access-restricted, the total file count, and a page of files, each with its format, size, and direct download URL, and for an audio or video file the track title, track number, and duration it is catalogued with; a file marked private cannot be downloaded. Pages hold up to max_files files (default 50, at most 500 per call) starting at file_offset; set format to keep a single file type (e.g. "DjVuTXT", "Text PDF", "VBR MP3"). The primary tool to act on a search result from ia_search_items. Use ia_get_text to retrieve the readable text of a text item.',
+    'Retrieve metadata and the file manifest for an Internet Archive item by identifier. Returns title, creator, description (as plain text), the publication date, when the item was made public and when it was added to the Archive, subjects, collections, license, language, publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier, Open Library edition and work IDs, volume, the running time of an audio or video item, the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted, the total file count, and a page of files, each with its format, size, and direct download URL, and for an audio or video file the track title, track number, and duration it is catalogued with; a file marked private cannot be downloaded. Pages hold up to max_files files (default 50, at most 500 per call) starting at file_offset; set format to keep a single file type (e.g. "DjVuTXT", "Text PDF", "VBR MP3"). The primary tool to act on a search result from ia_search_items. Use ia_get_text to retrieve the readable text of a text item.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -177,6 +177,15 @@ export const iaGetItem = tool('ia_get_item', {
       .describe(
         'Publisher statement (e.g. "London : George Allen") when provided; a few records carry a list, relayed as received.',
       ),
+    contributor: z
+      .union([
+        z.string().describe('Single contributor.'),
+        z.array(z.string().describe('Contributor.')).describe('Multiple contributors.'),
+      ])
+      .optional()
+      .describe(
+        'Who supplied the item, such as the library holding a scanned book (e.g. "New York Public Library"), when provided.',
+      ),
     volume: z
       .union([
         z.string().describe('Single volume designation.'),
@@ -209,6 +218,15 @@ export const iaGetItem = tool('ia_get_item', {
       ])
       .optional()
       .describe('Library of Congress Control Number(s) when provided.'),
+    identifier_ark: z
+      .union([
+        z.string().describe('Single ARK.'),
+        z.array(z.string().describe('ARK.')).describe('Multiple ARKs.'),
+      ])
+      .optional()
+      .describe(
+        'Archival Resource Key, a persistent identifier for citing the item (e.g. "ark:/13960/t7mp4z90b"), when provided.',
+      ),
     openlibrary_edition: z
       .union([
         z.string().describe('Single Open Library edition ID.'),
@@ -239,6 +257,67 @@ export const iaGetItem = tool('ia_get_item', {
       .optional()
       .describe(
         'Total running time of an audio or video item as catalogued, e.g. "13:06:44", "20:33", or free text such as "27 min 13 sec"; a list is relayed as received.',
+      ),
+    venue: z
+      .union([
+        z.string().describe('Single venue.'),
+        z.array(z.string().describe('Venue.')).describe('Multiple venues.'),
+      ])
+      .optional()
+      .describe(
+        'Venue of a recorded performance (e.g. "Barton Hall - Cornell University") when provided.',
+      ),
+    coverage: z
+      .union([
+        z.string().describe('Single coverage statement.'),
+        z
+          .array(z.string().describe('Coverage statement.'))
+          .describe('Multiple coverage statements.'),
+      ])
+      .optional()
+      .describe(
+        'Place or period the item covers, as free text (e.g. "Ithaca, NY"), when provided.',
+      ),
+    source: z
+      .union([
+        z.string().describe('Single source statement.'),
+        z.array(z.string().describe('Source statement.')).describe('Multiple source statements.'),
+      ])
+      .optional()
+      .describe(
+        'Where the item came from, as free text relayed as stored (e.g. a recording chain such as "DFC>TC152>MC", an original medium, or an origin URL), when provided.',
+      ),
+    lineage: z
+      .union([
+        z.string().describe('Single lineage.'),
+        z.array(z.string().describe('Lineage.')).describe('Multiple lineages.'),
+      ])
+      .optional()
+      .describe(
+        'Transfer chain of a recording from its source to these files (e.g. "MC>CDR>EAC>WAV>FLAC") when provided.',
+      ),
+    taper: z
+      .union([
+        z.string().describe('Single taper.'),
+        z.array(z.string().describe('Taper.')).describe('Multiple tapers.'),
+      ])
+      .optional()
+      .describe('Who recorded the performance, when provided.'),
+    transferer: z
+      .union([
+        z.string().describe('Single transferer.'),
+        z.array(z.string().describe('Transferer.')).describe('Multiple transferers.'),
+      ])
+      .optional()
+      .describe('Who transferred the recording to digital files, when provided.'),
+    notes: z
+      .union([
+        z.string().describe('Single note.'),
+        z.array(z.string().describe('Note.')).describe('Multiple notes.'),
+      ])
+      .optional()
+      .describe(
+        'Free-text notes relayed as stored, line breaks and any HTML included (e.g. a recording’s transfer narrative or a book’s cataloguing notes), when provided.',
       ),
     image_count: z
       .number()
@@ -423,6 +502,7 @@ export const iaGetItem = tool('ia_get_item', {
       ['Public Date', result.publicdate],
       ['Added Date', result.addeddate],
       ['Publisher', result.publisher],
+      ['Contributor', result.contributor],
       ['Volume', result.volume],
       ['Language', result.language],
       ['Subjects', result.subject],
@@ -430,9 +510,16 @@ export const iaGetItem = tool('ia_get_item', {
       ['ISBN', result.isbn],
       ['OCLC ID', result.oclc_id],
       ['LCCN', result.lccn],
+      ['ARK', result.identifier_ark],
       ['Open Library Edition', result.openlibrary_edition],
       ['Open Library Work', result.openlibrary_work],
       ['Runtime', result.runtime],
+      ['Venue', result.venue],
+      ['Coverage', result.coverage],
+      ['Source', result.source],
+      ['Lineage', result.lineage],
+      ['Taper', result.taper],
+      ['Transferer', result.transferer],
     ];
     for (const [label, value] of labelled) {
       if (value) pushLabelledField(lines, label, value);
@@ -441,10 +528,17 @@ export const iaGetItem = tool('ia_get_item', {
     if (result.licenseurl) pushLabelledField(lines, 'License', result.licenseurl, '', urlLink);
     if (result.rights) pushLabelledField(lines, 'Rights', result.rights);
     if (result.access_restricted) lines.push('**Access Restricted:** true');
-    // A list of two or more values already ends with the blank line a new block needs.
+    /**
+     * Description and notes, each its own block. A list of two or more values already ends with
+     * the blank line a new block needs.
+     */
     if (result.description) {
       if (lines.at(-1) !== '') lines.push('');
       pushLabelledField(lines, 'Description', result.description);
+    }
+    if (result.notes) {
+      if (lines.at(-1) !== '') lines.push('');
+      pushLabelledField(lines, 'Notes', result.notes);
     }
     if (lines.at(-1) !== '') lines.push('');
     const count =

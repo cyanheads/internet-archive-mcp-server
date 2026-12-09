@@ -11,7 +11,7 @@ import { startCallDeadline } from '@/services/call-deadline.js';
 export const iaItemResource = resource('ia://item/{identifier}', {
   name: 'Internet Archive Item Metadata',
   description:
-    'Metadata snapshot for an Internet Archive item — title, creator, mediatype, description (converted from HTML to plain text), subjects, collections, date, publicdate and addeddate (when the item was made public and when it was added to the Archive), license, language, publisher, ISBN, OCLC and LCCN numbers, Open Library edition and work IDs, volume, the running time (runtime) of an audio or video item, the page-image count of a text item, whether the item is access-restricted, and file count. Provides stable injectable context for agents that need to reference an item by URI without fetching the full file manifest.',
+    'Metadata snapshot for an Internet Archive item — title, creator, mediatype, description (converted from HTML to plain text), subjects, collections, date, publicdate and addeddate (when the item was made public and when it was added to the Archive), license, language, publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier (identifier_ark), Open Library edition and work IDs, volume, the running time (runtime) of an audio or video item, the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted, and file count, without the file manifest, which ia_get_item lists.',
   mimeType: 'application/json',
   params: z.object({
     identifier: z

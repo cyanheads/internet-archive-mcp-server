@@ -105,6 +105,63 @@ const renderedDetails = (r: ToolResult): [string, string][][] => {
   return files;
 };
 
+/** The provenance and citation fields (#83) and the label content[] gives each. */
+const PROVENANCE_LABELS = {
+  contributor: 'Contributor',
+  identifier_ark: 'ARK',
+  venue: 'Venue',
+  coverage: 'Coverage',
+  source: 'Source',
+  lineage: 'Lineage',
+  taper: 'Taper',
+  transferer: 'Transferer',
+  notes: 'Notes',
+} as const;
+
+/** True when a line ends in a hard break — an odd run of trailing backslashes — so its value goes on. */
+const continues = (line: string): boolean => (/\\*$/.exec(line)?.[0].length ?? 0) % 2 === 1;
+
+/**
+ * Every labelled field in content[] as it reads back, keyed by label: a `**Label:** value` line
+ * as one string, a `**Label:**` line followed by a blank line and `- ` items as a list. A value
+ * runs on through each line that ends in a hard break and is read by `readInline`.
+ */
+const renderedFields = (r: ToolResult): Record<string, string | string[]> => {
+  const lines = r.content
+    .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+    .map((b) => b.text)
+    .join('\n')
+    .split('\n');
+  const fields: Record<string, string | string[]> = {};
+  /** The value starting with `first` on line `i`, read back, and the index of its last line. */
+  const value = (i: number, first: string): [string, number] => {
+    const parts = [first];
+    let end = i;
+    while (continues(parts.at(-1) as string) && end + 1 < lines.length) {
+      end += 1;
+      parts.push(lines[end] as string);
+    }
+    return [readInline(parts.join('\n')), end];
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const field = /^\*\*([A-Za-z ]+):\*\*(?: (.*))?$/s.exec(lines[i] as string);
+    if (!field) continue;
+    const label = field[1] as string;
+    if (field[2] !== undefined) {
+      [fields[label], i] = value(i, field[2]);
+      continue;
+    }
+    const items: string[] = [];
+    for (i += 2; (lines[i] ?? '').startsWith('- '); i++) {
+      const [item, end] = value(i, (lines[i] as string).slice(2));
+      items.push(item);
+      i = end;
+    }
+    fields[label] = items;
+  }
+  return fields;
+};
+
 /** Format filter values: none, exact, upper-cased, padded lower-case, and a miss. */
 const formatArb = fc.oneof(
   fc.constant(undefined),
@@ -205,6 +262,62 @@ it('keeps each file on its own line whatever its title, track, and length hold, 
       );
     }),
     { numRuns: 150, seed: 20_261_122 },
+  );
+});
+
+it('returns any mix of the nine provenance fields as stored and reads each back from content[]', async () => {
+  const text = fc.oneof(
+    fc.string({ unit: 'binary', minLength: 1, maxLength: 40 }),
+    fc.constantFrom(
+      'a, b',
+      'x\n**Taper:** forged',
+      '- x\n- y',
+      'Mics <b>AKG</b> &gt; DAT  (2 runs)   x',
+      'Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.',
+      "Probably Lost 3-4 Sec's \nnext\n\nlast",
+      '  edge  ',
+      'one\r\ntwo\rthree',
+      '\n',
+      'trailing\\',
+      '**Notes:** z',
+    ),
+  );
+  const value = fc.oneof(
+    text,
+    fc.array(text, { minLength: 1, maxLength: 1 }),
+    fc.array(text, { minLength: 2, maxLength: 4 }),
+  );
+  const keys = Object.keys(PROVENANCE_LABELS) as (keyof typeof PROVENANCE_LABELS)[];
+  const provenance = fc.record(Object.fromEntries(keys.map((k) => [k, value])), {
+    requiredKeys: [],
+  }) as fc.Arbitrary<Partial<Record<keyof typeof PROVENANCE_LABELS, string | string[]>>>;
+  await fc.assert(
+    fc.asyncProperty(provenance, async (fields) => {
+      mockService.getItem.mockResolvedValueOnce({
+        metadata: { identifier: 'provenance', title: 'Provenance', ...fields },
+        files: [],
+      });
+
+      const result = await runToolContract(iaGetItem, { identifier: 'provenance' });
+
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent as Record<string, unknown>;
+      for (const key of keys) expect(sc[key]).toEqual(fields[key]);
+      // A one-value list renders inline like a string; CommonMark reads CR and CRLF as LF.
+      const lf = (v: string) => v.replace(/\r\n?/g, '\n');
+      const rendered = renderedFields(result);
+      for (const key of keys) {
+        const stored = fields[key];
+        expect(rendered[PROVENANCE_LABELS[key]]).toEqual(
+          stored === undefined
+            ? undefined
+            : typeof stored === 'string' || stored.length === 1
+              ? lf([stored].flat()[0] as string)
+              : stored.map(lf),
+        );
+      }
+    }),
+    { numRuns: 150, seed: 20_261_209 },
   );
 });
 

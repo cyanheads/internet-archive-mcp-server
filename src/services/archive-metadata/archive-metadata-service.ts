@@ -238,15 +238,16 @@ export class ArchiveMetadataService {
    * is kept, any other value is left out. Each description value is then converted from the HTML
    * the Archive stores to plain-text lines (`descriptionToText`); a value left with no text is
    * dropped, and a description left with none is omitted. Every other kept value is relayed as
-   * received. Each manifest entry is read through `manifestFile`: an entry with no file name is
-   * left out, and each other field is kept only as a non-empty string; a `files` value that is
-   * not a list reads as no files. Throws `item_not_found` (with the caller's recovery hint)
-   * when the API returns `{}`, the item is dark, or the body holds neither metadata nor
-   * a file list — the `error` or `result` the API answers for an identifier with a `/`
-   * in it — and, before any request, for an identifier that names no item once its dot segments
-   * resolve (`namesNoItem`: a bare `.` or `..`, `../`). Any other failure is
-   * `archive_unavailable` (see `retry` and `statusError`), the call's `deadline` running out
-   * included.
+   * received, `source` and `notes` included, though they can hold `<`, `&gt;`, runs of spaces,
+   * and line breaks the conversion would change. Each manifest entry is read through
+   * `manifestFile`: an entry with no file name is left out, and each other field is kept only as
+   * a non-empty string; a `files` value that is not a list reads as no files. Throws
+   * `item_not_found` (with the caller's recovery hint) when the API returns `{}`, the item is
+   * dark, or the body holds neither metadata nor a file list — the `error` or `result` the API
+   * answers for an identifier with a `/` in it — and, before any request, for an identifier that
+   * names no item once its dot segments resolve (`namesNoItem`: a bare `.` or `..`, `../`). Any
+   * other failure is `archive_unavailable` (see `retry` and `statusError`), the call's `deadline`
+   * running out included.
    */
   getItem(identifier: string, ctx: Context, deadline: CallDeadline): Promise<ArchiveItem> {
     return this.readMetadata(identifier, '', ctx, deadline, (raw) => {
@@ -293,13 +294,22 @@ export class ArchiveMetadataService {
         ...relay('rights', meta?.rights),
         ...relay('language', meta?.language),
         ...relay('publisher', meta?.publisher),
+        ...relay('contributor', meta?.contributor),
         ...relay('volume', meta?.volume),
         ...relay('isbn', meta?.isbn),
         ...relay('oclc_id', meta?.['oclc-id']),
         ...relay('lccn', meta?.lccn),
+        ...relay('identifier_ark', meta?.['identifier-ark']),
         ...relay('openlibrary_edition', meta?.openlibrary_edition),
         ...relay('openlibrary_work', meta?.openlibrary_work),
         ...relay('runtime', meta?.runtime),
+        ...relay('venue', meta?.venue),
+        ...relay('coverage', meta?.coverage),
+        ...relay('source', meta?.source),
+        ...relay('lineage', meta?.lineage),
+        ...relay('taper', meta?.taper),
+        ...relay('transferer', meta?.transferer),
+        ...relay('notes', meta?.notes),
         ...(imageCount !== undefined ? { image_count: imageCount } : {}),
         ...(meta?.['access-restricted-item'] === 'true'
           ? { access_restricted: true as const }
@@ -384,7 +394,9 @@ export class ArchiveMetadataService {
    * The file is stream-decoded and the upstream read is cancelled once the
    * character after the page has arrived, so memory per call is bounded by the page size
    * and upstream reads stop at the page's end. `hasMore` comes from that one-character
-   * lookahead. `sourceFileBytes` is the manifest `size`, omitted when the manifest has none.
+   * lookahead; a page without `find` that has none decoded the file to its end, so it also
+   * reports the file's length as `totalChars`, at no extra read. `sourceFileBytes` is the
+   * manifest `size`, omitted when the manifest has none.
    * The manifest is the item's file list alone (`getFiles`), read on every call, first page and
    * continuation alike, so a continuation sees the file's current `md5` and `size`.
    * The file read is the continuation's, found by name in the manifest; else `file`, which
@@ -665,6 +677,7 @@ export class ArchiveMetadataService {
         charOffset: pageOffset,
         maxChars,
         sourceFile: textFile.name,
+        ...(page.endOffset !== undefined && { totalChars: base + page.endOffset }),
         ...(matchOffset !== undefined && { matchOffset }),
         ...(nextContinuation && { nextContinuation }),
         ...(continuationNotice && { continuationNotice }),

@@ -138,9 +138,9 @@ describe('iaGetText', () => {
       expect(structured.max_chars).toBe(50_000);
       expect(structured.text).toHaveLength(50_000);
       const notice = noticeOf(result) ?? '';
-      expect(notice).toContain('max_chars 100,000,000');
-      expect(notice).toContain('50,000');
-      expect(notice).toContain('char_offset 50,000');
+      expect(notice).toBe(
+        "max_chars 100,000,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000.",
+      );
       expect(contentText(result)).toContain(notice);
       expect(contentText(result)).toContain('next offset: 50,000');
     });
@@ -174,7 +174,7 @@ describe('iaGetText', () => {
       },
     );
 
-    it('names no next offset when the clamped page reaches the end of the document', async () => {
+    it('ends the clamp notice at the clamp when the page reaches the end of the document', async () => {
       mockService.getTextContent.mockResolvedValue({
         text: 'C'.repeat(509),
         hasMore: false,
@@ -189,10 +189,54 @@ describe('iaGetText', () => {
         char_offset: 40_000,
       });
 
+      expect(noticeOf(result)).toBe(
+        "max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000.",
+      );
+      expect(contentText(result)).toContain('end of document');
+    });
+
+    it('ends a find miss with the clamp sentence, not a second end-of-document sentence', async () => {
+      mockService.getTextContent.mockResolvedValue({
+        text: '',
+        hasMore: false,
+        charOffset: 0,
+        maxChars: 50_000,
+        sourceFile: 'prideprejudice00aust_djvu.txt',
+      });
+
+      const result = await runToolContract(iaGetText, {
+        identifier: 'prideprejudice00aust',
+        find: 'xyzzy',
+        max_chars: 60_000,
+      });
+
       const notice = noticeOf(result) ?? '';
-      expect(notice).toContain('max_chars 60,000');
-      expect(notice).toContain('end of the document');
-      expect(notice).not.toContain('Continue from');
+      expect(notice).toMatch(
+        /^No match for find in "prideprejudice00aust_djvu\.txt" from char_offset 0 to its end\. /,
+      );
+      expect(notice).toMatch(/ so this page holds up to 50,000\.$/);
+      expect(notice).not.toContain('end of the document');
+    });
+
+    it('names char_offset once, from the service, when no cursor could be issued', async () => {
+      mockService.getTextContent.mockResolvedValue({
+        text: 'D'.repeat(50_000),
+        hasMore: true,
+        charOffset: 0,
+        maxChars: 50_000,
+        sourceFile: 'volume_djvu.txt',
+        continuationNotice:
+          'Efficient continuation is unavailable because the file has no stable identity. Continue with char_offset 50000.',
+      });
+
+      const result = await runToolContract(iaGetText, { identifier: 'volume', max_chars: 60_000 });
+
+      const notice = noticeOf(result) ?? '';
+      expect(notice).toBe(
+        "Efficient continuation is unavailable because the file has no stable identity. Continue with char_offset 50000. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000.",
+      );
+      expect(notice.match(/char_offset/g)).toHaveLength(1);
+      expect(result.structuredContent).not.toHaveProperty('next_continuation');
     });
 
     it('keeps the requested char_offset when the clamp applies', async () => {
@@ -218,7 +262,12 @@ describe('iaGetText', () => {
         CALL_DEADLINE,
         {},
       );
-      expect(noticeOf(result)).toContain('char_offset 300,000');
+      expect(noticeOf(result)).toBe(
+        "max_chars 75,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000.",
+      );
+      expect(contentText(result)).toContain(
+        'Offset:** 250,000 — more follows (next offset: 300,000)',
+      );
     });
   });
 
@@ -248,7 +297,8 @@ describe('iaGetText', () => {
       expect(result.structuredContent).toMatchObject({
         char_offset: 120,
         next_continuation: 'next-token',
-        notice: expect.stringContaining('char_offset 50,120'),
+        notice:
+          "max_chars 100,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000.",
       });
       expect(contentText(result)).toContain('next-token');
       expect(contentText(result)).toContain('50,120');
@@ -296,6 +346,7 @@ describe('iaGetText', () => {
         maxChars: 50_000,
         sourceFile: 'volume_djvu.txt',
         sourceFileBytes: 9_915_421,
+        totalChars: 9_871_062,
       });
 
       const result = await runToolContract(iaGetText, {
@@ -306,7 +357,157 @@ describe('iaGetText', () => {
       const structured = result.structuredContent as { text: string; has_more: boolean };
       expect(structured.text).toBe('');
       expect(structured.has_more).toBe(false);
+      expect(structured).not.toHaveProperty('total_chars');
       expect(contentText(result)).toContain('end of document');
+    });
+  });
+
+  describe('char_offset at or past the end (#92)', () => {
+    const FILE = 'prideprejudice00aust_djvu.txt';
+    const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      (result.structuredContent as { notice?: string }).notice;
+    /** The service's last page of prideprejudice00aust_djvu.txt, 873,518 characters, read at `charOffset`. */
+    const lastPage = (charOffset: number, extra: Record<string, unknown> = {}) => ({
+      text: charOffset === 873_517 ? '\n' : '',
+      hasMore: false,
+      charOffset,
+      maxChars: 50_000,
+      sourceFile: FILE,
+      sourceFileBytes: 874_482,
+      totalChars: 873_518,
+      ...extra,
+    });
+    const pastEnd = (offset: number) =>
+      `char_offset ${offset} is at or past the end of "${FILE}" (873518 characters); use a char_offset below 873518.`;
+
+    it.each([873_518, 99_999_999])(
+      "names the file's length and the bound when char_offset %i is at or past its end, on both surfaces",
+      async (char_offset) => {
+        mockService.getTextContent.mockResolvedValue(lastPage(char_offset));
+
+        const result = await runToolContract(iaGetText, {
+          identifier: 'prideprejudice00aust',
+          char_offset,
+        });
+
+        expect(result.structuredContent).toEqual({
+          text: '',
+          char_offset,
+          max_chars: 50_000,
+          has_more: false,
+          source_file: FILE,
+          source_file_bytes: 874_482,
+          notice: pastEnd(char_offset),
+        });
+        expect(contentText(result)).toContain(pastEnd(char_offset));
+        expect(contentText(result).split('\n')).toContain(
+          `**Max Chars:** 50,000 | **Offset:** ${char_offset.toLocaleString()} — end of document`,
+        );
+        expect(() => iaGetText.output.parse(result.structuredContent)).not.toThrow();
+      },
+    );
+
+    it('adds no notice at char_offset 873517, the last character, or on a continuation page that reached the end', async () => {
+      mockService.getTextContent.mockResolvedValueOnce(lastPage(873_517));
+      mockService.getTextContent.mockResolvedValueOnce(
+        lastPage(850_000, { text: 'x'.repeat(23_518) }),
+      );
+
+      const last = await runToolContract(iaGetText, {
+        identifier: 'prideprejudice00aust',
+        char_offset: 873_517,
+      });
+      const resumed = await runToolContract(iaGetText, {
+        identifier: 'prideprejudice00aust',
+        continuation: '3f2a1b9c-0d4e-4f5a-8b6c-7d8e9f0a1b2c',
+      });
+
+      expect(last.structuredContent).toEqual({
+        text: '\n',
+        char_offset: 873_517,
+        max_chars: 50_000,
+        has_more: false,
+        source_file: FILE,
+        source_file_bytes: 874_482,
+      });
+      expect(noticeOf(resumed)).toBeUndefined();
+    });
+
+    it.each([
+      [0, undefined],
+      [5, 'char_offset 5 is past the end of "empty_djvu.txt", which is empty.'],
+    ])(
+      'answers an empty file read at char_offset %i with notice %j',
+      async (char_offset, notice) => {
+        mockService.getTextContent.mockResolvedValue({
+          text: '',
+          hasMore: false,
+          charOffset: char_offset,
+          maxChars: 50_000,
+          sourceFile: 'empty_djvu.txt',
+          sourceFileBytes: 0,
+          totalChars: 0,
+        });
+
+        const result = await runToolContract(iaGetText, { identifier: 'empty', char_offset });
+
+        expect(noticeOf(result)).toBe(notice);
+        if (notice) expect(contentText(result)).toContain(notice);
+      },
+    );
+
+    it('joins the past-end, clamp, and file-count notices in one string, on both surfaces', async () => {
+      mockService.getTextContent.mockResolvedValue(
+        lastPage(900_000, { textFiles: { count: 2, formats: ['DjVuTXT'], unformatted: 0 } }),
+      );
+
+      const result = await runToolContract(iaGetText, {
+        identifier: 'prideprejudice00aust',
+        char_offset: 900_000,
+        max_chars: 60_000,
+      });
+
+      const notice = `${pastEnd(900_000)} max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. This item has 2 readable text files; this page is from the default one, source_file. ia_get_item with format "DjVuTXT" lists them. Pass another one's name as file to read it.`;
+      expect(noticeOf(result)).toBe(notice);
+      expect(contentText(result)).toContain(notice);
+    });
+
+    it('keeps a file name raw in structuredContent and escapes it in content[]', async () => {
+      mockService.getTextContent.mockResolvedValue(
+        lastPage(900_000, { sourceFile: '*draft*.txt', totalChars: 12 }),
+      );
+
+      const result = await runToolContract(iaGetText, {
+        identifier: 'drafts',
+        char_offset: 900_000,
+      });
+
+      expect(noticeOf(result)).toBe(
+        'char_offset 900000 is at or past the end of "*draft*.txt" (12 characters); use a char_offset below 12.',
+      );
+      expect(contentText(result)).toContain('"\\*draft\\*.txt" (12 characters)');
+      expect(contentText(result)).not.toContain('"*draft*.txt"');
+    });
+
+    it('keeps the miss notice alone for a find from a char_offset past the end', async () => {
+      mockService.getTextContent.mockResolvedValue({
+        text: '',
+        hasMore: false,
+        charOffset: 99_999_999,
+        maxChars: 50_000,
+        sourceFile: FILE,
+        sourceFileBytes: 874_482,
+      });
+
+      const result = await runToolContract(iaGetText, {
+        identifier: 'prideprejudice00aust',
+        char_offset: 99_999_999,
+        find: 'Pemberley',
+      });
+
+      expect(noticeOf(result)).toBe(
+        `No match for find in "${FILE}" from char_offset 99,999,999 to its end. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`,
+      );
     });
   });
 
@@ -417,7 +618,9 @@ describe('iaGetText', () => {
       const result = await runToolContract(iaGetText, { identifier: 'item', max_chars: 60_000 });
 
       const notice = noticeOf(result) ?? '';
-      expect(notice).toMatch(/^max_chars 60,000 is above .* Continue from char_offset 50,000\. /);
+      expect(notice).toMatch(
+        /^max_chars 60,000 is above .* so this page holds up to 50,000\. This item has 8 readable text files/,
+      );
       expect(notice).toContain('This item has 8 readable text files');
       expect(contentText(result)).toContain(notice);
     });

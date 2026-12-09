@@ -884,9 +884,78 @@ describe('htmlToText scan time (#66)', () => {
     ],
   ];
 
-  // A shape with no `<a` or `<base` tag takes the same path with anchors read as without.
+  // A shape with no `<a`, `<base`, `<meta`, or `<noscript` tag takes the same path with anchors read as without.
   it.each([...WORST_CASES.filter(([name]) => name.includes('<a')), ...ANCHOR_CASES])(
     'reads the anchors of %s in linear time (#67)',
+    async (_name, build) => {
+      await expectLinearConversion(build, htmlToTextAndAnchors);
+    },
+    0,
+  );
+
+  /** Shapes that load the meta refresh read: runs of refresh tags it rejects, skips, or passes over, and one long content of each kind the refresh steps walk. */
+  const REFRESH_CASES: readonly [string, (n: number) => string][] = [
+    [
+      'runs of refresh tags the steps reject',
+      (n) => fill('<meta http-equiv=refresh content=x>', n),
+    ],
+    [
+      'runs of refresh tags after an accepted one',
+      (n) =>
+        `<meta http-equiv=refresh content=0;url=a>${fill('<meta http-equiv=refresh content=0;url=b>', n - 41)}`,
+    ],
+    [
+      'runs of other http-equiv tags',
+      (n) => fill('<meta http-equiv=content-type content=0;url=x>', n),
+    ],
+    [
+      'runs of refresh tags inside <noscript>',
+      (n) => fill('<noscript><meta http-equiv=refresh content=0;url=x></noscript>', n),
+    ],
+    [
+      'runs of <meta http-equiv=refresh content=" openers',
+      (n) => fill('<meta http-equiv=refresh content="', n),
+    ],
+    [
+      'one refresh tag with many attributes',
+      (n) => `<meta http-equiv=refresh${fill(' a=b', n - 25)}>`,
+    ],
+    [
+      'one content that is a long digit run',
+      (n) => `<meta http-equiv=refresh content="${'1'.repeat(n - 37)}x">`,
+    ],
+    [
+      'one content of digits and dots',
+      (n) => `<meta http-equiv=refresh content="${fill('1.', n - 37)}x">`,
+    ],
+    [
+      'one content of breaks throughout',
+      (n) => `<meta http-equiv=refresh content="${fill('  \r\n', n - 43)}0;url=x">`,
+    ],
+    [
+      'one URL over one long line ending in a break',
+      (n) => `<meta http-equiv=refresh content="0;url=${fill('§1 x', n - 45)}\ny">`,
+    ],
+    [
+      'one URL whose quote never closes',
+      (n) => `<meta http-equiv=refresh content="0;url='${fill('x', n - 42)}">`,
+    ],
+    [
+      'one url and spaces with no =',
+      (n) => `<meta http-equiv=refresh content="0;url${' '.repeat(n - 42)}x">`,
+    ],
+    [
+      'references in one content',
+      (n) => `<meta http-equiv=refresh content="${fill('&#48;', n - 36)}">`,
+    ],
+    [
+      'one long http-equiv value',
+      (n) => `<meta http-equiv="${fill('refresh', n - 30)}" content=0>`,
+    ],
+  ];
+
+  it.each(REFRESH_CASES)(
+    'reads the meta refresh of %s in linear time (#87)',
     async (_name, build) => {
       await expectLinearConversion(build, htmlToTextAndAnchors);
     },
@@ -1695,6 +1764,155 @@ describe('htmlToText <template>', () => {
     const html =
       '<p>Branches</p><template data-target="ref-selector.fetchFailedTemplate">\n              <div class="SelectMenu-message" data-index="{{ index }}">Could not load branches</div>\n            </template><p>Tags</p>';
     expect(htmlToText(html)).toBe('Branches\nTags');
+  });
+});
+
+describe('htmlToTextAndAnchors meta refresh (#87)', () => {
+  /** A refresh `<meta>` with `content` as written between double quotes. */
+  const refresh = (content: string) => `<meta http-equiv="refresh" content="${content}">`;
+  const refreshOf = (html: string) => htmlToTextAndAnchors(html).refresh;
+
+  it.each([
+    [
+      'a quoted URL= after 0; (the 2025-02-03 usaid.gov capture)',
+      "0;URL='https://www.usaid.gov/'",
+      'https://www.usaid.gov/',
+    ],
+    ['url= after a space', '0; url=http://example.com/', 'http://example.com/'],
+    ['url= with no space', '0;url=http://example.com/', 'http://example.com/'],
+    ['a relative URL after a delay', '5; URL=/next.html', '/next.html'],
+    ['a long delay and a query', '1800;url=?refresh=1', '?refresh=1'],
+    ['a quoted URL holding a space', "0;url='http://example.com/a b'", 'http://example.com/a b'],
+    ['a double-quoted URL inside single quotes', '0;url=&quot;next.html&quot;', 'next.html'],
+    ['whitespace around =', "0; URL = 'next.html'", 'next.html'],
+    ['uRl= in mixed case', '0;uRl=next.html', 'next.html'],
+    ['a comma separator', '0,url=next.html', 'next.html'],
+    ['a whitespace separator', '0 url=next.html', 'next.html'],
+    ['whitespace before and after the separator', '0 ;  url=next.html', 'next.html'],
+    ['tabs and line breaks as whitespace', '\t0;\n\rurl=next.html', 'next.html'],
+    ['a fractional delay', '0.5; url=next.html', 'next.html'],
+    ['a delay starting with a dot', '.5;url=next.html', 'next.html'],
+    ['a delay of digits and dots', '1.5.0; url=next.html', 'next.html'],
+    ['a URL with no url=', '0;http://example.com/', 'http://example.com/'],
+    ['a quoted URL with no url=', "0; 'http://example.com/'", 'http://example.com/'],
+    ['an unclosed quote, running to the end', "0; url='http://example.com/", 'http://example.com/'],
+    ['a quoted URL cut at its closing quote', "0; url='a'b'", 'a'],
+    ['trailing whitespace, kept for the URL parser', '0; url=next.html  ', 'next.html  '],
+    ['a URL starting with u that is no url=', '0; ufo.html', 'ufo.html'],
+    ['url with no =', '0; urlx.html', 'urlx.html'],
+    ['url and spaces with no =', '0; url x.html', 'url x.html'],
+    ['an empty URL after url=', '0; url=', ''],
+    [
+      'character references in content',
+      '0;URL=&#39;https://example.com/&#39;',
+      'https://example.com/',
+    ],
+  ])('reads %s', (_name, content, url) => {
+    expect(refreshOf(refresh(content))).toBe(url);
+  });
+
+  it.each([
+    [
+      'HTTP-EQUIV and CONTENT in upper case',
+      '<META HTTP-EQUIV="REFRESH" CONTENT="0; URL=next.html">',
+    ],
+    ['an unquoted Refresh', '<meta http-equiv=Refresh content=0;url=next.html>'],
+    ['single-quoted values', "<meta http-equiv='refresh' content='0;url=next.html'>"],
+    ['content before http-equiv', '<meta content="0;url=next.html" http-equiv="refresh">'],
+    ['a referenced http-equiv', '<meta http-equiv="&#114;efresh" content="0;url=next.html">'],
+    ['a self-closing tag', '<meta http-equiv="refresh" content="0;url=next.html" />'],
+    [
+      'the first of repeated attributes',
+      '<meta http-equiv=refresh content="0;url=next.html" content="0;url=b" http-equiv=x>',
+    ],
+    [
+      'a refresh in the body after text',
+      '<p>Moved.</p><meta http-equiv=refresh content="0;url=next.html">',
+    ],
+    [
+      'a refresh inside a hidden element',
+      '<span hidden><meta http-equiv=refresh content="0;url=next.html"></span>',
+    ],
+    [
+      'a refresh after a </noscript>',
+      '<noscript>x</noscript><meta http-equiv=refresh content="0;url=next.html">',
+    ],
+  ])('reads a refresh with %s', (_name, html) => {
+    expect(refreshOf(html)).toBe('next.html');
+  });
+
+  it.each([
+    ['a delay alone, which reloads the page', refresh('30')],
+    ['a delay and a separator alone', refresh('0; ')],
+    ['no refresh', '<meta charset="utf-8"><p>x</p>'],
+  ])('names no URL for %s', (_name, html) => {
+    const page = htmlToTextAndAnchors(html);
+    expect(Object.hasOwn(page, 'refresh')).toBe(true);
+    expect(page.refresh).toBeUndefined();
+  });
+
+  it.each([
+    ['no delay', 'url=first.html'],
+    ['a negative delay', '-1; url=first.html'],
+    ['letters after the delay', '0url=first.html'],
+    ['whitespace alone', '   '],
+  ])('passes over a refresh whose content has %s, reading the next one', (_name, content) => {
+    expect(refreshOf(`${refresh(content)}${refresh('0;url=next.html')}`)).toBe('next.html');
+  });
+
+  it.each([
+    ['an empty content', '<meta http-equiv=refresh content="">'],
+    ['no content', '<meta http-equiv=refresh>'],
+    ['a content with no value', '<meta http-equiv=refresh content>'],
+    ['another http-equiv', '<meta http-equiv="content-type" content="0;url=first.html">'],
+    ['an http-equiv with no value', '<meta http-equiv content="0;url=first.html">'],
+    [
+      'an http-equiv with spaces around refresh',
+      '<meta http-equiv=" refresh " content="0;url=first.html">',
+    ],
+    ['a name in place of http-equiv', '<meta name="refresh" content="0;url=first.html">'],
+    [
+      'a refresh inside <noscript>',
+      '<noscript><meta http-equiv=refresh content="0;url=first.html"></noscript>',
+    ],
+    [
+      'a refresh inside <NOSCRIPT>',
+      '<NOSCRIPT><meta http-equiv=refresh content="0;url=first.html"></NOSCRIPT>',
+    ],
+  ])('passes over %s, reading the next refresh', (_name, before) => {
+    expect(refreshOf(`${before}${refresh('0;url=next.html')}`)).toBe('next.html');
+  });
+
+  it('reads no refresh after an unclosed <noscript>, which runs to the end of the page', () => {
+    expect(refreshOf(`<noscript><p>x</p>${refresh('0;url=next.html')}`)).toBeUndefined();
+    expect(refreshOf(`<noscript><p>x</p></noscript>${refresh('0;url=next.html')}`)).toBe(
+      'next.html',
+    );
+  });
+
+  it('reads only the first refresh accepted, even when it names no URL', () => {
+    expect(refreshOf(`${refresh('0;url=first.html')}${refresh('0;url=second.html')}`)).toBe(
+      'first.html',
+    );
+    expect(refreshOf(`${refresh('600')}${refresh('0;url=second.html')}`)).toBeUndefined();
+  });
+
+  it.each([
+    ['a template', `<template>${refresh('0;url=first.html')}</template>`],
+    ['a comment', `<!-- ${refresh('0;url=first.html')} -->`],
+    ['a script body', `<script>"${refresh('0;url=first.html')}"</script>`],
+    ['a <noscript> inside a template', `<template><noscript></template>`],
+  ])('reads no refresh inside %s', (_name, before) => {
+    expect(refreshOf(`${before}${refresh('0;url=next.html')}`)).toBe('next.html');
+  });
+
+  it('leaves the text and links as they read without a refresh', () => {
+    const html = `<html><head><title>Agency</title>${refresh("0;URL='https://www.example.com/'")}</head><body><a href="https://www.example.com/">Agency</a></body></html>`;
+    const page = htmlToTextAndAnchors(html);
+    expect(page.text).toBe('Agency\nAgency');
+    expect(page.text).toBe(htmlToText(html));
+    expect(page.anchors).toEqual([{ href: 'https://www.example.com/', offset: 7, text: 'Agency' }]);
+    expect(page.refresh).toBe('https://www.example.com/');
   });
 });
 

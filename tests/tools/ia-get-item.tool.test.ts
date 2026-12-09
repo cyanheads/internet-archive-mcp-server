@@ -712,6 +712,15 @@ describe('iaGetItem', () => {
         'volume',
         'access_restricted',
         'image_count',
+        'contributor',
+        'identifier_ark',
+        'venue',
+        'coverage',
+        'source',
+        'lineage',
+        'taper',
+        'transferer',
+        'notes',
       ]) {
         expect(sc).not.toHaveProperty(key);
       }
@@ -727,6 +736,15 @@ describe('iaGetItem', () => {
         'Page Images',
         'Access',
         'private',
+        'Contributor',
+        'ARK',
+        'Venue',
+        'Coverage',
+        'Source',
+        'Lineage',
+        'Taper',
+        'Transferer',
+        'Notes',
       ]) {
         expect(text).not.toContain(label);
       }
@@ -1181,6 +1199,263 @@ describe('iaGetItem', () => {
       );
       expect(iaGetItem.description).toContain(
         'and for an audio or video file the track title, track number, and duration it is catalogued with;',
+      );
+    });
+  });
+
+  describe('provenance and citation fields (#83)', () => {
+    /** The nine fields, in output order, with the label content[] gives each. */
+    const PROVENANCE = {
+      contributor: 'Contributor',
+      identifier_ark: 'ARK',
+      venue: 'Venue',
+      coverage: 'Coverage',
+      source: 'Source',
+      lineage: 'Lineage',
+      taper: 'Taper',
+      transferer: 'Transferer',
+      notes: 'Notes',
+    } as const;
+    const KEYS = Object.keys(PROVENANCE) as (keyof typeof PROVENANCE)[];
+
+    /** format() text for one output with no files. */
+    const render = (fields: Record<string, unknown>) =>
+      (
+        iaGetItem.format!({ identifier: 'x', file_count: 0, files: [], ...fields })[0] as {
+          text: string;
+        }
+      ).text;
+
+    it('returns a recording’s venue, coverage, source, lineage, taper, transferer, and notes on both surfaces', async () => {
+      const id = 'gd1977-05-08.shure57.stevenson.29303.flac16';
+      // The record's values as the Metadata API returns them (2026-12-09).
+      mockService.getItem.mockResolvedValue({
+        metadata: {
+          identifier: id,
+          title: 'Grateful Dead Live at Barton Hall - Cornell University on 1977-05-08',
+          mediatype: 'etree',
+          venue: 'Barton Hall - Cornell University',
+          coverage: 'Ithaca, NY',
+          source: "Handheld Shure 57's,10 Feet From Stage,DFC>TC152>MC",
+          lineage: 'MC>CDR>EAC>WAV>FLAC',
+          taper: 'Jeff Stevenson',
+          transferer: 'Jeff Stevenson',
+          notes:
+            "Notes:10 Feet From Stage=Great Instrement Pickup,\nVocals A Bit Lower Than Moore's Copy.\nProbably Lost 3-4 Sec's \nif Anyone Wants To  Matrix This Feel Free, I'd Love To Hear It!",
+        },
+        files: [],
+      });
+
+      const result = await runToolContract(iaGetItem, { identifier: id });
+
+      expect(result.isError).toBeFalsy();
+      expect(Object.entries(result.structuredContent as object)).toEqual([
+        ['identifier', id],
+        ['title', 'Grateful Dead Live at Barton Hall - Cornell University on 1977-05-08'],
+        ['mediatype', 'etree'],
+        ['venue', 'Barton Hall - Cornell University'],
+        ['coverage', 'Ithaca, NY'],
+        ['source', "Handheld Shure 57's,10 Feet From Stage,DFC>TC152>MC"],
+        ['lineage', 'MC>CDR>EAC>WAV>FLAC'],
+        ['taper', 'Jeff Stevenson'],
+        ['transferer', 'Jeff Stevenson'],
+        [
+          'notes',
+          "Notes:10 Feet From Stage=Great Instrement Pickup,\nVocals A Bit Lower Than Moore's Copy.\nProbably Lost 3-4 Sec's \nif Anyone Wants To  Matrix This Feel Free, I'd Love To Hear It!",
+        ],
+        ['file_count', 0],
+        ['files', []],
+      ]);
+      // Each line break is a hard break; the space before one is a reference, the double space kept.
+      expect(contentText(result)).toBe(
+        `# Grateful Dead Live at Barton Hall - Cornell University on 1977-05-08\n**Identifier:** ${id}\n**Media Type:** etree\n**Venue:** Barton Hall - Cornell University\n**Coverage:** Ithaca, NY\n**Source:** Handheld Shure 57's,10 Feet From Stage,DFC>TC152>MC\n**Lineage:** MC>CDR>EAC>WAV>FLAC\n**Taper:** Jeff Stevenson\n**Transferer:** Jeff Stevenson\n\n**Notes:** Notes:10 Feet From Stage=Great Instrement Pickup,\\\nVocals A Bit Lower Than Moore's Copy.\\\nProbably Lost 3-4 Sec's&#32;\\\nif Anyone Wants To  Matrix This Feel Free, I'd Love To Hear It!\n\n**Files (0):**`,
+      );
+    });
+
+    it('returns a matrix recording’s source and multi-line notes with no lineage on both surfaces', async () => {
+      const id = 'gd77-05-08.sbd.hicks.4982.sbeok.shnf';
+      // Part of the record's notes as the Metadata API returns them (2026-12-09).
+      const notes =
+        'freshly remastered Betty Board with AUD splices, by Rob Eaton;\n\nBetty Board Portion -- Master 7" Nagra reels 1/2 track @ 7.5ips>Sony PCM 501.\n\nAudience Portion -- Steve Maizner\'s Sony ECM-990>Sony TC-152 aud master>First Gen Reel>played directly to hard drive.  The excellent aud splices were normalized and patched using ProTools by Karen Hicks ';
+      mockService.getItem.mockResolvedValue({
+        metadata: {
+          identifier: id,
+          venue: 'Barton Hall, Cornell University',
+          source: 'Matrix (see notes)',
+          taper: 'Steve Maizner',
+          transferer: 'Rob Eaton',
+          notes,
+          description: 'Set 1',
+        },
+        files: [],
+      });
+
+      const result = await runToolContract(iaGetItem, { identifier: id });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ source: 'Matrix (see notes)', notes });
+      expect(result.structuredContent).not.toHaveProperty('lineage');
+      expect(contentText(result)).toBe(
+        `# ${id}\n**Identifier:** ${id}\n**Venue:** Barton Hall, Cornell University\n**Source:** Matrix (see notes)\n**Taper:** Steve Maizner\n**Transferer:** Rob Eaton\n\n**Description:** Set 1\n\n**Notes:** freshly remastered Betty Board with AUD splices, by Rob Eaton;\\\n\\\nBetty Board Portion -- Master 7" Nagra reels 1/2 track @ 7.5ips>Sony PCM 501.\\\n\\\nAudience Portion -- Steve Maizner's Sony ECM-990>Sony TC-152 aud master>First Gen Reel>played directly to hard drive.  The excellent aud splices were normalized and patched using ProTools by Karen Hicks&#32;\n\n**Files (0):**`,
+      );
+    });
+
+    it('returns a scanned book’s contributor and ARK on both surfaces, beside its catalog fields', async () => {
+      mockService.getItem.mockResolvedValue({
+        metadata: {
+          identifier: 'prideprejudice00aust',
+          title: 'Pride and prejudice',
+          mediatype: 'texts',
+          publisher: 'London : George Allen',
+          contributor: 'New York Public Library',
+          identifier_ark: 'ark:/13960/t7mp4z90b',
+          openlibrary_edition: 'OL7173379M',
+          openlibrary_work: 'OL66554W',
+          image_count: 518,
+        },
+        files: [],
+      });
+
+      const result = await runToolContract(iaGetItem, { identifier: 'prideprejudice00aust' });
+
+      expect(result.isError).toBeFalsy();
+      expect(Object.keys(result.structuredContent as object)).toEqual([
+        'identifier',
+        'title',
+        'mediatype',
+        'publisher',
+        'contributor',
+        'identifier_ark',
+        'openlibrary_edition',
+        'openlibrary_work',
+        'image_count',
+        'file_count',
+        'files',
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        contributor: 'New York Public Library',
+        identifier_ark: 'ark:/13960/t7mp4z90b',
+      });
+      expect(contentText(result)).toBe(
+        '# Pride and prejudice\n**Identifier:** prideprejudice00aust\n**Media Type:** texts\n**Publisher:** London : George Allen\n**Contributor:** New York Public Library\n**ARK:** ark:/13960/t7mp4z90b\n**Open Library Edition:** OL7173379M\n**Open Library Work:** OL66554W\n**Page Images:** 518\n\n**Files (0):**',
+      );
+    });
+
+    it('renders contributor after the publisher, the ARK after the LCCN, the recording fields after the runtime, and notes after the description', () => {
+      expect(
+        render({
+          publisher: 'p',
+          contributor: 'c',
+          volume: '2',
+          lccn: 'l',
+          identifier_ark: 'ark:/1/a',
+          openlibrary_work: 'OL1W',
+          runtime: '20:33',
+          venue: 'v',
+          coverage: 'cv',
+          source: 's',
+          lineage: 'li',
+          taper: 't',
+          transferer: 'tr',
+          notes: 'n',
+          image_count: 2,
+          description: 'd',
+        }),
+      ).toBe(
+        '# x\n**Identifier:** x\n**Publisher:** p\n**Contributor:** c\n**Volume:** 2\n**LCCN:** l\n**ARK:** ark:/1/a\n**Open Library Work:** OL1W\n**Runtime:** 20:33\n**Venue:** v\n**Coverage:** cv\n**Source:** s\n**Lineage:** li\n**Taper:** t\n**Transferer:** tr\n**Page Images:** 2\n\n**Description:** d\n\n**Notes:** n\n\n**Files (0):**',
+      );
+    });
+
+    it('renders each of the nine fields alone, so none depends on another being present', () => {
+      for (const key of KEYS) {
+        expect(render({ [key]: 'v' })).toBe(
+          key === 'notes'
+            ? '# x\n**Identifier:** x\n\n**Notes:** v\n\n**Files (0):**'
+            : `# x\n**Identifier:** x\n**${PROVENANCE[key]}:** v\n\n**Files (0):**`,
+        );
+      }
+    });
+
+    it('starts the notes block after a description list without a second blank line', () => {
+      expect(render({ description: ['d1', 'd2'], notes: ['n1', 'n2'] })).toBe(
+        '# x\n**Identifier:** x\n\n**Description:**\n\n- d1\n- d2\n\n**Notes:**\n\n- n1\n- n2\n\n**Files (0):**',
+      );
+    });
+
+    it('lists each value of a list in every one of the nine fields, through output validation', async () => {
+      /**
+       * List values as the Metadata API returns them on 30081000007843, AllmanBrothersBand1993-05-29-FM,
+       * 32882018661358-fightingtheturk, DG2006-09-23.aud.flac, descendents2026-08-25.android.vid, and
+       * sufjan-stevens-carrie-lowell-live-ii; the identifier_ark and transferer lists are made up.
+       */
+      const lists = {
+        contributor: ['Spencer, Theodore, 1902-1949', 'Savitsky, Ludmila, 1881-'],
+        identifier_ark: ['ark:/13960/t1', 'ark:/13960/t2'],
+        venue: ['Laguna Seca Recreation Area', 'Laguna Seca Raceway'],
+        coverage: ['Balkan Peninsula History', 'Turkey Politics and government 1878-1909.'],
+        source: ['2 AKG D9000 Mics>Alesis HD24', 'Audience'],
+        lineage: ['MP4 > MP4box > MP4', 'WAV > Audacity > FLAC'],
+        taper: ['Rairun', 'LysWantTwo'],
+        transferer: ['Charlie Miller', 'Rob Eaton'],
+        notes: [
+          'Translated by A G. Ferrers Howell and Phillip H. Wicksteed.',
+          'Uploaded from Google Books digitization package via upload_books.py',
+        ],
+      };
+      mockService.getItem.mockResolvedValue({ metadata: { identifier: 'x', ...lists }, files: [] });
+
+      const result = await runToolContract(iaGetItem, { identifier: 'x' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject(lists);
+      expect(contentText(result)).toBe(
+        '# x\n**Identifier:** x\n**Contributor:**\n\n- Spencer, Theodore, 1902-1949\n- Savitsky, Ludmila, 1881-\n\n**ARK:**\n\n- ark:/13960/t1\n- ark:/13960/t2\n\n**Venue:**\n\n- Laguna Seca Recreation Area\n- Laguna Seca Raceway\n\n**Coverage:**\n\n- Balkan Peninsula History\n- Turkey Politics and government 1878-1909.\n\n**Source:**\n\n- 2 AKG D9000 Mics>Alesis HD24\n- Audience\n\n**Lineage:**\n\n- MP4 > MP4box > MP4\n- WAV > Audacity > FLAC\n\n**Taper:**\n\n- Rairun\n- LysWantTwo\n\n**Transferer:**\n\n- Charlie Miller\n- Rob Eaton\n\n**Notes:**\n\n- Translated by A G. Ferrers Howell and Phillip H. Wicksteed.\n- Uploaded from Google Books digitization package via upload_books.py\n\n**Files (0):**',
+      );
+    });
+
+    it('returns a source and notes holding markup, entity references, runs of spaces, and line breaks unchanged, rendered as literal text', async () => {
+      const source = 'Mics <b>AKG</b> &gt; DAT  (2 runs)   x';
+      const notes = 'Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.\n  Indented  line \n\nlast';
+      mockService.getItem.mockResolvedValue({
+        metadata: { identifier: 'x', source, notes },
+        files: [],
+      });
+
+      const result = await runToolContract(iaGetItem, { identifier: 'x' });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ source, notes });
+      // `\<` and `\&` read back as `<` and `&`, `&#32;` as a space, a trailing `\` as a line break.
+      expect(contentText(result)).toBe(
+        '# x\n**Identifier:** x\n**Source:** Mics \\<b>AKG\\</b> \\&gt; DAT  (2 runs)   x\n\n**Notes:** Issued as \\&lt;i\\&gt;Carlstadt progress\\&lt;/i\\&gt;.\\\n&#32;&#32;Indented  line&#32;\\\n\\\nlast\n\n**Files (0):**',
+      );
+    });
+
+    it('declares each of the nine fields as a string or a list of strings', () => {
+      const { properties } = z.toJSONSchema(iaGetItem.output) as {
+        properties: Record<string, { anyOf?: { type: string; items?: { type: string } }[] }>;
+      };
+      const base = { identifier: 'x', file_count: 0, files: [] };
+      for (const key of KEYS) {
+        expect(properties[key]?.anyOf?.map((s) => [s.type, s.items?.type])).toEqual([
+          ['string', undefined],
+          ['array', 'string'],
+        ]);
+        expect(iaGetItem.output.parse({ ...base, [key]: ['a', 'b'] })).toHaveProperty(key, [
+          'a',
+          'b',
+        ]);
+        expect(iaGetItem.output.parse({ ...base, [key]: 'a' })).toHaveProperty(key, 'a');
+        expect(() => iaGetItem.output.parse({ ...base, [key]: 5 })).toThrow();
+      }
+    });
+
+    it('names the nine fields in the tool description', () => {
+      expect(iaGetItem.description).toContain(
+        ', publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier, Open Library edition and work IDs,',
+      );
+      expect(iaGetItem.description).toContain(
+        ', the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted,',
       );
     });
   });

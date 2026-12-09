@@ -516,6 +516,15 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
     openlibrary_edition: 'openlibrary_edition',
     openlibrary_work: 'openlibrary_work',
     runtime: 'runtime',
+    contributor: 'contributor',
+    'identifier-ark': 'identifier_ark',
+    venue: 'venue',
+    coverage: 'coverage',
+    source: 'source',
+    lineage: 'lineage',
+    taper: 'taper',
+    transferer: 'transferer',
+    notes: 'notes',
   } as const;
 
   it('relays list-valued rights, licenseurl, volume, mediatype, and Open Library IDs as received', async () => {
@@ -555,6 +564,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
     ['a list holding an object', [{ value: 'CC0' }]],
     ['a list holding null', [null]],
     ['an empty string', ''],
+    ['an empty list', []],
   ])('leaves out a value that is %s', async (_label, value) => {
     const metadata = await metadataFor({ title: 'Kept', rights: value });
 
@@ -641,6 +651,67 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
   ])('relays a runtime of %j as catalogued', async (runtime, expected) => {
     expect(await metadataFor({ runtime })).toEqual({ identifier: 'an-item', runtime: expected });
   });
+
+  it('maps the provenance and citation fields as stored, in output order, whatever order the API sends', async () => {
+    const metadata = await metadataFor({
+      notes: 'Notes:10 Feet From Stage=Great Instrement Pickup,',
+      transferer: 'Jeff Stevenson',
+      taper: 'Jeff Stevenson',
+      lineage: 'MC>CDR>EAC>WAV>FLAC',
+      source: "Handheld Shure 57's,10 Feet From Stage,DFC>TC152>MC",
+      coverage: 'Ithaca, NY',
+      venue: 'Barton Hall - Cornell University',
+      runtime: '1:42:11',
+      'identifier-ark': 'ark:/13960/t7mp4z90b',
+      lccn: 'l',
+      volume: 'v',
+      contributor: 'New York Public Library',
+      publisher: 'p',
+      title: 't',
+    });
+
+    expect(Object.entries(metadata)).toEqual([
+      ['identifier', 'an-item'],
+      ['title', 't'],
+      ['publisher', 'p'],
+      ['contributor', 'New York Public Library'],
+      ['volume', 'v'],
+      ['lccn', 'l'],
+      ['identifier_ark', 'ark:/13960/t7mp4z90b'],
+      ['runtime', '1:42:11'],
+      ['venue', 'Barton Hall - Cornell University'],
+      ['coverage', 'Ithaca, NY'],
+      ['source', "Handheld Shure 57's,10 Feet From Stage,DFC>TC152>MC"],
+      ['lineage', 'MC>CDR>EAC>WAV>FLAC'],
+      ['taper', 'Jeff Stevenson'],
+      ['transferer', 'Jeff Stevenson'],
+      ['notes', 'Notes:10 Feet From Stage=Great Instrement Pickup,'],
+    ]);
+  });
+
+  it('reads the ARK from identifier-ark only, never from an identifier_ark key', async () => {
+    expect(await metadataFor({ identifier_ark: 'ark:/13960/t1' })).toEqual({
+      identifier: 'an-item',
+    });
+  });
+
+  it.each([
+    ['markup', 'Schoeps <b>MK4</b> > DAT'],
+    ['an entity reference', 'Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt; &amp; more'],
+    ['a run of spaces and edge spaces', '  Sony  ECM-909   > D7  '],
+    ['line breaks and a blank line', 'freshly remastered;\n\nBetty Board Portion\r\nAudience '],
+    ['a list', ['Sony ECM-909 > D7', '<i>SBD</i> > DAT']],
+  ])(
+    'relays a source and notes holding %s exactly as stored, never converted like description',
+    async (_label, value) => {
+      const metadata = await metadataFor({ source: value, notes: value, description: value });
+
+      expect(metadata.source).toEqual(value);
+      expect(metadata.notes).toEqual(value);
+      // Each value is one the description conversion changes.
+      expect(metadata.description).not.toEqual(value);
+    },
+  );
 
   it('converts each value of a description list only after it parses as one', async () => {
     const metadata = await metadataFor({ description: ['<p>One</p>', 2] });
@@ -1402,6 +1473,74 @@ describe('ArchiveMetadataService.getTextContent streamed page read', () => {
     expect(stats.pulls).toBe(1);
   });
 
+  it('reports the decoded length as totalChars on a page read to the end, and none on a page that stopped short, across the seeded sweep', {
+    timeout: 30_000,
+  }, async () => {
+    for (const [charOffset, maxChars] of sweep) {
+      const { result } = await readPage(fixtureChunks, maxChars, charOffset);
+      const label = `char_offset ${charOffset}, max_chars ${maxChars}`;
+      if (result.hasMore) expect(result, label).not.toHaveProperty('totalChars');
+      else expect(result.totalChars, label).toBe(whole.length);
+    }
+  });
+
+  it.each([0, 5])(
+    'reports totalChars 0 for an empty file read at char_offset %i',
+    async (offset) => {
+      const { result } = await readPage([], 100, offset);
+
+      expect(result).toMatchObject({ text: '', hasMore: false, totalChars: 0 });
+    },
+  );
+
+  /** Concatenated UTF-8 text and raw bytes. */
+  const encodeBytes = (...parts: (string | number[])[]): Uint8Array =>
+    new Uint8Array(
+      parts.flatMap((part) =>
+        typeof part === 'string' ? [...new TextEncoder().encode(part)] : part,
+      ),
+    );
+  it.each<[label: string, bytes: Uint8Array]>([
+    ['CRLF line breaks', encodeBytes('first line\r\nsecond line\r\n\r\nlast\r\n')],
+    ['astral characters, ending in one', encodeBytes('📜a𝄞 b🦉')],
+    ['2- and 3-byte characters', encodeBytes('naïve 第一章 ऄ Глава')],
+    ['a leading byte-order mark', encodeBytes([0xef, 0xbb, 0xbf], 'Глава one')],
+    [
+      'malformed bytes and a truncated final sequence',
+      encodeBytes('Глава ', [0xc0, 0xaf, 0xed, 0xa0, 0x80, 0xff], '📜 mid', [0xf0, 0x9f, 0x98]),
+    ],
+  ])(
+    'counts %s in char_offset units: the reported length is the first offset that returns empty, wherever the body splits',
+    async (_label, bytes) => {
+      const expected = await new Response(bytes).text();
+
+      for (const maxSize of [1, 2, 3, 7]) {
+        const chunks = splitBytes(bytes, maxSize, seededRandom(maxSize));
+        const label = `chunks of up to ${maxSize} bytes`;
+        const all = await readPage(chunks, expected.length + 10, 0);
+        expect(all.result, label).toMatchObject({
+          text: expected,
+          hasMore: false,
+          totalChars: expected.length,
+        });
+        const last = await readPage(chunks, 1, expected.length - 1);
+        expect(last.result, label).toMatchObject({
+          text: expected.slice(-1),
+          hasMore: false,
+          totalChars: expected.length,
+        });
+        for (const offset of [expected.length, expected.length + 3]) {
+          const past = await readPage(chunks, 10, offset);
+          expect(past.result, `${label}, char_offset ${offset}`).toMatchObject({
+            text: '',
+            hasMore: false,
+            totalChars: expected.length,
+          });
+        }
+      }
+    },
+  );
+
   /** 20 MB of synthetic ASCII, generated per pull: chunk i is 1 KiB of one letter. */
   const CHUNK = 1_024;
   const CHUNK_COUNT = 20_000;
@@ -1565,6 +1704,47 @@ describe('ArchiveMetadataService continuation checkpoints', () => {
     for (const record of records.items) {
       expect(record.value).not.toHaveProperty('text');
       expect(record.value).not.toHaveProperty('document');
+    }
+  });
+
+  it("reports the whole file's length, counted from its start, on the last continuation page alone, when pages split a surrogate pair", async () => {
+    const random = seededRandom(41);
+    const fixtures = [
+      new Uint8Array([
+        0xef,
+        0xbb,
+        0xbf,
+        ...new TextEncoder().encode('A📜Б𝄞'),
+        0xe2,
+        0x41,
+        0xf0,
+        0x9f,
+      ]),
+      ...Array.from(
+        { length: 10 },
+        () => new Uint8Array(Array.from({ length: 60 }, () => Math.floor(random() * 256))),
+      ),
+    ];
+    for (const [n, bytes] of fixtures.entries()) {
+      for (const maxChars of [1, 2, 3]) {
+        source(bytes);
+        const expected = new TextDecoder().decode(bytes);
+        const ctx = createMockContext();
+        const svc = buildService();
+        let token: string | undefined;
+        let pages = 0;
+        do {
+          const page = await svc.getTextContent('a-volume', maxChars, 0, ctx, deadline(), {
+            continuation: token,
+          });
+          const label = `fixture ${n}, max_chars ${maxChars}, page ${pages}`;
+          if (page.hasMore) expect(page, label).not.toHaveProperty('totalChars');
+          else expect(page.totalChars, label).toBe(expected.length);
+          token = page.nextContinuation;
+          pages++;
+        } while (token);
+        expect(pages).toBe(Math.ceil(expected.length / maxChars));
+      }
     }
   });
 

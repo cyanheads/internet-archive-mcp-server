@@ -31,6 +31,8 @@ export interface SearchResultItem {
 
 /** Paginated search results. */
 export interface SearchResult {
+  /** Whether both date bounds were sent and `dateFrom` starts after `dateTo` ends, a range that matches nothing. */
+  dateRangeInverted: boolean;
   /** Items returned for this page. */
   items: SearchResultItem[];
   /** Current page number (1-indexed). */
