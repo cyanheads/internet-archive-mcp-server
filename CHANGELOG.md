@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.5](changelog/0.6.x/0.6.5.md) — 2026-12-09
+
+ia_get_snapshot as_archived reads a capture as archived and reports an archived redirect's target, ia_get_item returns nine provenance fields, and wildcard URLs, sort keys, and several notices that misdirected callers are fixed. Adds opt-in usage reports.
+
 ## [0.6.4](changelog/0.6.x/0.6.4.md) — 2026-11-29
 
 ia_find_snapshots filters history by media type, ia_get_snapshot starts a page at the first match of a phrase, and ia_search_items rows carry avg_rating and num_reviews. A wildcard url's resume_key continues the same filtered listing alone, and a sort direction in capitals no longer sorts the wrong way.
