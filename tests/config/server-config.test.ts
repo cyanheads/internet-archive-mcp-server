@@ -3,6 +3,7 @@
  * @module tests/config/server-config.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -15,6 +16,46 @@ const loadConfig = async () => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+});
+
+describe.each([
+  ['IA_CLAMP_LIMITS', 'clampLimits'],
+  ['IA_ALLOW_OMITTED_TIMESTAMP', 'allowOmittedTimestamp'],
+] as const)('%s', (variable, field) => {
+  it.each([
+    ['', true],
+    ['true', true],
+    ['false', false],
+  ] as const)('reads "%s" as %s', async (raw, value) => {
+    vi.stubEnv(variable, raw);
+    expect((await loadConfig())[field]).toBe(value);
+  });
+
+  it('rejects an unknown setting at startup', async () => {
+    vi.stubEnv(variable, 'sometimes');
+    await expect(loadConfig()).rejects.toMatchObject({
+      code: JsonRpcErrorCode.ConfigurationError,
+      message: expect.stringContaining(variable),
+    });
+  });
+});
+
+describe.each([true, false])('page size clamping %s', (clamp) => {
+  it('advertises the same bound it enforces after startup', async () => {
+    vi.stubEnv('IA_CLAMP_LIMITS', String(clamp));
+    vi.resetModules();
+    const { getServerConfig, pageSizeInput } = await import('@/config/server-config.js');
+    const field = pageSizeInput(2000).default(20).describe('Matches per page');
+    getServerConfig();
+    const schema = z.toJSONSchema(field, { io: 'input' });
+    expect(schema).toMatchObject({ type: 'integer', minimum: 1, default: 20 });
+    if (clamp) expect(schema).not.toHaveProperty('maximum');
+    else expect(schema.maximum).toBe(2000);
+    expect(field.parse(undefined)).toBe(20);
+    expect(field.parse(2000)).toBe(2000);
+    expect(field.safeParse(2001).success).toBe(clamp);
+    for (const invalid of [0, 1.5, 2 ** 53]) expect(field.safeParse(invalid).success).toBe(false);
+  });
 });
 
 describe('IA_MAX_SNAPSHOT_CHARS', () => {

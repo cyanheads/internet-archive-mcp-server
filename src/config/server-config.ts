@@ -7,6 +7,14 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
+  clampLimits: z
+    .stringbool()
+    .default(true)
+    .describe('Serve larger page sizes at the per-call cap.'),
+  allowOmittedTimestamp: z
+    .stringbool()
+    .default(true)
+    .describe('Read an omitted ia_get_snapshot timestamp as blank.'),
   userAgent: z
     .string()
     .optional()
@@ -35,11 +43,34 @@ let _config: ServerConfig | undefined;
 
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {
+    clampLimits: 'IA_CLAMP_LIMITS',
+    allowOmittedTimestamp: 'IA_ALLOW_OMITTED_TIMESTAMP',
     userAgent: 'IA_USER_AGENT',
     requestTimeoutMs: 'IA_REQUEST_TIMEOUT_MS',
     maxSnapshotChars: 'IA_MAX_SNAPSHOT_CHARS',
   });
   return _config;
+}
+
+/**
+ * Tool registration inspects metadata before setup loads the environment. Read the
+ * configured maximum lazily so tools/list and dispatch use the same startup setting.
+ * The safe-integer check stays in force even without an advertised maximum.
+ */
+export function pageSizeInput(cap: number) {
+  return z
+    .number()
+    .int()
+    .min(1)
+    .refine(
+      (size) => size <= cap || getServerConfig().clampLimits,
+      `Request at most ${cap} per call.`,
+    )
+    .meta({
+      get maximum() {
+        return _config?.clampLimits === false ? cap : undefined;
+      },
+    });
 }
 
 /** Returns the User-Agent header value, falling back to the default. */
