@@ -6,16 +6,15 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { pageSizeInput } from '@/config/server-config.js';
 import { pushItemHeading, pushLabelledField } from '@/mcp-server/tools/labelled-field.js';
+import { pageSize } from '@/mcp-server/tools/page-size.js';
 import { getArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
 import { requireItemReference } from '@/services/archive-metadata/item-reference.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
 
 /** Files returned per call. A larger `max_files` is served at this cap. */
-const MAX_FILES_CAP = 500;
-
-/** The largest `max_files` accepted: above the largest manifest measured (288,113 files). */
-const MAX_FILES_CEILING = 300_000;
+const MAX_FILES_CAP = 3_000;
 
 /**
  * A license value as a link labelled with itself when it is an absolute http(s) URL, the one
@@ -32,7 +31,7 @@ const urlLink = (url: string): string => {
 export const iaGetItem = tool('ia_get_item', {
   title: 'Get Internet Archive Item',
   description:
-    'Retrieve metadata and the file manifest for an Internet Archive item by identifier. Returns title, creator, description (as plain text), the publication date, when the item was made public and when it was added to the Archive, subjects, collections, license, language, publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier, Open Library edition and work IDs, volume, the running time of an audio or video item, the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted, the total file count, and a page of files, each with its format, size, and direct download URL, and for an audio or video file the track title, track number, and duration it is catalogued with; a file marked private cannot be downloaded. Pages hold up to max_files files (default 50, at most 500 per call) starting at file_offset; set format to keep a single file type (e.g. "DjVuTXT", "Text PDF", "VBR MP3"). The primary tool to act on a search result from ia_search_items. Use ia_get_text to retrieve the readable text of a text item.',
+    'Retrieve metadata and the file manifest for an Internet Archive item by identifier. Returns title, creator, description (as plain text), the publication date, when the item was made public and when it was added to the Archive, subjects, collections, license, language, publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier, Open Library edition and work IDs, volume, the running time of an audio or video item, the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted, the last item update in UTC, the file count, and a page of files, each with its format, size, file role (source), parent filename (original) when recorded, and direct download URL, and for an audio or video file the track title, track number, and duration it is catalogued with; a file marked private cannot be downloaded. Pages hold up to max_files files (default 50, at most 3,000 per call) starting at file_offset; set format to keep a single file type (e.g. "DjVuTXT", "Text PDF", "VBR MP3"). The primary tool to act on a search result from ia_search_items. Use ia_get_text to retrieve the readable text of a text item.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -49,14 +48,10 @@ export const iaGetItem = tool('ia_get_item', {
       .describe(
         'Keep only files whose format equals this value, ignoring case — e.g. "DjVuTXT", "Text PDF", "VBR MP3". Applied before paging. Omit to list every format.',
       ),
-    max_files: z
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_FILES_CEILING)
+    max_files: pageSizeInput(MAX_FILES_CAP)
       .default(50)
       .describe(
-        'Maximum number of files to return (default 50). One call returns at most 500: a larger value (up to 300,000) is served as 500, with a notice naming the next file_offset.',
+        'Maximum number of files to return (default 50). One call returns at most 3,000. By default a larger request is served at 3,000 with a notice. Follow file_offset when more files remain.',
       ),
     file_offset: z
       .number()
@@ -128,6 +123,12 @@ export const iaGetItem = tool('ia_get_item', {
       .optional()
       .describe(
         'When the item was added to the Archive, as the Metadata API stores it: "YYYY-MM-DD HH:MM:SS" in UTC, or on some records a bare "YYYY-MM-DD"; a list is relayed as received.',
+      ),
+    item_last_updated: z
+      .string()
+      .optional()
+      .describe(
+        'Last item update in ISO 8601 UTC. This timestamp alone cannot identify changed files. Compare md5 to check a specific file.',
       ),
     subject: z
       .union([
@@ -333,7 +334,9 @@ export const iaGetItem = tool('ia_get_item', {
       ),
     file_count: z
       .number()
-      .describe('Total number of files in the full item manifest, before filtering and paging.'),
+      .describe(
+        'File count before filtering and paging. Uses the Archive’s declared total when it exceeds the number of readable manifest entries.',
+      ),
     files: z
       .array(
         z
@@ -357,6 +360,18 @@ export const iaGetItem = tool('ia_get_item', {
               .describe(
                 'Duration as catalogued: minutes and seconds ("06:21") or seconds ("381.1", "1133.07"). The copies of one recording can carry different values, so compare lengths within one format.',
               ),
+            source: z
+              .string()
+              .optional()
+              .describe(
+                'File role in the manifest, such as original, derivative or metadata. Separate from the item’s recording source.',
+              ),
+            original: z
+              .string()
+              .optional()
+              .describe(
+                'Exact parent filename, even when the parent is itself a derivative or outside this page.',
+              ),
             format: z.string().optional().describe('File format (e.g., DjVuTXT, MP3, JPEG).'),
             size: z.string().optional().describe('File size in bytes.'),
             md5: z.string().optional().describe('MD5 checksum when provided.'),
@@ -371,7 +386,7 @@ export const iaGetItem = tool('ia_get_item', {
           .describe('A single file in the item manifest.'),
       )
       .describe(
-        'This page of the manifest in upstream order — up to max_files files (at most 500) from file_offset, after the format filter.',
+        'This page of the manifest in upstream order — up to max_files files (at most 3,000) from file_offset, after the format filter.',
       ),
   }),
 
@@ -381,16 +396,16 @@ export const iaGetItem = tool('ia_get_item', {
     cap: z
       .number()
       .optional()
-      .describe('The page size applied: max_files, or 500 when a larger value was capped.'),
+      .describe('The page size applied: max_files, or 3,000 when a larger value was capped.'),
     totalCount: z
       .number()
       .optional()
-      .describe('Number of files matching the format filter, before paging.'),
+      .describe('Number of readable manifest entries matching the format filter, before paging.'),
     notice: z
       .string()
       .optional()
       .describe(
-        'Paging guidance with the next file_offset, or the formats present when the filter matched nothing.',
+        'Declared and readable counts for a partial manifest, cap and paging guidance, or available formats when the filter matched nothing.',
       ),
   },
 
@@ -437,20 +452,25 @@ export const iaGetItem = tool('ia_get_item', {
     const matched = format
       ? item.files.filter((f) => f.format?.toLowerCase() === format.toLowerCase())
       : item.files;
-    const maxFiles = Math.min(input.max_files, MAX_FILES_CAP);
+    const { size: maxFiles, notice } = pageSize(ctx, 'max_files', input.max_files, MAX_FILES_CAP);
     const page = matched.slice(input.file_offset, input.file_offset + maxFiles);
     const nextOffset = input.file_offset + page.length;
 
     /** Notice segments from every source, flushed once — `notice` is last-wins. */
-    const notices: string[] = [];
+    const notices = notice ? [notice] : [];
+    if (item.declaredFileCount !== undefined) {
+      notices.push(
+        `The manifest is incomplete. Only ${item.files.length} of ${item.declaredFileCount} declared files have readable entries. Filtering and paging cover those entries only.`,
+      );
+    }
     if (format) {
       ctx.enrich.total(matched.length);
       if (matched.length === 0) {
         const present = [...new Set(item.files.flatMap((f) => (f.format ? [f.format] : [])))];
         notices.push(
           present.length > 0
-            ? `No files have format "${format}". Formats in this item: ${present.join(', ')}.`
-            : `No files have format "${format}"; no file in this item declares a format.`,
+            ? `No readable entries have format "${format}". Available formats: ${present.join(', ')}.`
+            : `No readable entries have format "${format}". None declare a format.`,
         );
       }
     }
@@ -460,9 +480,6 @@ export const iaGetItem = tool('ia_get_item', {
       );
     }
     if (nextOffset < matched.length) {
-      if (maxFiles < input.max_files) {
-        notices.push(`max_files ${input.max_files} is above the cap of ${MAX_FILES_CAP} per call.`);
-      }
       notices.push(
         `Showing files ${input.file_offset + 1}–${nextOffset} of ${matched.length}${format ? ' matching' : ''}. Pass file_offset: ${nextOffset} for the next page${format ? '.' : ', or set format to keep one file type.'}`,
       );
@@ -486,7 +503,7 @@ export const iaGetItem = tool('ia_get_item', {
     // when absent; only the download URL is renamed.
     return {
       ...item.metadata,
-      file_count: item.files.length,
+      file_count: item.declaredFileCount ?? item.files.length,
       files: page.map(({ downloadUrl, ...file }) => ({ ...file, download_url: downloadUrl })),
     };
   },
@@ -501,6 +518,7 @@ export const iaGetItem = tool('ia_get_item', {
       ['Date', result.date],
       ['Public Date', result.publicdate],
       ['Added Date', result.addeddate],
+      ['Item Last Updated', result.item_last_updated],
       ['Publisher', result.publisher],
       ['Contributor', result.contributor],
       ['Volume', result.volume],
@@ -546,11 +564,13 @@ export const iaGetItem = tool('ia_get_item', {
         ? `${result.file_count}`
         : `showing ${result.files.length} of ${result.file_count} in the manifest`;
     lines.push(`**Files (${count}):**`);
-    // An audio or video file's catalogued details, in render order.
+    // File details in render order.
     const details = [
       ['title', 'Title'],
       ['track', 'Track'],
       ['length', 'Length'],
+      ['source', 'Source'],
+      ['original', 'Original'],
     ] as const;
     for (const f of result.files) {
       const meta = [

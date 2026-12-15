@@ -10,7 +10,7 @@ import {
   createInMemoryStorage,
   createMockContext,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaItemResource } from '@/mcp-server/resources/definitions/ia-item.resource.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
 
@@ -29,7 +29,48 @@ beforeEach(() => {
   (getArchiveMetadataService as ReturnType<typeof vi.fn>).mockReturnValue(mockService);
 });
 
+const itemParams = iaItemResource.params;
+assert.isDefined(itemParams);
+
 describe('iaItemResource', () => {
+  it('keeps the declared total and update time without including the partial manifest', async () => {
+    const { ArchiveMetadataService } = await vi.importActual<
+      typeof import('@/services/archive-metadata/archive-metadata-service.js')
+    >('@/services/archive-metadata/archive-metadata-service.js');
+    vi.mocked(getArchiveMetadataService).mockReturnValue(
+      new ArchiveMetadataService(
+        { mcpServerVersion: '0.0.0-test' } as AppConfig,
+        createInMemoryStorage(),
+      ),
+    );
+    const http = createFetchMock([
+      {
+        match: 'https://archive.org/metadata/partial',
+        respond: Response.json({
+          metadata: {},
+          files_count: 2,
+          files: [{ name: 'one' }, null],
+          item_last_updated: 1790791603,
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      expect(
+        await iaItemResource.handler(
+          { identifier: 'partial' },
+          createMockContext({ errors: iaItemResource.errors }),
+        ),
+      ).toEqual({
+        identifier: 'partial',
+        file_count: 2,
+        item_last_updated: '2026-09-30T18:06:43Z',
+      });
+    } finally {
+      http.restore();
+    }
+  });
+
   it('returns metadata snapshot for a found item', async () => {
     mockService.getItem.mockResolvedValue({
       metadata: {
@@ -51,7 +92,7 @@ describe('iaItemResource', () => {
     });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'pg1342' });
+    const params = itemParams.parse({ identifier: 'pg1342' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result.identifier).toBe('pg1342');
@@ -70,7 +111,7 @@ describe('iaItemResource', () => {
     });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'multi-lang' });
+    const params = itemParams.parse({ identifier: 'multi-lang' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result).toEqual({
@@ -91,7 +132,7 @@ describe('iaItemResource', () => {
     });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: '00hamigoog' });
+    const params = itemParams.parse({ identifier: '00hamigoog' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result).toEqual({
@@ -129,7 +170,7 @@ describe('iaItemResource', () => {
     });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'blackreconstruc00dubo' });
+    const params = itemParams.parse({ identifier: 'blackreconstruc00dubo' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result).toEqual({ ...metadata, file_count: 1 });
@@ -161,7 +202,7 @@ describe('iaItemResource', () => {
     http.install();
     try {
       const ctx = createMockContext({ errors: iaItemResource.errors });
-      const params = iaItemResource.params.parse({ identifier: 'recorded-live-1977' });
+      const params = itemParams.parse({ identifier: 'recorded-live-1977' });
       const result = await iaItemResource.handler(params, ctx);
 
       // The whole object the resource's JSON contents serialize.
@@ -192,7 +233,7 @@ describe('iaItemResource', () => {
     mockService.getItem.mockResolvedValue({ metadata, files: [] });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'kinematographyea1931kine' });
+    const params = itemParams.parse({ identifier: 'kinematographyea1931kine' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result).toEqual({ ...metadata, file_count: 0 });
@@ -208,7 +249,7 @@ describe('iaItemResource', () => {
     mockService.getItem.mockResolvedValue({ metadata, files: [] });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'achristmascarol19505gut' });
+    const params = itemParams.parse({ identifier: 'achristmascarol19505gut' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result).toEqual({ ...metadata, file_count: 0 });
@@ -239,7 +280,7 @@ describe('iaItemResource', () => {
     });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'pride_and_prejudice_librivox' });
+    const params = itemParams.parse({ identifier: 'pride_and_prejudice_librivox' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result).toEqual({ ...metadata, file_count: 1 });
@@ -336,7 +377,7 @@ describe('iaItemResource', () => {
     });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'sparse-item' });
+    const params = itemParams.parse({ identifier: 'sparse-item' });
     const result = (await iaItemResource.handler(params, ctx)) as Record<string, unknown>;
 
     expect(result.identifier).toBe('sparse-item');
@@ -354,7 +395,7 @@ describe('iaItemResource', () => {
     );
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'bad-id' });
+    const params = itemParams.parse({ identifier: 'bad-id' });
 
     await expect(iaItemResource.handler(params, ctx)).rejects.toMatchObject({
       data: { reason: 'item_not_found' },
@@ -372,7 +413,7 @@ describe('iaItemResource', () => {
     );
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const params = iaItemResource.params.parse({ identifier: 'dark-item' });
+    const params = itemParams.parse({ identifier: 'dark-item' });
 
     await expect(iaItemResource.handler(params, ctx)).rejects.toMatchObject({
       data: { reason: 'item_not_found' },
@@ -408,7 +449,7 @@ describe('iaItemResource', () => {
       const ctx = createMockContext({ errors: iaItemResource.errors, signal: caller.signal });
 
       await expect(
-        iaItemResource.handler(iaItemResource.params.parse({ identifier: 'pg1342' }), ctx),
+        iaItemResource.handler(itemParams.parse({ identifier: 'pg1342' }), ctx),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.RequestCancelled,
         message: cancelled.message,
@@ -417,8 +458,26 @@ describe('iaItemResource', () => {
   });
 
   describe('list', () => {
+    const unexpected = (): never => {
+      throw new Error('The static resource list should not call the client');
+    };
+    const list = () =>
+      iaItemResource.list!({
+        mcpReq: {
+          id: 1,
+          method: 'resources/list',
+          signal: new AbortController().signal,
+          requestState: () => undefined,
+          send: unexpected,
+          notify: unexpected,
+          log: unexpected,
+          elicitInput: unexpected,
+          requestSampling: unexpected,
+        },
+      });
+
     it('returns at least one resource entry with uri and name', async () => {
-      const listing = await iaItemResource.list!();
+      const listing = await list();
       expect(listing.resources).toBeInstanceOf(Array);
       expect(listing.resources.length).toBeGreaterThan(0);
       for (const r of listing.resources) {
@@ -428,12 +487,12 @@ describe('iaItemResource', () => {
     });
 
     it('lists resources with the ia:// URI scheme', async () => {
-      const listing = await iaItemResource.list!();
+      const listing = await list();
       expect(listing.resources.every((r) => r.uri.startsWith('ia://'))).toBe(true);
     });
 
     it('advertises a public, non-dark example item', async () => {
-      const listing = await iaItemResource.list!();
+      const listing = await list();
       expect(listing.resources).toEqual([
         expect.objectContaining({
           uri: 'ia://item/prideprejudice00aust',

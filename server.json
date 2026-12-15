@@ -22,6 +22,20 @@
       "version": "0.6.5",
       "environmentVariables": [
         {
+          "name": "IA_CLAMP_LIMITS",
+          "description": "Serve larger page sizes at the tool's cap. Set false to reject them.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "IA_ALLOW_OMITTED_TIMESTAMP",
+          "description": "Allow ia_get_snapshot to read an omitted timestamp as blank.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -40,6 +54,20 @@
       "runtimeHint": "npx",
       "version": "0.6.5",
       "environmentVariables": [
+        {
+          "name": "IA_CLAMP_LIMITS",
+          "description": "Serve larger page sizes at the tool's cap. Set false to reject them.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "IA_ALLOW_OMITTED_TIMESTAMP",
+          "description": "Allow ia_get_snapshot to read an omitted timestamp as blank.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
         {
           "name": "MCP_TRANSPORT_TYPE",
           "description": "Selects the HTTP transport.",

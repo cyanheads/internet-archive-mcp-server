@@ -9,6 +9,7 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 vi.mock('@/services/archive-metadata/archive-metadata-service.js', () => ({
   getArchiveMetadataService: vi.fn(),
@@ -1146,25 +1147,29 @@ describe('iaGetText', () => {
         '**Max Chars:** 50,000 | **Offset:** 29,475 — end of document | **Match Offset:** 29,475',
       ],
     ])('appends the match offset to the offset line of %s', (_label, hasMore, line) => {
-      const [block] = iaGetText.format!({
-        text: 'Pemberley',
-        char_offset: 29_475,
-        match_offset: 29_475,
-        max_chars: 50_000,
-        has_more: hasMore,
-        source_file: 'pp_djvu.txt',
-      }) as [{ text: string }];
+      const block = firstTextBlock(
+        iaGetText.format!({
+          text: 'Pemberley',
+          char_offset: 29_475,
+          match_offset: 29_475,
+          max_chars: 50_000,
+          has_more: hasMore,
+          source_file: 'pp_djvu.txt',
+        }),
+      );
       expect(block.text.split('\n')).toContain(line);
     });
 
     it('renders no match offset without match_offset', () => {
-      const [block] = iaGetText.format!({
-        text: '',
-        char_offset: 29_476,
-        max_chars: 50_000,
-        has_more: false,
-        source_file: 'pp_djvu.txt',
-      }) as [{ text: string }];
+      const block = firstTextBlock(
+        iaGetText.format!({
+          text: '',
+          char_offset: 29_476,
+          max_chars: 50_000,
+          has_more: false,
+          source_file: 'pp_djvu.txt',
+        }),
+      );
       expect(block.text.split('\n')).toContain(
         '**Max Chars:** 50,000 | **Offset:** 29,476 — end of document',
       );

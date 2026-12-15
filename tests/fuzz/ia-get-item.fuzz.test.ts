@@ -15,6 +15,7 @@ import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { fuzzTool } from '@cyanheads/mcp-ts-core/testing/fuzz';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { getArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
+import type { ArchiveItem } from '@/services/archive-metadata/types.js';
 
 const FORMATS = ['JPEG Thumb', 'DjVuTXT', 'Text PDF', 'VBR MP3', 'Metadata'];
 
@@ -29,20 +30,22 @@ const manifest = Array.from({ length: 175 }, (_, i) => {
   };
 });
 
-/** 1,150 files — past the 500-file cap, so an over-cap max_files withholds some. */
-const largeManifest = Array.from({ length: 1_150 }, (_, i) => {
+/** More than a full page even for an over-cap request. */
+const largeManifest = Array.from({ length: 3_150 }, (_, i) => {
   const name = `big_${String(i).padStart(4, '0')}`;
   return { name, downloadUrl: `https://archive.org/download/large/${name}`, format: 'JPEG Thumb' };
 });
 
 /** Files per call; a larger max_files is served at this cap. */
-const CAP = 500;
+const CAP = 3_000;
 
 const mockService = {
-  getItem: vi.fn(async (identifier: string) => ({
-    metadata: { identifier, title: 'Fuzz Fixture' },
-    files: identifier === 'large' ? largeManifest : manifest,
-  })),
+  getItem: vi.fn(
+    async (identifier: string): Promise<ArchiveItem> => ({
+      metadata: { identifier, title: 'Fuzz Fixture' },
+      files: identifier === 'large' ? largeManifest : manifest,
+    }),
+  ),
 };
 
 (getArchiveMetadataService as ReturnType<typeof vi.fn>).mockReturnValue(mockService);
@@ -75,7 +78,7 @@ const readInline = (markdown: string): string =>
 
 /**
  * Each file's details as content[] reads back: the nested `**Title:**`, `**Track:**`, and
- * `**Length:**` items under its `- **name**` line, in order, as `[key, value]` pairs, each
+ * `**Length:**` items plus source and original under its `- **name**` line, in order, as `[key, value]` pairs, each
  * value its item's text, continuation lines included, read by `readInline`.
  */
 const renderedDetails = (r: ToolResult): [string, string][][] => {
@@ -90,7 +93,7 @@ const renderedDetails = (r: ToolResult): [string, string][][] => {
     .map((b) => b.text)
     .join('\n');
   for (const line of text.split('\n')) {
-    const detail = /^ {2}- \*\*(Title|Track|Length):\*\* (.*)$/s.exec(line);
+    const detail = /^ {2}- \*\*(Title|Track|Length|Source|Original):\*\* (.*)$/s.exec(line);
     if (line.startsWith('- **')) {
       close();
       files.push([]);
@@ -219,7 +222,7 @@ it('returns exactly the requested slice of the filtered manifest on both surface
   );
 });
 
-it('keeps each file on its own line whatever its title, track, and length hold, on both surfaces', async () => {
+it('keeps each file on its own line whatever its details hold, on both surfaces', async () => {
   const text = fc.oneof(
     fc.string({ unit: 'binary', minLength: 1, maxLength: 40 }),
     fc.constantFrom(
@@ -230,7 +233,10 @@ it('keeps each file on its own line whatever its title, track, and length hold, 
       '1. a\n\n2. b',
     ),
   );
-  const details = fc.record({ title: text, track: text, length: text }, { requiredKeys: [] });
+  const details = fc.record(
+    { title: text, track: text, length: text, source: text, original: text },
+    { requiredKeys: [] },
+  );
   await fc.assert(
     fc.asyncProperty(fc.array(details, { minLength: 1, maxLength: 8 }), async (entries) => {
       const files = entries.map((d, i) => ({
@@ -248,13 +254,27 @@ it('keeps each file on its own line whatever its title, track, and length hold, 
       expect(structuredNames(result)).toEqual(names);
       expect(renderedNames(result)).toEqual(names);
       const sc = (result.structuredContent as { files: Record<string, unknown>[] }).files;
-      expect(sc.map(({ title, track, length }) => ({ title, track, length }))).toEqual(
-        entries.map(({ title, track, length }) => ({ title, track, length })),
+      expect(
+        sc.map(({ title, track, length, source, original }) => ({
+          title,
+          track,
+          length,
+          source,
+          original,
+        })),
+      ).toEqual(
+        entries.map(({ title, track, length, source, original }) => ({
+          title,
+          track,
+          length,
+          source,
+          original,
+        })),
       );
       // Each detail reads back from content[] in render order; CommonMark reads CR and CRLF as LF.
       expect(renderedDetails(result)).toEqual(
         entries.map((d) =>
-          (['title', 'track', 'length'] as const).flatMap((key) => {
+          (['title', 'track', 'length', 'source', 'original'] as const).flatMap((key) => {
             const value = d[key];
             return value === undefined ? [] : [[key, value.replace(/\r\n?/g, '\n')]];
           }),
@@ -351,11 +371,11 @@ it('walks a manifest past the cap by the advertised next offset under any max_fi
   await fc.assert(
     fc.asyncProperty(
       fc.oneof(fc.integer({ min: 1, max: CAP }), fc.integer({ min: CAP + 1, max: 300_000 })),
-      fc.integer({ min: 0, max: 1_200 }),
+      fc.integer({ min: 0, max: largeManifest.length + 50 }),
       async (max_files, start) => {
         const collected: string[] = [];
         let offset = start;
-        for (let pages = 0; pages < 1_200; pages++) {
+        for (let pages = 0; pages <= largeManifest.length; pages++) {
           const result = await runToolContract(iaGetItem, {
             identifier: 'large',
             max_files,

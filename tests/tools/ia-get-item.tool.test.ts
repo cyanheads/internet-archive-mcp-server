@@ -15,6 +15,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -92,11 +93,11 @@ describe('iaGetItem', () => {
     expect(result.mediatype).toBe('texts');
     expect(result.file_count).toBe(2);
     expect(result.files).toHaveLength(2);
-    expect(result.files[0].name).toBe('pg1342.txt');
-    expect(result.files[0].download_url).toBe('https://archive.org/download/pg1342/pg1342.txt');
-    expect(result.files[0].format).toBe('Plain Text');
-    expect(result.files[0].size).toBe('700000');
-    expect(result.files[0].md5).toBe('abc123');
+    expect(result.files[0]?.name).toBe('pg1342.txt');
+    expect(result.files[0]?.download_url).toBe('https://archive.org/download/pg1342/pg1342.txt');
+    expect(result.files[0]?.format).toBe('Plain Text');
+    expect(result.files[0]?.size).toBe('700000');
+    expect(result.files[0]?.md5).toBe('abc123');
   });
 
   it('handles sparse metadata — optional fields absent', async () => {
@@ -289,7 +290,7 @@ describe('iaGetItem', () => {
         file_count: 0,
         files: [],
       };
-      const [block] = iaGetItem.format!(output) as [{ text: string }];
+      const block = firstTextBlock(iaGetItem.format!(output));
       expect(block.text).toBe(
         '# test\n**Identifier:** test\n**Subjects:**\n\n- s1\n- s2\n\n**Collection:**\n\n- c1\n- c2\n\n**Files (0):**',
       );
@@ -890,6 +891,53 @@ describe('iaGetItem', () => {
   });
 
   describe('publicdate and addeddate (when the item reached the Archive)', () => {
+    it('keeps the item update and recording source distinct from the selected file’s parent', async () => {
+      const identifier = 'gd77-05-08.sbd.hicks.4982.sbeok.shnf';
+      const original = 'gd77-05-08eaton-d1t01.shn';
+      const name = 'gd77-05-08eaton-d1t01.mp3';
+      mockService.getItem.mockResolvedValue({
+        metadata: {
+          identifier,
+          source: 'Matrix (see notes)',
+          publicdate: '2004-04-09 14:43:28',
+          item_last_updated: '2026-09-30T18:06:43Z',
+        },
+        files: [
+          {
+            name,
+            source: 'derivative',
+            original,
+            format: 'VBR MP3',
+            downloadUrl: `https://archive.org/download/${identifier}/${name}`,
+          },
+          {
+            name: original,
+            source: 'original',
+            private: true,
+            format: 'Shorten',
+            downloadUrl: `https://archive.org/download/${identifier}/${original}`,
+          },
+        ],
+      });
+      const result = await runToolContract(iaGetItem, {
+        identifier,
+        format: 'VBR MP3',
+        max_files: 1,
+      });
+      expect(result.structuredContent).toMatchObject({
+        item_last_updated: '2026-09-30T18:06:43Z',
+        source: 'Matrix (see notes)',
+        files: [{ name, source: 'derivative', original }],
+      });
+      expect(contentText(result)).toContain(
+        '**Public Date:** 2004-04-09 14:43:28\n**Item Last Updated:** 2026-09-30T18:06:43Z',
+      );
+      expect(contentText(result)).toContain(
+        '  - **Source:** derivative\n  - **Original:** gd77-05-08eaton-d1t01.shn',
+      );
+      expect(contentText(result)).not.toContain('private');
+    });
+
     it('returns both upload dates on both surfaces, after the publication date', async () => {
       mockService.getItem.mockResolvedValue({
         metadata: {
@@ -1176,6 +1224,8 @@ describe('iaGetItem', () => {
         'title',
         'track',
         'length',
+        'source',
+        'original',
         'format',
         'size',
         'md5',
@@ -1461,6 +1511,18 @@ describe('iaGetItem', () => {
   });
 
   describe('file manifest paging and format filter', () => {
+    it('qualifies a miss when no entry could be read', async () => {
+      mockService.getItem.mockResolvedValue({
+        metadata: { identifier: 'partial' },
+        declaredFileCount: 4,
+        files: [],
+      });
+      const result = await runToolContract(iaGetItem, { identifier: 'partial', format: 'Text' });
+      expect(result.structuredContent).toMatchObject({ file_count: 4, totalCount: 0, files: [] });
+      expect(contentText(result)).toContain('0 of 4 declared files');
+      expect(contentText(result)).toContain('No readable entries have format "Text"');
+    });
+
     /**
      * A 297-file manifest shaped like a large scanned item: 275 `JPEG Thumb`
      * derivatives, one `DjVuTXT` at index 134, and 21 assorted other formats.
@@ -1621,7 +1683,7 @@ describe('iaGetItem', () => {
 
     it.each([
       ['max_files 0', { max_files: 0 }, 'max_files', 'too_small'],
-      ['max_files 300001', { max_files: 300_001 }, 'max_files', 'too_big'],
+      ['unsafe max_files', { max_files: 2 ** 53 }, 'max_files', 'too_big'],
       ['max_files 2.5', { max_files: 2.5 }, 'max_files', 'invalid_type'],
       ['file_offset -1', { file_offset: -1 }, 'file_offset', 'too_small'],
     ])('rejects %s against the field bound', async (_label, input, field, issueCode) => {
@@ -1649,7 +1711,7 @@ describe('iaGetItem', () => {
       );
     });
 
-    it('serves max_files above the cap on an item with fewer files, with no truncation or notice', async () => {
+    it('accepts max_files above the old cap without truncation or notice on a smaller item', async () => {
       const { result, sc } = await run({ max_files: 1000 });
 
       expect(structuredNames(result)).toEqual(names(bigManifest));
@@ -1660,9 +1722,9 @@ describe('iaGetItem', () => {
     });
   });
 
-  describe('max_files above the 500 cap', () => {
-    /** 1,234 files, half of them `JPEG Thumb`, so both the whole manifest and a filtered one run past the cap. */
-    const hugeManifest = Array.from({ length: 1_234 }, (_, i) => {
+  describe('max_files above the 3,000 cap', () => {
+    /** Half are JPEG Thumb, so even the filtered manifest takes multiple pages. */
+    const hugeManifest = Array.from({ length: 6_234 }, (_, i) => {
       const name = `f_${String(i).padStart(4, '0')}`;
       return {
         name,
@@ -1686,25 +1748,25 @@ describe('iaGetItem', () => {
       return { result, sc: result.structuredContent as Record<string, unknown> };
     };
 
-    it('serves max_files 1000 at 500, naming the cap and the next file_offset on both surfaces', async () => {
-      const { result, sc } = await run({ max_files: 1000 });
+    it('names the cap and the next file_offset on both surfaces', async () => {
+      const { result, sc } = await run({ max_files: 4000 });
 
-      expect(structuredNames(result)).toEqual(names(hugeManifest.slice(0, 500)));
-      expect(sc).toMatchObject({ truncated: true, shown: 500, cap: 500 });
-      expect(sc.notice).toContain('max_files 1000 is above the cap of 500 per call');
-      expect(sc.notice).toContain('Showing files 1–500 of 1234');
-      expect(sc.notice).toContain('file_offset: 500');
+      expect(structuredNames(result)).toEqual(names(hugeManifest.slice(0, 3000)));
+      expect(sc).toMatchObject({ truncated: true, shown: 3000, cap: 3000 });
+      expect(sc.notice).toContain('max_files 4000 is above the cap of 3,000 per call');
+      expect(sc.notice).toContain('Showing files 1–3000 of 6234');
+      expect(sc.notice).toContain('file_offset: 3000');
       const text = contentText(result);
-      expect(text).toContain('max_files 1000 is above the cap of 500 per call');
-      expect(text).toContain('file_offset: 500');
-      expect(text).toContain('showing 500 of 1234');
+      expect(text).toContain('max_files 4000 is above the cap of 3,000 per call');
+      expect(text).toContain('file_offset: 3000');
+      expect(text).toContain('showing 3000 of 6234');
     });
 
-    it('serves the 300,000 ceiling at 500', async () => {
-      const { result, sc } = await run({ max_files: 300_000 });
+    it.each([300_000, 300_001])('serves max_files %i at 3000', async (max_files) => {
+      const { result, sc } = await run({ max_files });
 
-      expect(structuredNames(result)).toEqual(names(hugeManifest.slice(0, 500)));
-      expect(sc).toMatchObject({ truncated: true, shown: 500, cap: 500 });
+      expect(structuredNames(result)).toEqual(names(hugeManifest.slice(0, 3000)));
+      expect(sc).toMatchObject({ truncated: true, shown: 3000, cap: 3000 });
     });
 
     it('walks the whole manifest by the advertised file_offset with no gap or repeat', async () => {
@@ -1713,57 +1775,57 @@ describe('iaGetItem', () => {
       let offset = 0;
       for (let pages = 0; pages < 10; pages++) {
         offsets.push(offset);
-        const { result, sc } = await run({ max_files: 1000, file_offset: offset });
+        const { result, sc } = await run({ max_files: 4000, file_offset: offset });
         seen.push(...structuredNames(result));
         if (!sc.truncated) {
-          expect(sc).not.toHaveProperty('notice');
+          expect(sc.notice).toContain('max_files 4000 is above the cap of 3,000');
           break;
         }
-        expect(sc.cap).toBe(500);
+        expect(sc.cap).toBe(3000);
         offset = Number(/file_offset: (\d+)/.exec(sc.notice as string)?.[1]);
       }
 
-      expect(offsets).toEqual([0, 500, 1000]);
+      expect(offsets).toEqual([0, 3000, 6000]);
       expect(seen).toEqual(names(hugeManifest));
     });
 
     it('applies the cap after the format filter and names the filtered count', async () => {
       const thumbs = hugeManifest.filter((f) => f.format === 'JPEG Thumb');
 
-      const first = await run({ format: 'JPEG Thumb', max_files: 2000 });
-      expect(structuredNames(first.result)).toEqual(names(thumbs.slice(0, 500)));
-      expect(first.sc).toMatchObject({ totalCount: 617, truncated: true, shown: 500, cap: 500 });
-      expect(first.sc.notice).toContain('Showing files 1–500 of 617 matching');
-      expect(first.sc.notice).toContain('file_offset: 500');
+      const first = await run({ format: 'JPEG Thumb', max_files: 4000 });
+      expect(structuredNames(first.result)).toEqual(names(thumbs.slice(0, 3000)));
+      expect(first.sc).toMatchObject({ totalCount: 3117, truncated: true, shown: 3000, cap: 3000 });
+      expect(first.sc.notice).toContain('Showing files 1–3000 of 3117 matching');
+      expect(first.sc.notice).toContain('file_offset: 3000');
 
-      const last = await run({ format: 'JPEG Thumb', max_files: 2000, file_offset: 500 });
-      expect(structuredNames(last.result)).toEqual(names(thumbs.slice(500)));
+      const last = await run({ format: 'JPEG Thumb', max_files: 4000, file_offset: 3000 });
+      expect(structuredNames(last.result)).toEqual(names(thumbs.slice(3000)));
       expect(last.sc).not.toHaveProperty('truncated');
-      expect(last.sc).not.toHaveProperty('notice');
+      expect(last.sc.notice).toContain('max_files 4000 is above the cap of 3,000');
     });
 
     it('keeps the past-the-end notice for an over-cap max_files', async () => {
-      const { sc } = await run({ max_files: 1000, file_offset: 5000 });
+      const { sc } = await run({ max_files: 4000, file_offset: 7000 });
 
       expect(sc.files).toEqual([]);
       expect(sc).not.toHaveProperty('truncated');
-      expect(sc.notice).toContain('file_offset 5000 is past the last of 1234 files');
-      expect(sc.notice).not.toContain('cap of 500');
+      expect(sc.notice).toContain('file_offset 7000 is past the last of 6234 files');
+      expect(sc.notice).toContain('max_files 4000 is above the cap of 3,000');
     });
 
-    it('reports the requested cap, not 500, when max_files is at or below it', async () => {
+    it('reports the requested size below the cap', async () => {
       const { sc } = await run({ max_files: 499 });
 
       expect(sc).toMatchObject({ truncated: true, shown: 499, cap: 499 });
-      expect(sc.notice).not.toContain('cap of 500');
+      expect(sc.notice).not.toContain('above the cap');
       expect(sc.notice).toContain('file_offset: 499');
     });
 
-    it('rejects max_files above the 300,000 ceiling, naming it, before any lookup', async () => {
-      const result = await runToolContract(iaGetItem, { identifier: 'huge', max_files: 300_001 });
+    it('rejects an unsafe max_files before any lookup', async () => {
+      const result = await runToolContract(iaGetItem, { identifier: 'huge', max_files: 2 ** 53 });
 
       expect(result.isError).toBe(true);
-      expect(contentText(result)).toContain('max_files: Too big: expected number to be <=300000');
+      expect(contentText(result)).toContain('max_files: Too big');
       expect(mockService.getItem).not.toHaveBeenCalled();
     });
   });

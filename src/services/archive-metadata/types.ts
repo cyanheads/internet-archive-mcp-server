@@ -18,10 +18,14 @@ export interface ArchiveFile {
   md5?: string;
   /** Filename relative to the item. */
   name: string;
+  /** Immediate parent filename, even when that parent is itself a derivative. */
+  original?: string;
   /** Present when the manifest marks the file `private: "true"`: the Archive refuses its download. */
   private?: true;
   /** File size in bytes (as string from the API). */
   size?: string;
+  /** Role in the manifest, independent of the item's recording source. */
+  source?: string;
   /** Track or chapter title of an audio or video file. */
   title?: string;
   /** Track number as catalogued: `"1"`, `"01"`, `"1/37"`; `"0"` on checksum and file-list files. */
@@ -30,8 +34,7 @@ export interface ArchiveFile {
 
 /**
  * Full metadata for an Archive item, keyed by the `ia_get_item` and `ia://item` output
- * names; each is omitted when the record lacks it or holds a value that is neither a string
- * nor a list of strings. A `string | string[]` field is relayed as the API sent it: fields the
+ * names. A `string | string[]` field is relayed as the API sent it: fields the
  * Archive documents as single-valued, such as `title`, `date`, and `rights`, arrive as lists on
  * a few records.
  */
@@ -55,6 +58,8 @@ export interface ArchiveItemMetadata {
   /** `imagecount` of a `texts` item: scanned page images, covers and calibration cards included. */
   image_count?: number;
   isbn?: string | string[];
+  /** Record update in UTC, converted from top-level Unix seconds. */
+  item_last_updated?: string;
   language?: string | string[];
   lccn?: string | string[];
   licenseurl?: string | string[];
@@ -91,6 +96,8 @@ export interface ArchiveItemMetadata {
 
 /** Full item with metadata and file manifest. */
 export interface ArchiveItem {
+  /** Present only when the Archive reports more files than the list could identify. */
+  declaredFileCount?: number;
   files: ArchiveFile[];
   metadata: ArchiveItemMetadata;
 }

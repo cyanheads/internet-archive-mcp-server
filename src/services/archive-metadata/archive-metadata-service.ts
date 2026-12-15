@@ -30,6 +30,8 @@ import {
   transportError,
   transportFailure,
 } from '../upstream-errors.js';
+import { bookVolume, type InsideQuery, insidePage, storageRedirect } from './book-reader.js';
+import { incompleteManifest, manifest } from './manifest.js';
 import { findTextPage, readTextPage, type TextCheckpoint } from './read-text-page.js';
 import type { ArchiveFile, ArchiveItem, ArchiveItemMetadata, TextContent } from './types.js';
 
@@ -173,7 +175,6 @@ function searchStalled(file: string, searchStart: number, ctx: Context): McpErro
 }
 
 const METADATA_BASE = 'https://archive.org/metadata';
-const DOWNLOAD_BASE = 'https://archive.org/download';
 
 /** Readable text formats, lowercased, in the order the default pick prefers them. */
 const TEXT_FORMATS_PRIORITY = ['djvutxt', 'text', 'plain text'];
@@ -218,6 +219,11 @@ const METADATA_API: Upstream = {
   refusalCheck: 'verify the identifier with ia_search_items',
 };
 
+const BOOK_READER: Upstream = {
+  name: 'BookReader search',
+  refusalCheck: 'check the volume with ia_get_item or use ia_get_text to search its text',
+};
+
 /** The download of one text file from an item. */
 const textDownload = (file: string): Upstream => ({
   name: `The download of "${file}"`,
@@ -232,7 +238,7 @@ export class ArchiveMetadataService {
   }
 
   /**
-   * Retrieve full metadata and the complete file manifest for an Archive item, from its whole
+   * Retrieve metadata and named files for an Archive item, from its whole
    * Metadata API record (`readMetadata`); the `ia_get_item` handler filters and pages the
    * manifest. Each metadata field is read through `stringOrList`: a string or a list of strings
    * is kept, any other value is left out. Each description value is then converted from the HTML
@@ -240,7 +246,7 @@ export class ArchiveMetadataService {
    * dropped, and a description left with none is omitted. Every other kept value is relayed as
    * received, `source` and `notes` included, though they can hold `<`, `&gt;`, runs of spaces,
    * and line breaks the conversion would change. Each manifest entry is read through
-   * `manifestFile`: an entry with no file name is left out, and each other field is kept only as
+   * `manifest`: an entry with no file name is left out, and each other field is kept only as
    * a non-empty string; a `files` value that is not a list reads as no files. Throws
    * `item_not_found` (with the caller's recovery hint) when the API returns `{}`, the item is
    * dark, or the body holds neither metadata nor a file list — the `error` or `result` the API
@@ -250,26 +256,7 @@ export class ArchiveMetadataService {
    * running out included.
    */
   getItem(identifier: string, ctx: Context, deadline: CallDeadline): Promise<ArchiveItem> {
-    return this.readMetadata(identifier, '', ctx, deadline, (raw) => {
-      // Dark/restricted items return HTTP 200 with routing fields but no metadata or files.
-      // is_dark: true means the item has been removed or restricted — treat as not found.
-      if (raw.is_dark === true) {
-        throw itemNotFound(
-          ctx,
-          identifier,
-          `Item "${identifier}" is dark (restricted) in the Internet Archive.`,
-        );
-      }
-
-      // `{}` is the API's HTTP 200 answer for an unknown identifier.
-      if (raw.metadata === undefined && raw.files === undefined) {
-        throw itemNotFound(
-          ctx,
-          identifier,
-          `Item "${identifier}" not found in the Internet Archive.`,
-        );
-      }
-
+    return this.readMetadata(identifier, 'item', ctx, deadline, (raw) => {
       const meta = raw.metadata as Record<string, unknown> | undefined;
       const storedDescription = stringOrList(meta?.description);
       const description =
@@ -277,6 +264,7 @@ export class ArchiveMetadataService {
       const imageCount = isTexts(stringOrList(meta?.mediatype))
         ? wholeNumber(meta?.imagecount)
         : undefined;
+      const updated = raw.item_last_updated;
 
       // One line per relayed field, in output order; `relay` leaves out a value of any other shape.
       const metadata: ArchiveItemMetadata = {
@@ -288,6 +276,11 @@ export class ArchiveMetadataService {
         ...relay('date', meta?.date),
         ...relay('publicdate', meta?.publicdate),
         ...relay('addeddate', meta?.addeddate),
+        ...(typeof updated === 'number' &&
+        Number.isSafeInteger(updated) &&
+        Math.abs(updated) <= 8_640_000_000_000
+          ? { item_last_updated: new Date(updated * 1000).toISOString().replace('.000Z', 'Z') }
+          : {}),
         ...relay('subject', meta?.subject),
         ...relay('collection', meta?.collection),
         ...relay('licenseurl', meta?.licenseurl),
@@ -316,31 +309,25 @@ export class ArchiveMetadataService {
           : {}),
       };
 
-      const files = (Array.isArray(raw.files) ? raw.files : []).flatMap(
-        (entry: unknown) => manifestFile(identifier, entry) ?? [],
-      );
+      const { files, declaredFileCount } = manifest(identifier, raw.files, raw.files_count);
 
       ctx.log.debug('Item metadata fetched', { identifier, fileCount: files.length });
-      return { metadata, files };
+      return { metadata, files, ...(declaredFileCount !== undefined && { declaredFileCount }) };
     });
   }
 
   /**
    * An item's file manifest alone, from `GET /metadata/{identifier}/files` (`readMetadata`):
    * the full record's `files` entries, without the rest of a record that can run to tens of
-   * megabytes. Each entry is read through `manifestFile`, as `getItem` reads them. The API
+   * megabytes. Each entry is read through `manifest`, as `getItem` reads them. The API
    * answers HTTP 200 with an `error` body for an unknown item, a dark one, and an identifier
    * holding a `/`, and telling those apart would take another request, so any body but a
    * `result` list — `{}` and a `result` of another shape included — throws one `item_not_found`
    * naming both an unknown and a dark item. Any other failure is `archive_unavailable`, as
    * for `getItem`.
    */
-  private getFiles(
-    identifier: string,
-    ctx: Context,
-    deadline: CallDeadline,
-  ): Promise<ArchiveFile[]> {
-    return this.readMetadata(identifier, '/files', ctx, deadline, (raw) => {
+  private getFiles(identifier: string, ctx: Context, deadline: CallDeadline) {
+    return this.readMetadata(identifier, 'files', ctx, deadline, (raw) => {
       if (!Array.isArray(raw.result)) {
         throw itemNotFound(
           ctx,
@@ -348,14 +335,14 @@ export class ArchiveMetadataService {
           `Item "${identifier}" not found in the Internet Archive, or it is dark (restricted).`,
         );
       }
-      const files = raw.result.flatMap((entry: unknown) => manifestFile(identifier, entry) ?? []);
-      ctx.log.debug('Item file list fetched', { identifier, fileCount: files.length });
-      return files;
+      const list = manifest(identifier, raw.result);
+      ctx.log.debug('Item file list fetched', { identifier, fileCount: list.files.length });
+      return list;
     });
   }
 
   /**
-   * One Metadata API read, `path` under the item's record (`''` for the whole record), parsed
+   * One Metadata API read, either the file list or the full record for item and volume reads, parsed
    * by `readItemBody` and handed to `read`, under `retry` with `statusError` on a non-2xx: one
    * ladder, one set of messages and hints for every read. An identifier that names no item once
    * its dot segments resolve (`namesNoItem`) is a rejected `item_not_found` before any request:
@@ -364,7 +351,7 @@ export class ArchiveMetadataService {
    */
   private readMetadata<T>(
     identifier: string,
-    path: '' | '/files',
+    view: 'item' | 'files' | 'volume',
     ctx: Context,
     deadline: CallDeadline,
     read: (raw: Record<string, unknown>) => T,
@@ -374,19 +361,101 @@ export class ArchiveMetadataService {
         itemNotFound(ctx, identifier, `Item "${identifier}" not found in the Internet Archive.`),
       );
     }
-    const url = `${METADATA_BASE}/${encodeURIComponent(identifier)}${path}`;
+    const url = `${METADATA_BASE}/${encodeURIComponent(identifier)}${view === 'files' ? '/files' : ''}`;
     return this.retry(METADATA_API, ctx, deadline, async (signal) => {
       const response = await fetchWithTimeout(url, deadline.nextTimeoutMs(), ctx, {
         headers: this.headers,
         signal,
+        ...(view === 'volume' && { redirect: 'manual' as const }),
       }).catch((err: unknown) => {
         throw statusError(err, METADATA_API, ctx);
       });
       const text = await response.text().catch((err: unknown) => {
         throw bodyReadError(err, METADATA_API.name);
       });
-      return read(readItemBody(text, ctx));
+      const raw = readItemBody(text, ctx, METADATA_API);
+      if (view !== 'files') {
+        // Dark items may still carry valid storage routing fields.
+        if (raw.is_dark === true) {
+          throw itemNotFound(
+            ctx,
+            identifier,
+            `Item "${identifier}" is dark (restricted) in the Internet Archive.`,
+          );
+        }
+        if (raw.metadata === undefined && raw.files === undefined) {
+          throw itemNotFound(
+            ctx,
+            identifier,
+            `Item "${identifier}" not found in the Internet Archive.`,
+          );
+        }
+      }
+      return read(raw);
     });
+  }
+
+  /** Search a single BookReader volume. The record, redirects and search share one deadline. */
+  async searchInside(input: InsideQuery, ctx: Context, deadline: CallDeadline) {
+    const { identifier } = input;
+    const record = await this.readMetadata(identifier, 'volume', ctx, deadline, (raw) => raw);
+    const volume = bookVolume(
+      input,
+      record,
+      manifest(identifier, record.files, record.files_count),
+      ctx,
+    );
+    const data = await this.retry(BOOK_READER, ctx, deadline, async (signal) => {
+      let url = volume.url;
+      const visited = new Set<string>();
+      // Match the framework's redirect ceiling as well as stopping on a cycle.
+      while (visited.size <= 127 && !visited.has(url.href)) {
+        visited.add(url.href);
+        deadline.assertTimeLeft();
+        try {
+          const response = await fetchWithTimeout(url, deadline.nextTimeoutMs(), ctx, {
+            headers: this.headers,
+            signal,
+            redirect: 'manual',
+            errorHeaders: ['location'],
+            expectedStatuses: [301, 302, 303, 307, 308, 401, 403],
+          });
+          const text = await response.text().catch((err: unknown) => {
+            throw bodyReadError(err, BOOK_READER.name);
+          });
+          return readItemBody(text, ctx, BOOK_READER);
+        } catch (err) {
+          const status = statusOf(err);
+          if (status === 401 || status === 403) {
+            throw forbidden('The Archive denied access to this volume’s search index.', {
+              reason: 'download_forbidden',
+              identifier,
+              file: volume.file,
+              ...ctx.recoveryFor('download_forbidden'),
+            });
+          }
+          if (
+            status !== undefined &&
+            [301, 302, 303, 307, 308].includes(status) &&
+            err instanceof McpError
+          ) {
+            const headers = err.data?.headers;
+            const location =
+              headers && typeof headers === 'object' && 'location' in headers
+                ? headers.location
+                : undefined;
+            url = storageRedirect(url, location, ctx);
+            continue;
+          }
+          throw statusError(err, BOOK_READER, ctx);
+        }
+      }
+      throw serviceUnavailable('BookReader returned a redirect loop or exceeded 127 redirects.', {
+        ...unavailable(ctx),
+        retryable: false,
+      });
+    });
+    return insidePage(data, volume, input, ctx);
   }
 
   /**
@@ -469,13 +538,14 @@ export class ArchiveMetadataService {
       charOffset = cursor.nextCharOffset;
     }
     // Step 1: locate the text file
-    const files = await this.getFiles(identifier, ctx, deadline);
+    const { files, incomplete } = await this.getFiles(identifier, ctx, deadline);
 
     const name = cursor?.file ?? file;
     const readable = name === undefined ? files.filter(isReadableText) : undefined;
     const textFile = readable ? defaultTextFile(readable) : files.find((f) => f.name === name);
     if (!textFile) {
       if (cursor) throw continuationError('invalid_continuation', charOffset);
+      if (incomplete) throw incompleteManifest(ctx);
       if (name !== undefined) throw invalidFile(ctx, identifier, name);
       throw notFound(
         `Item "${identifier}" has no readable text file: its manifest lists no DjVuTXT, Text, or Plain Text file and no .txt file other than Metadata sidecars.`,
@@ -792,13 +862,13 @@ function statusError(err: unknown, upstream: Upstream, ctx: Context): unknown {
 }
 
 /**
- * A Metadata API body as a JSON object. An HTML page, unparseable text, or a JSON value
+ * A Metadata API or BookReader body as a JSON object. An HTML page, unparseable text, or a JSON value
  * that is not an object throws `archive_unavailable`, which the retry loop retries like a 5xx.
  */
-function readItemBody(text: string, ctx: Context): Record<string, unknown> {
+function readItemBody(text: string, ctx: Context, upstream: Upstream): Record<string, unknown> {
   if (isHtmlPage(text)) {
     throw serviceUnavailable(
-      `${METADATA_API.name} returned an HTML page instead of JSON.`,
+      `${upstream.name} returned an HTML page instead of JSON.`,
       unavailable(ctx),
     );
   }
@@ -810,7 +880,7 @@ function readItemBody(text: string, ctx: Context): Record<string, unknown> {
   }
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw serviceUnavailable(
-      `${METADATA_API.name} returned an unparseable response.`,
+      `${upstream.name} returned an unparseable response.`,
       unavailable(ctx),
     );
   }
@@ -841,44 +911,6 @@ const relay = <K extends keyof ArchiveItemMetadata>(
   const kept = stringOrList(value);
   // TypeScript types a generic computed key as a string index signature; the key is `name`.
   return kept === undefined ? {} : ({ [name]: kept } as Record<K, string | string[]>);
-};
-
-/** A manifest file field as sent when it is a non-empty string; `undefined` for any other value. */
-const fileText = (value: unknown): string | undefined =>
-  typeof value === 'string' && value !== '' ? value : undefined;
-
-/** `{ [name]: value }` when `fileText` keeps the value, `{}` otherwise: one optional file field. */
-const fileField = <K extends 'format' | 'size' | 'md5' | 'title' | 'track' | 'length'>(
-  name: K,
-  value: unknown,
-): Partial<Record<K, string>> => {
-  const kept = fileText(value);
-  // As in `relay`: TypeScript types a generic computed key as a string index signature.
-  return kept === undefined ? {} : ({ [name]: kept } as Record<K, string>);
-};
-
-/**
- * One manifest entry as an `ArchiveFile`, or `undefined` — the entry left out — when it is not an
- * object or has no file name to build a download URL from. Every other field is read through
- * `fileText`, so the `ia_get_item` format filter and the `ia_get_text` file pick, which read them
- * as strings, never meet another shape.
- */
-const manifestFile = (identifier: string, entry: unknown): ArchiveFile | undefined => {
-  if (typeof entry !== 'object' || entry === null) return undefined;
-  const file = entry as Record<string, unknown>;
-  const name = fileText(file.name);
-  if (name === undefined) return undefined;
-  return {
-    name,
-    downloadUrl: `${DOWNLOAD_BASE}/${encodeURIComponent(identifier)}/${encodeURIComponent(name)}`,
-    ...fileField('format', file.format),
-    ...fileField('size', file.size),
-    ...fileField('md5', file.md5),
-    ...fileField('title', file.title),
-    ...fileField('track', file.track),
-    ...fileField('length', file.length),
-    ...(file.private === 'true' ? { private: true as const } : {}),
-  };
 };
 
 /** True for a `texts` mediatype: the string, or a non-empty list whose every value is `texts`. */

@@ -9,6 +9,7 @@
  * @module tests/integration/archive-metadata-failures.int.test
  */
 
+import type { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import {
@@ -18,11 +19,25 @@ import {
   type FetchMockResponder,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterAll,
+  afterEach,
+  assert,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest';
 import { iaItemResource } from '@/mcp-server/resources/definitions/ia-item.resource.js';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
 import { initArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
+import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
+
+const itemParams = iaItemResource.params;
+assert.isDefined(itemParams);
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -60,7 +75,7 @@ const MANIFEST: FetchMockResponder = (request) => {
 /** The archive.org error page an upstream non-2xx carries, which must never reach the caller. */
 const ERROR_PAGE = '<!DOCTYPE html><html><body>upstream-error-page-marker</body></html>';
 const status =
-  (code: number, headers: Record<string, string> = {}): FetchMockResponder =>
+  (code: number, headers: Record<string, string> = {}) =>
   () =>
     new Response(ERROR_PAGE, {
       status: code,
@@ -73,18 +88,6 @@ const hang: FetchMockResponder = (request) =>
     request.signal.addEventListener('abort', () => reject(request.signal.reason));
   });
 
-/** Answers as `respond` would after `ms`, unless the request's signal aborts first. */
-const answerAfter =
-  (ms: number, respond: FetchMockResponder): FetchMockResponder =>
-  (request, ...rest) =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(respond(request, ...rest)), ms);
-      request.signal.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(request.signal.reason);
-      });
-    });
-
 /** The message of a call that ran out of its 55 s deadline waiting on `upstream`. */
 const deadlineMessage = (upstream: string) =>
   `${upstream} did not finish within the 55 s call deadline.`;
@@ -92,17 +95,15 @@ const METADATA_API = 'The Internet Archive Metadata API';
 const DOWNLOAD = `The download of "${FILE}"`;
 
 /** Headers arrive with `head` as the first body bytes; the rest never comes until the request's signal aborts. */
-const stall =
-  (head: string): FetchMockResponder =>
-  (request) =>
-    new Response(
-      new ReadableStream<Uint8Array>({
-        start(controller) {
-          controller.enqueue(new TextEncoder().encode(head));
-          request.signal.addEventListener('abort', () => controller.error(request.signal.reason));
-        },
-      }),
-    );
+const stall = (head: string) => (request: Request) =>
+  new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(head));
+        request.signal.addEventListener('abort', () => controller.error(request.signal.reason));
+      },
+    }),
+  );
 
 /** A refused connection, as the runtime's `fetch` rejects with it. */
 const refused: FetchMockResponder = () =>
@@ -126,15 +127,6 @@ const dropped =
         },
       }),
     );
-
-/** Answers each request with the next responder in `sequence`, repeating the last. */
-const inSequence = (...sequence: FetchMockResponder[]): FetchMockResponder => {
-  let n = 0;
-  return (request, ...rest) => {
-    const respond = sequence[Math.min(n++, sequence.length - 1)] as FetchMockResponder;
-    return respond(request, ...rest);
-  };
-};
 
 const contentText = (result: ToolResult): string =>
   result.content
@@ -779,9 +771,9 @@ describe('Metadata API failures surface as archive_unavailable', () => {
     const ctx = createMockContext({ errors: iaItemResource.errors });
 
     vi.useFakeTimers();
-    const pending = iaItemResource
-      .handler(iaItemResource.params.parse({ identifier: ID }), ctx)
-      .catch((e: unknown) => e);
+    const pending = Promise.resolve(
+      iaItemResource.handler(itemParams.parse({ identifier: ID }), ctx),
+    ).catch((e: unknown) => e);
     await vi.runAllTimersAsync();
     const err = await pending;
 
@@ -1364,9 +1356,9 @@ describe('one call deadline spans every Metadata API and download request', () =
 
     vi.useFakeTimers();
     const start = Date.now();
-    const pending = iaItemResource
-      .handler(iaItemResource.params.parse({ identifier: ID }), ctx)
-      .catch((e: unknown) => e);
+    const pending = Promise.resolve(
+      iaItemResource.handler(itemParams.parse({ identifier: ID }), ctx),
+    ).catch((e: unknown) => e);
     await vi.runAllTimersAsync();
     const err = await pending;
 
@@ -1501,7 +1493,7 @@ describe('ia_get_text text file selection', () => {
         ctx: Parameters<typeof iaGetText.handler>[1],
       ) => iaGetText.handler(input, Object.assign(ctx, { state })),
     };
-    return (input: Record<string, unknown>) => runToolContract(definition, input);
+    return (input: z.input<typeof iaGetText.input>) => runToolContract(definition, input);
   };
 
   const downloadedFiles = () =>
@@ -1709,6 +1701,32 @@ describe('archive.org item URLs as identifiers', () => {
 });
 
 describe('ia_get_text reads the item file list, never the whole record (#73)', () => {
+  it.each([{}, { file: 'absent.txt' }])(
+    'cannot establish absence from a partial file list for %j',
+    async (input) => {
+      routeMetadata(() => Response.json({ result: [{ format: 'DjVuTXT' }] }));
+      const result = await session()(input);
+      expectUnavailable(result, hint(iaGetText.errors, 'archive_unavailable'));
+      expect(contentText(result)).toContain('incomplete');
+      expect(http.calls.map(({ request }) => request.url)).toEqual([FILE_LIST_URL]);
+    },
+  );
+
+  it('still reads a named file from an incomplete list and rejects a listed PDF', async () => {
+    routeMetadata(() =>
+      Response.json({ result: [null, { name: FILE }, { name: 'scan.pdf', format: 'PDF' }] }),
+    );
+    routeDownload(() => new Response('still here'));
+    const run = session();
+    expect((await run({ file: FILE })).structuredContent).toMatchObject({ text: 'still here' });
+    expect(errorOf(await run({ file: 'scan.pdf' })).data.reason).toBe('invalid_file');
+    expect(calls(isDownload)).toHaveLength(1);
+    expect(calls(isMetadata).map(({ request }) => request.url)).toEqual([
+      FILE_LIST_URL,
+      FILE_LIST_URL,
+    ]);
+  });
+
   const MICRO = 'micro_IA40244325_0031';
   const MICRO_FILES_URL = `https://archive.org/metadata/${MICRO}/files`;
   const MICRO_TEXT = `${MICRO}_djvu.txt`;
@@ -1877,12 +1895,12 @@ describe.each(['.', '..'])('a bare %s names no item', (identifier) => {
 
   it('ia://item answers it as item_not_found, before any request', async () => {
     vi.useFakeTimers();
-    const pending = iaItemResource
-      .handler(
-        iaItemResource.params.parse({ identifier }),
+    const pending = Promise.resolve(
+      iaItemResource.handler(
+        itemParams.parse({ identifier }),
         createMockContext({ errors: iaItemResource.errors }),
-      )
-      .catch((e: unknown) => e);
+      ),
+    ).catch((e: unknown) => e);
     await vi.runAllTimersAsync();
 
     expect(await pending).toMatchObject({

@@ -5,7 +5,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
 import { getArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
 import { getWaybackService } from '@/services/wayback/wayback-service.js';
@@ -26,6 +26,7 @@ import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshot
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
+import { iaSearchInside } from '@/mcp-server/tools/definitions/ia-search-inside.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import * as toolDefinitions from '@/mcp-server/tools/definitions/index.js';
 
@@ -40,6 +41,7 @@ const mockSearch = {
 const mockMetadata = {
   getItem: vi.fn(),
   getTextContent: vi.fn(),
+  searchInside: vi.fn(),
 };
 
 beforeEach(() => {
@@ -52,12 +54,13 @@ beforeEach(() => {
 describe('tool annotations', () => {
   const tools = Object.values(toolDefinitions);
 
-  it('covers all five ia_* tools', () => {
+  it('covers all six ia_* tools', () => {
     expect(tools.map((t) => t.name).sort()).toEqual([
       'ia_find_snapshots',
       'ia_get_item',
       'ia_get_snapshot',
       'ia_get_text',
+      'ia_search_inside',
       'ia_search_items',
     ]);
   });
@@ -75,6 +78,8 @@ describe('required string inputs', () => {
     ['ia_search_items', 'query', iaSearchItems.input],
     ['ia_get_item', 'identifier', iaGetItem.input],
     ['ia_get_text', 'identifier', iaGetText.input],
+    ['ia_search_inside', 'identifier', iaSearchInside.input],
+    ['ia_search_inside', 'query', iaSearchInside.input],
     ['ia_get_snapshot', 'url', iaGetSnapshot.input],
     ['ia_find_snapshots', 'url', iaFindSnapshots.input],
   ] as const)('%s advertises minLength: 1 on %s', (_name, field, input) => {
@@ -87,13 +92,17 @@ describe('required string inputs', () => {
   });
 });
 
+const itemParams = iaItemResource.params;
+assert.isDefined(itemParams);
+
 describe('example identifiers', () => {
   const dead = ['pg1342', 'UndergraduateMathematics'];
 
   it.each([
     ['ia_get_item', iaGetItem.input.shape.identifier.description],
     ['ia_get_text', iaGetText.input.shape.identifier.description],
-    ['ia://item/{identifier}', iaItemResource.params.shape.identifier.description],
+    ['ia_search_inside', iaSearchInside.input.shape.identifier.description],
+    ['ia://item/{identifier}', itemParams.shape.identifier.description],
   ])('%s identifier description names a resolvable example', (_name, description) => {
     expect(description).toContain('prideprejudice00aust');
     for (const id of dead) expect(description).not.toContain(id);
@@ -102,12 +111,13 @@ describe('example identifiers', () => {
   it.each([
     ['ia_get_item', iaGetItem.input.shape.identifier.description],
     ['ia_get_text', iaGetText.input.shape.identifier.description],
+    ['ia_search_inside', iaSearchInside.input.shape.identifier.description],
   ])('%s identifier description offers the archive.org item URL form', (_name, description) => {
     expect(description).toContain('https://archive.org/details/prideprejudice00aust');
   });
 
   it('keeps the archive.org item URL form out of the ia://item identifier description', () => {
-    expect(iaItemResource.params.shape.identifier.description).not.toContain('archive.org/');
+    expect(itemParams.shape.identifier.description).not.toContain('archive.org/');
   });
 });
 
@@ -155,13 +165,15 @@ describe('definition smoke test', () => {
 
   it('executes ia_search_items', async () => {
     mockSearch.search.mockResolvedValue({
+      effectiveQuery: 'pride and prejudice',
+      effectiveSort: ['downloads desc', 'identifier asc'],
       items: [{ identifier: 'pg1342', title: 'Pride and Prejudice', mediatype: 'texts' }],
       totalFound: 1,
       page: 1,
       rows: 50,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
     const result = await iaSearchItems.handler(
       iaSearchItems.input.parse({ query: 'pride and prejudice' }),
       ctx,
@@ -195,6 +207,21 @@ describe('definition smoke test', () => {
     expect(result.file_count).toBe(2);
   });
 
+  it('executes ia_search_inside', async () => {
+    const identifier = 'seattlecitydirec00seat';
+    mockMetadata.searchInside.mockResolvedValue({
+      source_file: `${identifier}_djvu.txt`,
+      matches: [],
+      total_matches: 0,
+    });
+    const result = await iaSearchInside.handler(
+      iaSearchInside.input.parse({ identifier, query: 'zxvqzzrt98765432' }),
+      createMockContext({ errors: iaSearchInside.errors }),
+    );
+    expect(result.total_matches).toBe(0);
+    expect(result.matches).toEqual([]);
+  });
+
   it('executes ia_get_text', async () => {
     mockMetadata.getTextContent.mockResolvedValue({
       text: 'It is a truth universally acknowledged',
@@ -225,12 +252,9 @@ describe('definition smoke test', () => {
     });
 
     const ctx = createMockContext({ errors: iaItemResource.errors });
-    const result = await iaItemResource.handler(
-      iaItemResource.params!.parse({ identifier: 'pg1342' }),
-      ctx,
-    );
+    const result = await iaItemResource.handler(itemParams.parse({ identifier: 'pg1342' }), ctx);
 
-    expect(result.identifier).toBe('pg1342');
-    expect(result.file_count).toBe(1);
+    expect(result).toHaveProperty('identifier', 'pg1342');
+    expect(result).toHaveProperty('file_count', 1);
   });
 });

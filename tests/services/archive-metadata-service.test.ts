@@ -15,6 +15,7 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createInMemoryStorage, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 const fetchWithTimeout = vi.fn();
 
@@ -750,7 +751,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
         async (metadata) => {
           const mapped = await metadataFor({ ...metadata, imagecount: '3' });
           const output = iaGetItem.output.parse({ ...mapped, file_count: 0, files: [] });
-          const [block] = iaGetItem.format!(output) as [{ text: string }];
+          const block = firstTextBlock(iaGetItem.format!(output));
           expect(block.text).toContain('\n**Identifier:** an-item\n');
         },
       ),
@@ -761,6 +762,62 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
 
 describe('ArchiveMetadataService.getItem file manifest', () => {
   beforeEach(rejectUnstagedFetches);
+
+  it.each([
+    [0, '1970-01-01T00:00:00Z'],
+    [-1, '1969-12-31T23:59:59Z'],
+    [8_640_000_000_000, '+275760-09-13T00:00:00Z'],
+    [-8_640_000_000_000, '-271821-04-20T00:00:00Z'],
+    [1790791603, '2026-09-30T18:06:43Z'],
+  ] as const)(
+    'converts top-level item_last_updated %s from seconds to UTC',
+    async (seconds, iso) => {
+      fetchWithTimeout.mockResolvedValueOnce(
+        jsonBody({ metadata: {}, item_last_updated: seconds }),
+      );
+      const item = await buildService().getItem('id', createMockContext(), deadline());
+      expect(item.metadata.item_last_updated).toBe(iso);
+    },
+  );
+
+  it.each([
+    undefined,
+    null,
+    true,
+    '1790791603',
+    0.1,
+    8_640_000_000_001,
+    -8_640_000_000_001,
+    2 ** 53,
+  ])('ignores an unusable update time %j and nested fields', async (value) => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonBody({ metadata: { item_last_updated: 1 }, item_last_updated: value }),
+    );
+    const item = await buildService().getItem('id', createMockContext(), deadline());
+    expect(item.metadata).not.toHaveProperty('item_last_updated');
+  });
+
+  it.each([undefined, null, 'oops', { name: 'lost' }, []])(
+    'keeps a declared total even without readable files (%j)',
+    async (files) => {
+      fetchWithTimeout.mockResolvedValueOnce(jsonBody({ metadata: {}, files_count: 9, files }));
+      const item = await buildService().getItem('id', createMockContext(), deadline());
+      expect(item.declaredFileCount).toBe(9);
+      expect(item.files).toEqual([]);
+    },
+  );
+
+  it.each([undefined, 0, -1, 1, 2, 2.5, 2 ** 53, '3', null])(
+    'ignores a count %j that establishes no shortfall',
+    async (files_count) => {
+      fetchWithTimeout.mockResolvedValueOnce(
+        jsonBody({ files_count, files: [{ name: 'one' }, {}, { name: 'two' }] }),
+      );
+      const item = await buildService().getItem('id', createMockContext(), deadline());
+      expect(item).not.toHaveProperty('declaredFileCount');
+      expect(item.files).toHaveLength(2);
+    },
+  );
 
   const GD = 'gd77-05-08.sbd.hicks.4982.sbeok.shnf';
   const download = (identifier: string, name: string) =>
@@ -830,13 +887,14 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
     },
   ];
 
-  it('relays each file’s title, track, and length as catalogued, and leaves every other key out', async () => {
+  it('relays file roles and parent names alongside title, track, and length', async () => {
     const files = await filesFor(GD_ENTRIES, GD);
 
     expect(files).toEqual([
       {
         name: 'gd1977-05-08-d1.md5',
         downloadUrl: download(GD, 'gd1977-05-08-d1.md5'),
+        source: 'original',
         format: 'Checksums',
         size: '549',
         md5: 'a16d46922e8ee70763380ae60a8061ba',
@@ -846,6 +904,8 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
       {
         name: 'gd77-05-08eaton-d1t01.mp3',
         downloadUrl: download(GD, 'gd77-05-08eaton-d1t01.mp3'),
+        source: 'derivative',
+        original: 'gd77-05-08eaton-d1t01.shn',
         format: 'VBR MP3',
         size: '8838656',
         md5: '96d1fc48cae5e3bdd62c383d5b458a43',
@@ -856,6 +916,8 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
       {
         name: 'gd77-05-08eaton-d1t01.ogg',
         downloadUrl: download(GD, 'gd77-05-08eaton-d1t01.ogg'),
+        source: 'derivative',
+        original: 'gd77-05-08eaton-d1t01.shn',
         format: 'Ogg Vorbis',
         size: '4267995',
         md5: 'a0de3951d73f67c0e3fb6d7384592ac1',
@@ -864,6 +926,7 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
       {
         name: 'gd77-05-08eaton-d1t01.png',
         downloadUrl: download(GD, 'gd77-05-08eaton-d1t01.png'),
+        source: 'derivative',
         format: 'PNG',
         size: '9430',
         md5: 'd105252abdee7b86d91d5d55631c8811',
@@ -871,6 +934,7 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
       {
         name: 'gd77-05-08eaton-d1t01.shn',
         downloadUrl: download(GD, 'gd77-05-08eaton-d1t01.shn'),
+        source: 'original',
         format: 'Shorten',
         size: '41028317',
         md5: 'b9916ce980d1385adbaf219311685d3b',
@@ -903,7 +967,7 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
     expect(file).toMatchObject({ title: 'Chapters 1-3', track: '1/37', length: '1133.07' });
   });
 
-  it.each(['format', 'size', 'md5', 'title', 'track', 'length'])(
+  it.each(['format', 'size', 'md5', 'title', 'track', 'length', 'source', 'original'])(
     'leaves out a %s that is not a non-empty string, keeping the file and the call',
     async (key) => {
       const values: unknown[] = [5, 0, true, { v: 'x' }, ['VBR MP3'], [], null, ''];
@@ -924,6 +988,7 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
     ['with a number name', { name: 5, format: 'JPEG' }],
     ['with a list name', { name: ['a.txt'], format: 'Text' }],
     ['with an empty name', { name: '', format: 'Text' }],
+    ['with a name that cannot be URL encoded', { name: '\ud800', format: 'Text' }],
     ['that is null', null],
     ['that is a string', 'a.txt'],
     ['that is a number', 7],
@@ -973,7 +1038,18 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
   });
 
   it('maps any JSON in every manifest key to files of non-empty strings the ia_get_item schema accepts and format() renders', async () => {
-    const keys = ['name', 'format', 'size', 'md5', 'title', 'track', 'length', 'private', 'source'];
+    const keys = [
+      'name',
+      'format',
+      'size',
+      'md5',
+      'title',
+      'track',
+      'length',
+      'private',
+      'source',
+      'original',
+    ];
     const entry = fc.oneof(
       fc.dictionary(fc.constantFrom(...keys), fc.jsonValue({ maxDepth: 1 }), { maxKeys: 9 }),
       fc.record({ name: fc.string({ minLength: 1 }) }),
@@ -994,7 +1070,7 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
           file_count: files.length,
           files: files.map(({ downloadUrl, ...f }) => ({ ...f, download_url: downloadUrl })),
         });
-        const [block] = iaGetItem.format!(output) as [{ text: string }];
+        const block = firstTextBlock(iaGetItem.format!(output));
         expect(block.text).toContain(`**Files (${files.length}):**`);
       }),
       { numRuns: 300 },
@@ -1855,7 +1931,7 @@ describe('ArchiveMetadataService continuation checkpoints', () => {
       'checksum changed',
     ],
     [[{ name: 'volume_djvu.txt', format: 'DjVuTXT', size: '7' }], 'size changed'],
-  ])('rejects a changed manifest (%s) before a ranged download', async (files) => {
+  ])('rejects a changed manifest (%s) before a ranged download', async (files, _reason) => {
     source(new TextEncoder().encode('abcdef'));
     const ctx = createMockContext();
     const svc = buildService();
@@ -2459,7 +2535,7 @@ describe('ArchiveMetadataService.getTextContent find_incomplete', () => {
     {
       ctx = createMockContext({ errors: iaGetText.errors }),
       etag,
-    }: { ctx?: ReturnType<typeof createMockContext>; etag?: string | null } = {},
+    }: { ctx?: Parameters<typeof iaGetText.handler>[1]; etag?: string | null } = {},
   ) => {
     const prefixChunks = Math.ceil(stallAfter / 512);
     let reachStall!: () => void;
@@ -2467,7 +2543,7 @@ describe('ArchiveMetadataService.getTextContent find_incomplete', () => {
       reachStall = resolve;
     });
     const downloads = findSource(text, {
-      etag,
+      ...(etag !== undefined && { etag }),
       chunks: (body, n) => splitEvery(n === 0 ? body.subarray(0, stallAfter) : body, 512),
       onPull: (n, pull) => {
         if (n !== 0 || pull < prefixChunks) return;

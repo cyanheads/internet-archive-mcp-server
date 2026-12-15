@@ -323,6 +323,18 @@ const AUDIO_RECORDS = {
 
 /** Unmatched requests throw — no test in this file reaches the network. */
 const http = createFetchMock([
+  {
+    match: `${METADATA}/partial`,
+    respond: Response.json({
+      metadata: { identifier: 'partial' },
+      files_count: 3,
+      files: [
+        { name: 'a.pdf', format: 'PDF' },
+        { format: 'DjVuTXT' },
+        { name: 'b.pdf', format: 'PDF' },
+      ],
+    }),
+  },
   ...Object.entries(AUDIO_RECORDS).map(([identifier, { metadata, files }]) => ({
     match: `${METADATA}/${identifier}`,
     respond: Response.json({ metadata: { identifier, ...metadata }, files }),
@@ -558,7 +570,37 @@ describe('ia_get_item list-valued rights, licenseurl, and volume', () => {
   });
 });
 
-describe('ia_get_item upload dates', () => {
+describe('ia_get_item partial manifest', () => {
+  it('reports the declared count alongside paging and cap notices', async () => {
+    const first = await runToolContract(iaGetItem, { identifier: 'partial', max_files: 1 });
+    expect(first.structuredContent).toMatchObject({ file_count: 3, files: [{ name: 'a.pdf' }] });
+    const miss = await runToolContract(iaGetItem, {
+      identifier: 'partial',
+      format: 'DjVuTXT',
+      max_files: 4000,
+    });
+    expect(miss.structuredContent).toMatchObject({ file_count: 3, files: [], totalCount: 0 });
+    for (const result of [first, miss]) {
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining('2 of 3') });
+      expect(contentText(result)).toContain('2 of 3');
+    }
+    expect(contentText(first)).toContain('file_offset: 1');
+    expect(contentText(miss)).toContain('max_files 4000');
+    expect(contentText(miss)).toContain('No readable entries have format "DjVuTXT"');
+  });
+
+  it('pages only named files when a record has a nameless entry', async () => {
+    const input = { identifier: 'partial', max_files: 1, format: 'PDF' };
+    const first = await runToolContract(iaGetItem, input);
+    expect(first.structuredContent).toMatchObject({ totalCount: 2, files: [{ name: 'a.pdf' }] });
+    expect(contentText(first)).toContain('file_offset: 1');
+    const last = await runToolContract(iaGetItem, { ...input, file_offset: 1 });
+    expect(last.structuredContent).toMatchObject({ totalCount: 2, files: [{ name: 'b.pdf' }] });
+    expect(last.structuredContent).not.toHaveProperty('truncated');
+  });
+});
+
+describe('ia_get_item stored dates', () => {
   it('returns achristmascarol19505gut’s publicdate and addeddate as stored, with no date, on both surfaces', async () => {
     const result = await runToolContract(iaGetItem, { identifier: 'achristmascarol19505gut' });
 
@@ -586,10 +628,10 @@ describe('ia_get_item track details and runtime', () => {
 
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result.structuredContent)).toBe(
-      `{"identifier":"${id}","title":"Grateful Dead Live at Barton Hall, Cornell University on 1977-05-08","mediatype":"etree","file_count":3,"files":[{"name":"gd77-05-08eaton-d1t01.mp3","title":"Minglewood Blues","track":"1","length":"06:21","format":"VBR MP3","size":"8838656","md5":"96d1fc48cae5e3bdd62c383d5b458a43","download_url":"${download(id, 'gd77-05-08eaton-d1t01.mp3')}"},{"name":"gd77-05-08eaton-d1t01.ogg","length":"381.1","format":"Ogg Vorbis","size":"4267995","md5":"a0de3951d73f67c0e3fb6d7384592ac1","download_url":"${download(id, 'gd77-05-08eaton-d1t01.ogg')}"},{"name":"gd77-05-08eaton-d1t01.png","format":"PNG","size":"9430","md5":"d105252abdee7b86d91d5d55631c8811","download_url":"${download(id, 'gd77-05-08eaton-d1t01.png')}"}]}`,
+      `{"identifier":"${id}","title":"Grateful Dead Live at Barton Hall, Cornell University on 1977-05-08","mediatype":"etree","file_count":3,"files":[{"name":"gd77-05-08eaton-d1t01.mp3","title":"Minglewood Blues","track":"1","length":"06:21","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"VBR MP3","size":"8838656","md5":"96d1fc48cae5e3bdd62c383d5b458a43","download_url":"${download(id, 'gd77-05-08eaton-d1t01.mp3')}"},{"name":"gd77-05-08eaton-d1t01.ogg","length":"381.1","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"Ogg Vorbis","size":"4267995","md5":"a0de3951d73f67c0e3fb6d7384592ac1","download_url":"${download(id, 'gd77-05-08eaton-d1t01.ogg')}"},{"name":"gd77-05-08eaton-d1t01.png","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"PNG","size":"9430","md5":"d105252abdee7b86d91d5d55631c8811","download_url":"${download(id, 'gd77-05-08eaton-d1t01.png')}"}]}`,
     );
     expect(contentText(result)).toBe(
-      `# Grateful Dead Live at Barton Hall, Cornell University on 1977-05-08\n**Identifier:** ${id}\n**Media Type:** etree\n\n**Files (3):**\n- **gd77-05-08eaton-d1t01.mp3** (VBR MP3, 8838656 bytes, md5:96d1fc48cae5e3bdd62c383d5b458a43): ${link(id, 'gd77-05-08eaton-d1t01.mp3')}\n  - **Title:** Minglewood Blues\n  - **Track:** 1\n  - **Length:** 06:21\n- **gd77-05-08eaton-d1t01.ogg** (Ogg Vorbis, 4267995 bytes, md5:a0de3951d73f67c0e3fb6d7384592ac1): ${link(id, 'gd77-05-08eaton-d1t01.ogg')}\n  - **Length:** 381.1\n- **gd77-05-08eaton-d1t01.png** (PNG, 9430 bytes, md5:d105252abdee7b86d91d5d55631c8811): ${link(id, 'gd77-05-08eaton-d1t01.png')}`,
+      `# Grateful Dead Live at Barton Hall, Cornell University on 1977-05-08\n**Identifier:** ${id}\n**Media Type:** etree\n\n**Files (3):**\n- **gd77-05-08eaton-d1t01.mp3** (VBR MP3, 8838656 bytes, md5:96d1fc48cae5e3bdd62c383d5b458a43): ${link(id, 'gd77-05-08eaton-d1t01.mp3')}\n  - **Title:** Minglewood Blues\n  - **Track:** 1\n  - **Length:** 06:21\n  - **Source:** derivative\n  - **Original:** gd77-05-08eaton-d1t01.shn\n- **gd77-05-08eaton-d1t01.ogg** (Ogg Vorbis, 4267995 bytes, md5:a0de3951d73f67c0e3fb6d7384592ac1): ${link(id, 'gd77-05-08eaton-d1t01.ogg')}\n  - **Length:** 381.1\n  - **Source:** derivative\n  - **Original:** gd77-05-08eaton-d1t01.shn\n- **gd77-05-08eaton-d1t01.png** (PNG, 9430 bytes, md5:d105252abdee7b86d91d5d55631c8811): ${link(id, 'gd77-05-08eaton-d1t01.png')}\n  - **Source:** derivative\n  - **Original:** gd77-05-08eaton-d1t01.shn`,
     );
   });
 

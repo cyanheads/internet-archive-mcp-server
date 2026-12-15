@@ -19,6 +19,8 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "MCP_AUTH_MODE": "none",
+        "IA_CLAMP_LIMITS": "${user_config.IA_CLAMP_LIMITS}",
+        "IA_ALLOW_OMITTED_TIMESTAMP": "${user_config.IA_ALLOW_OMITTED_TIMESTAMP}",
         "NODE_ENV": "production"
       }
     }
@@ -28,5 +30,18 @@
   },
   "tools_generated": true,
   "prompts_generated": true,
-  "user_config": {}
+  "user_config": {
+    "IA_CLAMP_LIMITS": {
+      "type": "boolean",
+      "title": "Clamp page sizes",
+      "description": "Serve larger page sizes at the tool's cap. Turn off to reject them.",
+      "default": true
+    },
+    "IA_ALLOW_OMITTED_TIMESTAMP": {
+      "type": "boolean",
+      "title": "Allow omitted snapshot timestamps",
+      "description": "Use the capture URL's timestamp or the latest capture when timestamp is omitted.",
+      "default": true
+    }
+  }
 }
