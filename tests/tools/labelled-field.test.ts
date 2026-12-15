@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import { pushItemHeading, pushLabelledField } from '@/mcp-server/tools/labelled-field.js';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 /** The lines `pushLabelledField` appends to an empty array. */
 const labelledField = (label: string, value: string | string[], note?: string): string[] => {
@@ -155,12 +156,14 @@ describe('a field of 150,000 values through format()', () => {
   const items = (text: string) => text.split('\n').filter((line) => line.startsWith('- v')).length;
 
   it('renders every value of an ia_get_item field as its own item', () => {
-    const [block] = iaGetItem.format!({
-      identifier: 'x',
-      subject: values,
-      file_count: 0,
-      files: [],
-    }) as [{ text: string }];
+    const block = firstTextBlock(
+      iaGetItem.format!({
+        identifier: 'x',
+        subject: values,
+        file_count: 0,
+        files: [],
+      }),
+    );
     expect(block.text.startsWith('# x\n**Identifier:** x\n**Subjects:**\n\n- v0\n- v1\n')).toBe(
       true,
     );
@@ -169,12 +172,14 @@ describe('a field of 150,000 values through format()', () => {
   });
 
   it('renders every value of an ia_search_items field as its own item', () => {
-    const [block] = iaSearchItems.format!({
-      items: [{ identifier: 'x', collection: values }],
-      total_found: 1,
-      page: 1,
-      rows: 50,
-    }) as [{ text: string }];
+    const block = firstTextBlock(
+      iaSearchItems.format!({
+        items: [{ identifier: 'x', collection: values }],
+        total_found: 1,
+        page: 1,
+        rows: 50,
+      }),
+    );
     expect(
       block.text.startsWith(
         '**1 total results** — Page 1 (1 shown, 50 per page)\n\n## x\n**Identifier:** x\n**Collection:**\n\n- v0\n- v1\n',

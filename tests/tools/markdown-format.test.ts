@@ -8,6 +8,7 @@ import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 describe('upstream Markdown syntax', () => {
   it('escapes document and snapshot text without altering the structured value', () => {
@@ -102,7 +103,7 @@ describe('upstream Markdown syntax', () => {
       file_count: 0,
       files: [],
     };
-    const [block] = iaGetItem.format!(item) as [{ text: string }];
+    const block = firstTextBlock(iaGetItem.format!(item));
     expect(block.text).toBe(
       '# a\n**Title:**\n\n- \\*one\\*\n- \\[two\\](x)\n\n**Identifier:** a\n**Publisher:** \\<i>Press\\</i>\n**Volume:** \\*2\\*\n\n**Description:**\n\n- \\# heading\n- \\- item\n\n**Files (0):**',
     );
@@ -117,7 +118,7 @@ describe('upstream Markdown syntax', () => {
       file_count: 0,
       files: [],
     };
-    const [block] = iaGetItem.format!(item) as [{ text: string }];
+    const block = firstTextBlock(iaGetItem.format!(item));
     expect(block.text).toBe(
       '# a\n**Identifier:** a\n**License:**\n\n- [https://example.org/\\*a\\*](<https://example.org/*a*>)\n- CC0 <1.0>\n\n**Rights:**\n\n- \\<b>one\\</b>\n- \\[two\\](x)\n\n**Files (0):**',
     );
@@ -132,9 +133,9 @@ describe('upstream Markdown syntax', () => {
       length: '| 06:21 |',
       download_url: 'https://archive.org/download/a/a_b.mp3',
     };
-    const [block] = iaGetItem.format!({ identifier: 'a', file_count: 1, files: [file] }) as [
-      { text: string },
-    ];
+    const block = firstTextBlock(
+      iaGetItem.format!({ identifier: 'a', file_count: 1, files: [file] }),
+    );
     expect(block.text).toContain(
       '\n- **a_b.mp3**: [https://archive.org/download/a/a_b.mp3](<https://archive.org/download/a/a_b.mp3>)\n  - **Title:** \\*Live\\* \\[set\\](x) \\<i>1\\</i>\\\n\\> quote\\\n1\\. not a list\n  - **Track:** \\`1\\`\n  - **Length:** \\| 06:21 \\|',
     );

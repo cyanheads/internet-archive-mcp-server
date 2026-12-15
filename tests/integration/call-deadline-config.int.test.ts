@@ -17,6 +17,7 @@ import {
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
 
 const config = vi.hoisted(() => ({ requestTimeoutMs: 30_000 }));
 vi.mock('@/config/server-config.js', async (importOriginal) => {
@@ -68,25 +69,6 @@ const hang: FetchMockResponder = (request) =>
   new Promise((_, reject) => {
     request.signal.addEventListener('abort', () => reject(request.signal.reason));
   });
-
-/** Answers as `respond` would after `ms`, unless the request's signal aborts first. */
-const answerAfter =
-  (ms: number, respond: FetchMockResponder): FetchMockResponder =>
-  (request, ...rest) =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(respond(request, ...rest)), ms);
-      request.signal.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(request.signal.reason);
-      });
-    });
-
-/** Answers each request with the next responder, repeating the last. */
-const inSequence = (...sequence: FetchMockResponder[]): FetchMockResponder => {
-  let n = 0;
-  return (request, ...rest) =>
-    (sequence[Math.min(n++, sequence.length - 1)] as FetchMockResponder)(request, ...rest);
-};
 
 const errorOf = (result: ToolResult) =>
   (

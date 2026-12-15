@@ -28,6 +28,7 @@
 /wrangler.toml
 /biome.json
 /tsconfig*.json
+/.tsbuildinfo*
 /vitest.config.ts
 /.vitest/
 /node_modules/.vitest-cache/
