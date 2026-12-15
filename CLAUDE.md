@@ -2,9 +2,9 @@
 
 **Server:** internet-archive-mcp-server
 **Version:** 0.6.5
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -236,37 +236,46 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                              # createApp() entry point
   config/
-    server-config.ts                    # IA_USER_AGENT, IA_REQUEST_TIMEOUT_MS, IA_MAX_SNAPSHOT_CHARS
+    server-config.ts                    # IA_USER_AGENT, IA_REQUEST_TIMEOUT_MS, IA_MAX_SNAPSHOT_CHARS, IA_CLAMP_LIMITS, IA_ALLOW_OMITTED_TIMESTAMP
   services/
     upstream-errors.ts                  # Shared transport/429 classification + retry predicate
     call-deadline.ts                    # One deadline per tool/resource call: 55 s, or IA_REQUEST_TIMEOUT_MS when longer
     html-text.ts                        # HTML → plain text (markup scan + line builder + reference decode) and a page's anchors with its first <base href>; archived pages and item descriptions
     html-entities.ts                    # Named character reference table
     string-or-list.ts                   # The string-or-list rule for Archive record fields (item metadata, search rows)
-    phrase-matcher.ts                   # The find phrase matcher (simple case folding, White_Space runs): streaming over a download for ia_get_text, local over a capture's text for ia_get_snapshot
+    phrase-matcher.ts                   # Streaming literal find for item text and Wayback replay
+    scan-storage.ts                     # Private temporary SQLite storage for large scans
     wayback/
       wayback-service.ts                # WaybackService — Availability API + CDX API
+      cdx-page.ts                       # CDX header, capture identity and continuation parsing
+      read-replay.ts                    # Replay stream decoding, cancellation and deadline
+      replay-page.ts                    # Page selection, phrase search and link collection
       wayback-timestamp.ts              # Timestamp forms (1–14 digits, ISO 8601) → Wayback digits
       wayback-capture-url.ts            # Wayback capture URL → original URL + timestamp (url in both Wayback tools, the service's redirect walk); an href on a replayed page → the URL it names (ia_get_snapshot links); WAYBACK_HOSTS
       html-charset.ts                   # Archived-page charset detection + decoding
       types.ts                          # Wayback domain types
     archive-search/
       archive-search-service.ts         # ArchiveSearchService — Solr Advanced Search
+      ignored-search-term.ts            # Recognize punctuation-only terms Advanced Search ignores
       language-spellings.ts             # Every spelling the Archive records a language under (ISO 639, MARC)
       types.ts                          # Search domain types
     archive-metadata/
       archive-metadata-service.ts       # ArchiveMetadataService — Metadata API + downloads
+      book-reader.ts                    # OCR volume selection and leaf-to-page mapping
+      manifest.ts                       # Shared file entries and completeness checks
       item-reference.ts                 # Identifier or archive.org item URL → item identifier + file
       read-text-page.ts                 # UTF-16 pages with UTF-8 byte checkpoints, at an offset or at a phrase's first match
       types.ts                          # Metadata domain types
   mcp-server/
     tools/labelled-field.ts             # Labelled string-or-list fields (optional per-value renderer) and the item heading, shared by ia_get_item and ia_search_items
+    tools/page-size.ts                  # Page size clamping and notices
     tools/definitions/
       ia-find-snapshots.tool.ts         # ia_find_snapshots
       ia-get-snapshot.tool.ts           # ia_get_snapshot
       ia-search-items.tool.ts           # ia_search_items
       ia-get-item.tool.ts               # ia_get_item
       ia-get-text.tool.ts               # ia_get_text
+      ia-search-inside.tool.ts          # ia_search_inside
     resources/definitions/
       ia-item.resource.ts               # ia://item/{identifier}
     prompts/definitions/

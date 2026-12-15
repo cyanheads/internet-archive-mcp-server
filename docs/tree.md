@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-11-30 05:23:34
+Generated on: 2026-12-15 06:05:57
 
 ```text
 internet-archive-mcp-server/
@@ -161,21 +161,29 @@ internet-archive-mcp-server/
 │   │       │   ├── ia-get-item.tool.ts
 │   │       │   ├── ia-get-snapshot.tool.ts
 │   │       │   ├── ia-get-text.tool.ts
+│   │       │   ├── ia-search-inside.tool.ts
 │   │       │   ├── ia-search-items.tool.ts
 │   │       │   └── index.ts
-│   │       └── labelled-field.ts
+│   │       ├── labelled-field.ts
+│   │       └── page-size.ts
 │   ├── services/
 │   │   ├── archive-metadata/
 │   │   │   ├── archive-metadata-service.ts
+│   │   │   ├── book-reader.ts
 │   │   │   ├── item-reference.ts
+│   │   │   ├── manifest.ts
 │   │   │   ├── read-text-page.ts
 │   │   │   └── types.ts
 │   │   ├── archive-search/
 │   │   │   ├── archive-search-service.ts
+│   │   │   ├── ignored-search-term.ts
 │   │   │   ├── language-spellings.ts
 │   │   │   └── types.ts
 │   │   ├── wayback/
+│   │   │   ├── cdx-page.ts
 │   │   │   ├── html-charset.ts
+│   │   │   ├── read-replay.ts
+│   │   │   ├── replay-page.ts
 │   │   │   ├── types.ts
 │   │   │   ├── wayback-capture-url.ts
 │   │   │   ├── wayback-service.ts
@@ -184,6 +192,7 @@ internet-archive-mcp-server/
 │   │   ├── html-entities.ts
 │   │   ├── html-text.ts
 │   │   ├── phrase-matcher.ts
+│   │   ├── scan-storage.ts
 │   │   ├── string-or-list.ts
 │   │   └── upstream-errors.ts
 │   └── index.ts
@@ -193,11 +202,14 @@ internet-archive-mcp-server/
 │   ├── fuzz/
 │   │   └── ia-get-item.fuzz.test.ts
 │   ├── helpers/
-│   │   └── cpu-time.ts
+│   │   ├── cpu-time.ts
+│   │   ├── fetch-responders.ts
+│   │   └── first-text-block.ts
 │   ├── integration/
 │   │   ├── archive-metadata-failures.int.test.ts
 │   │   ├── call-deadline-config.int.test.ts
 │   │   ├── ia-get-item-contract.int.test.ts
+│   │   ├── ia-search-inside-contract.int.test.ts
 │   │   ├── ia-search-items-contract.int.test.ts
 │   │   └── wayback-contract.int.test.ts
 │   ├── prompts/
@@ -225,6 +237,7 @@ internet-archive-mcp-server/
 │       ├── ia-get-item.tool.test.ts
 │       ├── ia-get-snapshot.tool.test.ts
 │       ├── ia-get-text.tool.test.ts
+│       ├── ia-search-inside.tool.test.ts
 │       ├── ia-search-items.tool.test.ts
 │       ├── labelled-field.test.ts
 │       └── markdown-format.test.ts
@@ -251,6 +264,7 @@ internet-archive-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
