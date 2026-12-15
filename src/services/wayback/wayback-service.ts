@@ -3,6 +3,7 @@
  * @module services/wayback/wayback-service
  */
 
+import { isDeepStrictEqual } from 'node:util';
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
@@ -17,12 +18,6 @@ import { fetchWithTimeout, isRecord, withRetry } from '@cyanheads/mcp-ts-core/ut
 import { getUserAgent } from '@/config/server-config.js';
 import type { CallDeadline } from '../call-deadline.js';
 import {
-  type AnchoredText,
-  htmlToText,
-  htmlToTextAndAnchors,
-  type PageAnchor,
-} from '../html-text.js';
-import {
   bodyReadError,
   isHtmlPage,
   isRetriedFailure,
@@ -32,17 +27,17 @@ import {
   unansweredRequestError,
   waitPhrase,
 } from '../upstream-errors.js';
-import { decodeHtml, decodeText } from './html-charset.js';
+import { CdxRecord, readCdxPage } from './cdx-page.js';
+import { type ReplayOptions, readReplay } from './read-replay.js';
+import type { ReplayResult } from './replay-page.js';
 import type {
   ArchivedRedirect,
   CdxHistoryResult,
-  CdxRecord,
   ClosestSnapshot,
-  PageLink,
   RedirectDeadEnd,
   SnapshotContent,
 } from './types.js';
-import { captureOf, hrefTarget, WAYBACK_HOSTS } from './wayback-capture-url.js';
+import { captureOf, WAYBACK_HOSTS } from './wayback-capture-url.js';
 
 /** Parameters for fetching CDX capture history. */
 export interface FetchHistoryParams {
@@ -171,7 +166,7 @@ function cdxMimetypeFilter(mimetype: string): string {
  * returned (`resumedDigestRows`).
  */
 const DigestResume = z.object({
-  digest: z.string(),
+  digest: z.string().optional(),
   returned: z.number().int().min(0),
 });
 type DigestResume = z.infer<typeof DigestResume>;
@@ -190,14 +185,15 @@ type HistoryQuery = z.infer<typeof HistoryQuery>;
 /**
  * A server history cursor: the query it continues and where it resumes. An exact URL resumes at
  * the unreturned lookahead row's timestamp, inclusively, and only its `digest` cursor carries
- * `digestResume`; a wildcard url resumes at the key CDX closed its page with. A cursor written
- * before `mimetypeFilter`, `digestResume`, or the wildcard form existed still parses.
+ * `digestResume`. Wildcard pages carry the lookahead itself and, if present, the CDX key
+ * following it. Key-only cursors also cover older versions and short CDX pages.
  */
 const HistoryCursor = z.union([
   HistoryQuery.extend({
     nextTimestamp: z.string().regex(/^\d{14}$/),
     digestResume: DigestResume.optional(),
   }),
+  HistoryQuery.extend({ carried: CdxRecord, cdxResumeKey: z.string().min(1).optional() }),
   HistoryQuery.extend({ cdxResumeKey: z.string().min(1) }),
 ]);
 type HistoryCursor = z.infer<typeof HistoryCursor>;
@@ -287,10 +283,14 @@ async function storeHistoryCursor(
  * continuation can omit.
  */
 function storageFallbackNotice(query: HistoryQuery, omission: string): string {
-  const fields = BOUND_FIELDS.flatMap(([field, input]) =>
+  return `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and ${historyFields(query)}. ${omission}`;
+}
+
+/** Bound fields needed to repeat the query when a server cursor cannot be issued. */
+function historyFields(query: HistoryQuery): string {
+  return BOUND_FIELDS.flatMap(([field, input]) =>
     field === 'url' || query[field] === undefined ? [] : [`${input} "${query[field]}"`],
-  );
-  return `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and ${fields.join(', ')}. ${omission}`;
+  ).join(', ');
 }
 
 /**
@@ -406,14 +406,6 @@ function near(timestamp: string | undefined): string {
   return timestamp === undefined ? '' : ` near ${timestamp}`;
 }
 
-/**
- * Bytes of a replay body read before the rest is abandoned. Measured on 2024 captures of
- * large pages, the heaviest (a 3.0 MB edition.cnn.com front page) yields all of its text
- * within its first 1.3 MB, and Wikipedia articles reach 50,000 characters of text within
- * 440 KB; 4 MiB leaves about three times that headroom.
- */
-export const REPLAY_BYTE_CEILING = 4 * 1024 * 1024;
-
 export class WaybackService {
   private readonly headers: Record<string, string>;
 
@@ -486,8 +478,8 @@ export class WaybackService {
    * cursor binds the query: `resume_key` alone continues it. A resume key the server did not
    * issue, or a context with no store, pages by CDX's key with the parameters as sent. Paging by
    * CDX's key carries a notice of what that can omit whenever a key is returned or consumed.
-   * When a cursor cannot be stored, the page returns CDX's key with a notice naming the fields
-   * to send beside it.
+   * When a cursor cannot be stored, keep the verified page and name the fields to repeat.
+   * Only return a CDX key when it continues those same rows.
    */
   async fetchHistory(
     params: FetchHistoryParams,
@@ -501,12 +493,12 @@ export class WaybackService {
     const serverCursor = token?.startsWith(HISTORY_CURSOR_PREFIX);
     if (token && serverCursor) {
       const stored = await readHistoryCursor(token, params, ctx);
-      if ('cdxResumeKey' in stored) {
-        const { cdxResumeKey, ...bound } = stored;
+      if (!('nextTimestamp' in stored)) {
         return this.wildcardHistory(
-          { ...bound, limit: params.limit, resumeKey: cdxResumeKey },
+          { ...stored, limit: params.limit, resumeKey: stored.cdxResumeKey },
           ctx,
           deadline,
+          'carried' in stored ? stored.carried : undefined,
         );
       }
       originalBounds = stored.from;
@@ -519,6 +511,12 @@ export class WaybackService {
     if ((token && !serverCursor) || !ctx.state) {
       const result = await this.historyPage(query, ctx, deadline);
       const notice = exact ? LEGACY_HISTORY_NOTICE : WILDCARD_HISTORY_NOTICE;
+      if (!ctx.state && result.resumeKey) {
+        return {
+          ...result,
+          notice: storageFallbackNotice(historyQuery(query, query.from), notice),
+        };
+      }
       return { ...result, ...((token || result.resumeKey) && { notice }) };
     }
     if (!exact) return this.wildcardHistory(query, ctx, deadline);
@@ -533,7 +531,7 @@ export class WaybackService {
       return {
         ...page,
         records,
-        ...(page.resumeKey ? { notice: LEGACY_HISTORY_NOTICE } : { complete: true }),
+        ...(page.resumeKey && { notice: LEGACY_HISTORY_NOTICE }),
       };
     const returned = records.slice(0, limit);
     // Preserve original bounds in the cursor, separately from the inclusive seek bound.
@@ -558,33 +556,99 @@ export class WaybackService {
     if (key) return { records: returned, resumeKey: key };
     // Re-query at the original limit, plus the rows a resumed digest page dropped ahead of it,
     // so CDX's key loses no extra row.
-    const raw = await this.historyPage({ ...query, limit: limit + dropped }, ctx, deadline);
-    return {
-      ...raw,
-      records: raw.records.slice(dropped),
-      notice: storageFallbackNotice(bound, LEGACY_HISTORY_NOTICE),
-    };
+    return this.recoverHistoryKey(
+      query,
+      bound,
+      returned,
+      page.records.slice(0, limit + dropped),
+      ctx,
+      deadline,
+    );
   }
 
   /**
-   * One page of a wildcard url, paged by CDX's own key: the key CDX closes the page with is
-   * stored beside the query in a server cursor, so `resume_key` alone continues the same listing.
-   * When the cursor cannot be stored, CDX's key is returned as is, with a notice naming the
-   * fields to send beside it.
+   * Wildcard pages sort by URL before time. Save the extra row itself, since seeking by its
+   * timestamp could skip a later URL with an earlier capture. The raw key follows that row.
    */
   private async wildcardHistory(
     query: FetchHistoryParams,
     ctx: Context,
     deadline: CallDeadline,
+    carried?: CdxRecord,
   ): Promise<CdxHistoryResult> {
-    const page = await this.historyPage(query, ctx, deadline);
-    if (!page.resumeKey)
-      return query.resumeKey ? { ...page, notice: WILDCARD_HISTORY_NOTICE } : page;
+    const prefix = carried ? [carried] : [];
+    if (carried && !query.resumeKey) return { records: prefix, notice: WILDCARD_HISTORY_NOTICE };
+
+    const slots = (query.limit ?? 100) - prefix.length;
+    const page = await this.historyPage({ ...query, limit: slots + 1 }, ctx, deadline);
+    const extra = page.records[slots];
+    const records = prefix.concat(page.records.slice(0, slots));
     const bound = historyQuery(query, query.from);
-    const key = await storeHistoryCursor({ ...bound, cdxResumeKey: page.resumeKey }, ctx);
-    return key
-      ? { ...page, resumeKey: key, notice: WILDCARD_HISTORY_NOTICE }
-      : { ...page, notice: storageFallbackNotice(bound, WILDCARD_HISTORY_NOTICE) };
+    let cursor: HistoryCursor;
+    if (extra) cursor = { ...bound, carried: extra, cdxResumeKey: page.resumeKey };
+    else if (page.resumeKey) cursor = { ...bound, cdxResumeKey: page.resumeKey };
+    else return { records, ...(query.resumeKey && { notice: WILDCARD_HISTORY_NOTICE }) };
+    const key = await storeHistoryCursor(cursor, ctx);
+    if (key) return { records, resumeKey: key, notice: WILDCARD_HISTORY_NOTICE };
+
+    // The key past an unstored lookahead skips that row. At zero slots the incoming key already
+    // points to it. Otherwise request exactly the visible rows under the same call deadline.
+    const resumeKey = !extra ? page.resumeKey : slots === 0 ? query.resumeKey : undefined;
+    if (resumeKey) {
+      return { records, resumeKey, notice: storageFallbackNotice(bound, WILDCARD_HISTORY_NOTICE) };
+    }
+    return this.recoverHistoryKey(
+      query,
+      bound,
+      records,
+      page.records.slice(0, slots),
+      ctx,
+      deadline,
+    );
+  }
+
+  /**
+   * A re-query can recover a key, never replace a verified page. Its CDX prefix includes
+   * any rows dropped for digest collapse and excludes a row carried by a wildcard cursor.
+   */
+  private async recoverHistoryKey(
+    query: FetchHistoryParams,
+    bound: HistoryQuery,
+    records: CdxRecord[],
+    expected: CdxRecord[],
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<CdxHistoryResult> {
+    const wildcard = cdxMatchType(query.url) !== 'exact';
+    let failure = 'CDX did not return a matching key.';
+    try {
+      const raw = await this.historyPage({ ...query, limit: expected.length }, ctx, deadline);
+      if (raw.resumeKey && isDeepStrictEqual(raw.records, expected)) {
+        return {
+          records,
+          resumeKey: raw.resumeKey,
+          notice: storageFallbackNotice(
+            bound,
+            wildcard ? WILDCARD_HISTORY_NOTICE : LEGACY_HISTORY_NOTICE,
+          ),
+        };
+      }
+    } catch (error) {
+      ctx.signal.throwIfAborted();
+      if (
+        !(error instanceof McpError) ||
+        (error.data?.reason !== 'cdx_unavailable' && error.data?.reason !== 'no_snapshot_available')
+      )
+        throw error;
+      failure = deadline.isExpiry(error.cause)
+        ? `The key request ran out of time at the ${deadline.budgetSeconds} s call deadline.`
+        : 'The CDX key request failed.';
+    }
+    const warning = wildcard && query.resumeKey ? ` ${WILDCARD_HISTORY_NOTICE}` : '';
+    return {
+      records,
+      notice: `CDX listed another capture, but cursor storage is unavailable and this page has no continuation. ${failure} Restart later with the same url and ${historyFields(bound)}.${warning}`,
+    };
   }
 
   /** One CDX page, retaining the raw trailer for legacy paging and storage fallback. */
@@ -593,7 +657,7 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
   ): Promise<CdxHistoryResult> {
-    return this.retry(CDX_API, ctx, deadline, async (limits) => {
+    return this.retry(CDX_API, ctx, deadline, (limits) => {
       const qp = new URLSearchParams({
         url: params.url,
         output: 'json',
@@ -609,43 +673,7 @@ export class WaybackService {
       if (params.mimetypeFilter) qp.append('filter', cdxMimetypeFilter(params.mimetypeFilter));
       if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
 
-      // First row is the header: ["timestamp","statuscode","mimetype","original","digest","length"]
-      const [header, ...body] = await this.queryCdx(qp, ctx, limits);
-      if (!header) {
-        return { records: [] };
-      }
-      const colIndex = (col: string) => header.indexOf(col);
-
-      /**
-       * Detect the trailing resume-key rows. Under `showResumeKey=true` CDX closes
-       * the body with a blank separator row followed by a single-cell row holding
-       * the key. The separator arrives as `[]`; accept any all-empty row so the
-       * documented `[""]` spelling is handled too. Missing the trailer would emit
-       * both rows as captures and drop the key.
-       */
-      let resumeKey: string | undefined;
-      let dataRows = body;
-
-      if (dataRows.length >= 2) {
-        const secondLast = dataRows[dataRows.length - 2];
-        const last = dataRows[dataRows.length - 1];
-        const key = last?.length === 1 ? last[0] : undefined;
-        if (secondLast?.every((cell) => cell === '') && key) {
-          resumeKey = key;
-          dataRows = dataRows.slice(0, -2);
-        }
-      }
-
-      const records: CdxRecord[] = dataRows.map((r) => ({
-        timestamp: r[colIndex('timestamp')] ?? '',
-        statuscode: r[colIndex('statuscode')] ?? '',
-        mimetype: r[colIndex('mimetype')] ?? '',
-        original: r[colIndex('original')] ?? '',
-        digest: r[colIndex('digest')] ?? '',
-        ...(r[colIndex('length')] ? { length: r[colIndex('length')] } : {}),
-      }));
-
-      return { records, ...(resumeKey ? { resumeKey } : {}) };
+      return this.queryCdx(qp, ctx, limits);
     });
   }
 
@@ -663,12 +691,10 @@ export class WaybackService {
    * it, and is read as stored from the capture's `id_` form in a second request with the
    * same retries, within what remains of the call's `deadline`. A body of any other type is
    * cancelled unread and throws `NotFound` with `mediaType`, `replayUrl`, and the archived
-   * `redirects` passed, when there were any. The body read is streamed up to
-   * `REPLAY_BYTE_CEILING` bytes — a longer body is cut there, the upstream read cancelled, and
-   * `truncatedAtBytes` set — then decoded with the charset the response declares, or the one
-   * Wayback guessed for the capture.
+   * `redirects` passed, when there were any. The opening 4 MiB determine the charset.
+   * A page or phrase beyond them extends the scan until lookahead or EOF.
    *
-   * With `options.links`, `links` lists an HTML page's links, read by `pageLinks` from the
+   * With `options.links`, `links` lists an HTML page's links, read from the
    * same bytes, and so the same scan, as its text; a capture read as another text type has
    * none, `[]`. Without it no link is read and `links` is absent.
    *
@@ -679,7 +705,7 @@ export class WaybackService {
    * empty text, and `redirectTarget` from its `Location` (`locationTarget`), with no further
    * request and no `redirects`. Another text type is read from that one response, with no
    * second request. An HTML page also gets `redirectTarget` from its meta refresh
-   * (`refreshTarget`). The `id_` response carries no guessed charset, so an HTML or text body
+   * as written. The `id_` response carries no guessed charset, so an HTML or text body
    * that declares none is decoded as UTF-8 when it is valid, else as windows-1252.
    * `replayUrl` is the `id_` URL. Without the option no `redirectTarget` is read.
    *
@@ -694,13 +720,13 @@ export class WaybackService {
    * wait), which `ia_get_snapshot` remaps onto its declared `content_fetch_failed`; so is the
    * call's `deadline` running out, mid-request, mid-backoff, or before a request, its message
    * naming the deadline. A 404 and a caller cancellation propagate as the fetch threw them.
-   * No error carries the replay's body. The text is returned whole; `ia_get_snapshot` pages it.
+   * No error carries the replay's body.
    */
   async fetchContent(
     snapshotUrl: string,
     ctx: Context,
     deadline: CallDeadline,
-    options: { asArchived?: boolean; links?: boolean } = {},
+    options: ReplayOptions = {},
   ): Promise<SnapshotContent> {
     const { asArchived = false, links = false } = options;
     const start = asArchived ? rawReplayUrl(snapshotUrl) : snapshotUrl;
@@ -708,9 +734,8 @@ export class WaybackService {
       const replay = await this.followReplay(start, ctx, deadline, limits, asArchived);
       if (!('response' in replay)) {
         const { replayUrl, status, target } = replay;
-        const body: ReplayBody = {
+        const body: ReplayResult = {
           text: '',
-          truncated: false,
           ...(target !== undefined && { redirectTarget: target }),
         };
         return { replayUrl, status: String(status), redirects: [], body };
@@ -720,13 +745,19 @@ export class WaybackService {
       const capture = { replayUrl, status: String(response.status), guessedCharset, redirects };
       const mediaType = mediaTypeOf(response.headers.get('content-type'));
       const kind = bodyKind(mediaType);
-      if (kind === 'html') {
-        const page = links || asArchived ? { replayUrl, links, refresh: asArchived } : undefined;
-        return { ...capture, body: await readBody(response, 'html', guessedCharset, page) };
-      }
-      // An `id_` response already holds the body as stored.
-      if (kind === 'text' && asArchived) {
-        return { ...capture, body: await readBody(response, 'text', guessedCharset) };
+      if (kind === 'html' || (kind === 'text' && asArchived)) {
+        return {
+          ...capture,
+          body: await readReplay(
+            response,
+            kind === 'html',
+            replayUrl,
+            guessedCharset,
+            options,
+            deadline,
+            ctx.signal,
+          ),
+        };
       }
       await response.body?.cancel();
       if (kind === 'other') {
@@ -741,17 +772,15 @@ export class WaybackService {
     const body =
       'body' in served
         ? served.body
-        : await this.readRawText(served.replayUrl, served.guessedCharset, ctx, deadline);
+        : await this.readRawText(served.replayUrl, served.guessedCharset, ctx, deadline, options);
 
     return {
-      text: body.text,
+      ...body,
       replayUrl: served.replayUrl,
       timestamp: captureTimestamp(served.replayUrl),
       status: served.status,
       ...(served.redirects.length > 0 && { redirects: served.redirects }),
-      ...(body.truncated && { truncatedAtBytes: REPLAY_BYTE_CEILING }),
       ...(links && { links: body.links ?? [] }),
-      ...(body.redirectTarget !== undefined && { redirectTarget: body.redirectTarget }),
     };
   }
 
@@ -775,7 +804,8 @@ export class WaybackService {
     guessedCharset: string | null,
     ctx: Context,
     deadline: CallDeadline,
-  ): Promise<ReplayBody> {
+    options: ReplayOptions,
+  ): Promise<ReplayResult> {
     const rawUrl = rawReplayUrl(replayUrl);
     return this.retry(REPLAY, ctx, deadline, async (limits) => {
       const { response } = await this.followReplay(rawUrl, ctx, deadline, limits).catch(
@@ -796,7 +826,7 @@ export class WaybackService {
           );
         },
       );
-      return readBody(response, 'text', guessedCharset);
+      return readReplay(response, false, replayUrl, guessedCharset, options, deadline, ctx.signal);
     });
   }
 
@@ -915,19 +945,26 @@ export class WaybackService {
       ctx,
       { ...limits, target: url },
     );
-    const raw = (await readJson(response, AVAILABILITY_API, ctx)) as {
-      archived_snapshots?: {
-        closest?: { url?: string; timestamp?: string; status?: string; available?: boolean };
-      };
-      error?: unknown;
-    } | null;
-
-    // An empty archived_snapshots means no answer, and so does a URL off web.archive.org:
-    // the service fetches only Wayback replay URLs.
-    const closest = raw?.archived_snapshots?.closest;
-    const snapshotUrl = closest?.url ? waybackUrl(closest.url) : undefined;
-    if (snapshotUrl && closest?.timestamp) {
-      return { snapshotUrl, timestamp: closest.timestamp, status: closest.status ?? '200' };
+    const raw = await readJson(response, AVAILABILITY_API, ctx);
+    if (!isRecord(raw)) return;
+    const snapshots = raw.archived_snapshots;
+    const closest = isRecord(snapshots) ? snapshots.closest : undefined;
+    if (
+      isRecord(closest) &&
+      closest.available !== false &&
+      typeof closest.url === 'string' &&
+      typeof closest.timestamp === 'string' &&
+      /^\d{14}$/.test(closest.timestamp)
+    ) {
+      const snapshotUrl = waybackUrl(closest.url);
+      if (snapshotUrl && captureOf(snapshotUrl)?.digits === closest.timestamp) {
+        return {
+          snapshotUrl,
+          timestamp: closest.timestamp,
+          ...(typeof closest.status === 'string' &&
+            closest.status.trim() && { status: closest.status }),
+        };
+      }
     }
     /**
      * An HTTP 200 whose body carries an `error` — the API's own lookup timing out, as
@@ -1083,7 +1120,7 @@ export class WaybackService {
     timeoutMs: number,
     ctx: Context,
   ): Promise<ClosestSnapshot | undefined> {
-    const rows = await this.queryCdx(
+    const { records } = await this.queryCdx(
       new URLSearchParams({
         url,
         closest: timestamp ?? '',
@@ -1096,24 +1133,25 @@ export class WaybackService {
       { signal: ctx.signal, timeoutMs },
     );
 
-    const captures = rows.slice(1);
-    const [captureTs, original, status = '-'] =
-      captures.find((row) => row[2] === '200') ?? captures[0] ?? [];
-    if (!captureTs || !original) return;
-
-    return { snapshotUrl: this.buildReplayUrl(captureTs, original), timestamp: captureTs, status };
+    const capture = records.find((row) => row.statuscode === '200') ?? records[0];
+    if (!capture) return;
+    return {
+      snapshotUrl: this.buildReplayUrl(capture.timestamp, capture.original),
+      timestamp: capture.timestamp,
+      ...(capture.statuscode && { status: capture.statuscode }),
+    };
   }
 
   /**
    * Rows of a CDX JSON query, empty only when CDX listed none. Throws `cdx_unavailable` on a
    * 5xx, a 429, another 4xx, an HTML page, unparseable text, or JSON that is not a list of
-   * rows of strings, and `no_snapshot_available` on a `NOT_SERVED` status.
+   * rows of strings with usable capture identities, and `no_snapshot_available` on a `NOT_SERVED` status.
    */
   private async queryCdx(
     params: URLSearchParams,
     ctx: Context,
     limits: RequestLimits,
-  ): Promise<string[][]> {
+  ): Promise<CdxHistoryResult> {
     const response = await this.fetchUpstream(`${CDX_BASE}?${params}`, CDX_API, ctx, {
       ...limits,
       target: params.get('url') ?? '',
@@ -1131,7 +1169,14 @@ export class WaybackService {
         declaredReason(CDX_API, ctx),
       );
     }
-    return rows;
+    const page = readCdxPage(rows);
+    if (!page) {
+      throw serviceUnavailable(
+        `${CDX_API.name} returned an unreadable listing. Each capture needs a 14-digit timestamp and a nonblank original URL.`,
+        declaredReason(CDX_API, ctx),
+      );
+    }
+    return page;
   }
 
   /**
@@ -1287,40 +1332,6 @@ async function readJson(response: Response, api: UpstreamApi, ctx: Context): Pro
 /** `api`'s declared reason with the calling tool's recovery hint, as error `data` fields. */
 function declaredReason(api: UpstreamApi, ctx: Context): Record<string, unknown> {
   return api.reason ? { reason: api.reason, ...ctx.recoveryFor(api.reason) } : {};
-}
-
-/**
- * The first `ceiling` bytes of a response body, streamed. When the body runs past the
- * ceiling the read stops there and the upstream stream is cancelled rather than drained.
- */
-async function readCapped(
-  response: Response,
-  ceiling: number,
-): Promise<{ bytes: Uint8Array; truncated: boolean }> {
-  const reader = response.body?.getReader();
-  if (!reader) return { bytes: new Uint8Array(0), truncated: false };
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  while (size <= ceiling) {
-    const { done, value } = await reader.read();
-    if (done) return { bytes: concatBytes(chunks, size), truncated: false };
-    chunks.push(value);
-    size += value.byteLength;
-  }
-  await reader.cancel();
-  return { bytes: concatBytes(chunks, ceiling), truncated: true };
-}
-
-/** The first `length` bytes of `chunks` joined. */
-function concatBytes(chunks: readonly Uint8Array[], length: number): Uint8Array {
-  const bytes = new Uint8Array(length);
-  let at = 0;
-  for (const chunk of chunks) {
-    if (at >= length) break;
-    bytes.set(chunk.subarray(0, length - at), at);
-    at += chunk.byteLength;
-  }
-  return bytes;
 }
 
 /**
@@ -1514,92 +1525,6 @@ function bodyKind(mediaType: string | undefined): 'html' | 'text' | 'other' {
 }
 
 /**
- * The text of a replay body, whether the read stopped at `REPLAY_BYTE_CEILING`, an HTML
- * page's links when they were asked for, and where the capture redirects when an
- * as-archived read found it (`SnapshotContent.redirectTarget`).
- */
-interface ReplayBody {
-  links?: PageLink[];
-  redirectTarget?: string;
-  text: string;
-  truncated: boolean;
-}
-
-/** What an HTML read takes beside the text: the page's links, its meta refresh, and the replay URL it was served from. */
-interface PageReads {
-  links: boolean;
-  refresh: boolean;
-  replayUrl: string;
-}
-
-/**
- * A replay body streamed up to `REPLAY_BYTE_CEILING` and decoded with the charset its
- * response declares, else `guessedCharset`; an HTML body is then stripped to its text, and
- * given `page`, its links and the URL its meta refresh names are read with that text, as
- * `page` asks, against the page URL its replay URL names.
- */
-async function readBody(
-  response: Response,
-  kind: 'html' | 'text',
-  guessedCharset: string | null,
-  page?: PageReads,
-): Promise<ReplayBody> {
-  const { bytes, truncated } = await readCapped(response, REPLAY_BYTE_CEILING).catch(
-    (err: unknown) => {
-      throw bodyReadError(err, REPLAY.name);
-    },
-  );
-  const source = { contentType: response.headers.get('content-type'), guessedCharset, truncated };
-  if (kind === 'text') return { text: decodeText(bytes, source), truncated };
-  const html = decodeHtml(bytes, source);
-  if (page === undefined) return { text: htmlToText(html), truncated };
-  const scan = htmlToTextAndAnchors(html);
-  const { base, self } = pageBase(scan, page.replayUrl);
-  const redirectTarget = page.refresh ? refreshTarget(scan.refresh, base, self) : undefined;
-  return {
-    text: scan.text,
-    truncated,
-    ...(page.links && { links: pageLinks(scan.anchors, base, self) }),
-    ...(redirectTarget !== undefined && { redirectTarget }),
-  };
-}
-
-/**
- * A page served from `replayUrl`: its own URL, the original `replayUrl` names, without its
- * fragment (`self`), and the base its relative URLs resolve against — its first
- * `<base href>`, read by `hrefTarget` against that URL, or else that URL.
- */
-function pageBase(
-  { baseHref }: AnchoredText,
-  replayUrl: string,
-): { base: URL | undefined; self: string | undefined } {
-  const original = captureOf(replayUrl)?.original;
-  const page = original === undefined ? undefined : (URL.parse(original) ?? undefined);
-  return {
-    base: (baseHref !== undefined && hrefTarget(baseHref, page)) || page,
-    self: page && withoutFragment(page),
-  };
-}
-
-/**
- * The URL a page's meta refresh names (`AnchoredText.refresh`), read by `hrefTarget`
- * against the page's `base` as a link is, as an http(s) URL without its fragment; undefined
- * when it names none or another scheme, or names the page itself, `self`, which it only
- * reloads.
- */
-function refreshTarget(
-  refresh: string | undefined,
-  base: URL | undefined,
-  self: string | undefined,
-): string | undefined {
-  if (refresh === undefined) return;
-  const target = hrefTarget(refresh, base);
-  if (!target || !HTTP_PROTOCOLS.has(target.protocol)) return;
-  const url = withoutFragment(target);
-  return url === self ? undefined : url;
-}
-
-/**
  * Where an archived redirect's `Location` points, as an http(s) URL without its fragment;
  * undefined when it resolves to no such URL. A `Location` that resolves against `replayUrl`,
  * the URL that answered it, to a Wayback capture URL names the original inside it; any other
@@ -1616,32 +1541,6 @@ function locationTarget(location: string, replayUrl: string): string | undefined
       ? URL.parse(location, (page !== undefined && URL.parse(page)) || replayUrl)
       : URL.parse(original);
   return target && HTTP_PROTOCOLS.has(target.protocol) ? withoutFragment(target) : undefined;
-}
-
-/**
- * A page's links: each anchor's target read by `hrefTarget` against the page's `base`
- * (`pageBase`). A target is kept when it is http(s) and, its fragment dropped, is not the
- * page's own URL, `self`. Each target is listed once, at its first anchor, with the first
- * non-empty text among its anchors.
- */
-function pageLinks(
-  anchors: readonly PageAnchor[],
-  base: URL | undefined,
-  self: string | undefined,
-): PageLink[] {
-  const links = new Map<string, PageLink>();
-  for (const { href, offset, text } of anchors) {
-    const target = hrefTarget(href, base);
-    if (!target || !HTTP_PROTOCOLS.has(target.protocol)) continue;
-    const url = withoutFragment(target);
-    const listed = links.get(url);
-    if (listed) {
-      if (listed.text === '') listed.text = text;
-    } else if (url !== self) {
-      links.set(url, { offset, text, url });
-    }
-  }
-  return [...links.values()];
 }
 
 // --- Init/accessor pattern ---

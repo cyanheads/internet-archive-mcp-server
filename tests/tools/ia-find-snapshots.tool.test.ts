@@ -43,6 +43,33 @@ beforeEach(() => {
 
 describe('iaFindSnapshots', () => {
   describe('mode: closest', () => {
+    it.each(['from', 'to', 'status_filter', 'mimetype_filter', 'collapse', 'resume_key'] as const)(
+      'names %s alone when the other history fields are unset (#101)',
+      async (field) => {
+        mockService.findClosest.mockResolvedValue({
+          snapshotUrl: 'https://web.archive.org/web/20150601000000/https://example.com',
+          timestamp: '20150601000000',
+        });
+        const fields = {
+          from: 'nonsense',
+          to: 'nonsense',
+          status_filter: '404',
+          mimetype_filter: 'unk',
+          collapse: 'digest',
+          resume_key: 'private',
+        };
+        const result = await runToolContract(iaFindSnapshots, {
+          url: 'example.com',
+          mode: 'closest',
+          [field]: fields[field],
+        });
+        const notice = `Closest mode ignores ${field}. Use history mode to apply it.`;
+        expect(result.structuredContent).toMatchObject({ notice });
+        expect(contentText(result)).toContain(notice);
+        expect(mockService.fetchHistory).not.toHaveBeenCalled();
+      },
+    );
+
     it('returns a single snapshot for a valid closest lookup', async () => {
       mockService.findClosest.mockResolvedValue({
         snapshotUrl: 'https://web.archive.org/web/20200101120000/https://example.com',
@@ -59,11 +86,11 @@ describe('iaFindSnapshots', () => {
       const result = await iaFindSnapshots.handler(input, ctx);
 
       expect(result.snapshots).toHaveLength(1);
-      expect(result.snapshots[0].timestamp).toBe('20200101120000');
-      expect(result.snapshots[0].replay_url).toBe(
+      expect(result.snapshots[0]?.timestamp).toBe('20200101120000');
+      expect(result.snapshots[0]?.replay_url).toBe(
         'https://web.archive.org/web/20200101120000/https://example.com',
       );
-      expect(result.snapshots[0].statuscode).toBe('200');
+      expect(result.snapshots[0]?.statuscode).toBe('200');
       expect(result.resume_key).toBeUndefined();
     });
 
@@ -279,10 +306,10 @@ describe('iaFindSnapshots', () => {
       const result = await iaFindSnapshots.handler(input, ctx);
 
       expect(result.snapshots).toHaveLength(1);
-      expect(result.snapshots[0].timestamp).toBe('20200601120000');
-      expect(result.snapshots[0].replay_url).toContain('20200601120000');
-      expect(result.snapshots[0].statuscode).toBe('200');
-      expect(result.snapshots[0].mimetype).toBe('text/html');
+      expect(result.snapshots[0]?.timestamp).toBe('20200601120000');
+      expect(result.snapshots[0]?.replay_url).toContain('20200601120000');
+      expect(result.snapshots[0]?.statuscode).toBe('200');
+      expect(result.snapshots[0]?.mimetype).toBe('text/html');
       expect(result.resume_key).toBeUndefined();
     });
 
@@ -406,37 +433,37 @@ describe('iaFindSnapshots', () => {
         [
           'no from, to, or status_filter',
           { url: 'https://no-snapshots.example.com' },
-          { records: [], complete: true },
+          { records: [] },
           'The Wayback Machine lists no captures of this URL.',
         ],
         [
           'from, to, and status_filter',
           { url: 'iana.org/domains/reserved', from: '2015', to: '2015', status_filter: '301' },
-          { records: [], complete: true },
+          { records: [] },
           'No captures of this URL match from "2015", to "2015", status_filter "301"; widen from and to, or remove status_filter.',
         ],
         [
           'an ISO from alone, quoted as sent to CDX',
           { url: 'example.com', from: '2015-06-15' },
-          { records: [], complete: true },
+          { records: [] },
           'No captures of this URL match from "20150615"; widen from.',
         ],
         [
           'to alone',
           { url: 'example.com', to: '2015-06-15T12:34:56Z' },
-          { records: [], complete: true },
+          { records: [] },
           'No captures of this URL match to "20150615123456"; widen to.',
         ],
         [
           'status_filter alone',
           { url: 'example.com', status_filter: '404' },
-          { records: [], complete: true },
+          { records: [] },
           'No captures of this URL match status_filter "404"; remove status_filter.',
         ],
         [
           'a reversed range',
           { url: 'example.com', from: '20160101', to: '20150101' },
-          { records: [], complete: true },
+          { records: [] },
           'No captures of this URL match from "20160101", to "20150101"; from is after to, so swap them or correct one.',
         ],
         [
@@ -448,7 +475,7 @@ describe('iaFindSnapshots', () => {
             status_filter: '200',
             mimetype_filter: 'Text/HTML',
           },
-          { records: [], complete: true },
+          { records: [] },
           'No captures of this URL match from "2025", to "2020", status_filter "200", mimetype_filter "text/html"; from is after to, so swap them or correct one.',
         ],
         [
@@ -472,7 +499,7 @@ describe('iaFindSnapshots', () => {
         [
           'from and mimetype_filter',
           { url: 'example.com', from: '2015', mimetype_filter: 'unk' },
-          { records: [], complete: true },
+          { records: [] },
           'No captures of this URL match from "2015", mimetype_filter "unk"; widen from, or remove mimetype_filter.',
         ],
         [
@@ -496,13 +523,13 @@ describe('iaFindSnapshots', () => {
         [
           'a * inside the url, which CDX matches literally',
           { url: 'example.com/a*b' },
-          { records: [], complete: true },
+          { records: [] },
           'The Wayback Machine lists no captures of this URL.',
         ],
         [
           'a server cursor whose range emptied',
           { url: 'example.com', resume_key: 'ia-history-v1/key' },
-          { records: [], complete: true },
+          { records: [] },
           'No captures remain past this resume_key.',
         ],
         [
@@ -548,7 +575,7 @@ describe('iaFindSnapshots', () => {
         ])(
           'from %j, to %j (sent as %s, %s), inverted: %s',
           async (from, to, cdxFrom, cdxTo, inverted) => {
-            mockService.fetchHistory.mockResolvedValue({ records: [], complete: true });
+            mockService.fetchHistory.mockResolvedValue({ records: [] });
 
             const result = await runToolContract(iaFindSnapshots, {
               url: 'example.com',
@@ -1021,7 +1048,14 @@ describe('iaFindSnapshots', () => {
 
     it('history mode lists the original URL’s captures, reading neither the URL’s timestamp nor timestamp', async () => {
       mockService.fetchHistory.mockResolvedValue({
-        records: [{ timestamp: '20200601120000', statuscode: '200', original: '', digest: 'X' }],
+        records: [
+          {
+            timestamp: '20200601120000',
+            statuscode: '200',
+            original: 'http://example.com/other',
+            digest: 'X',
+          },
+        ],
       });
 
       const result = await runToolContract(iaFindSnapshots, {
@@ -1037,12 +1071,15 @@ describe('iaFindSnapshots', () => {
         CALL_DEADLINE,
       );
       expect(result.structuredContent).toMatchObject({
-        snapshots: [{ replay_url: `https://web.archive.org/web/20200601120000/${ORIGINAL}` }],
+        snapshots: [
+          { replay_url: 'https://web.archive.org/web/20200601120000/http://example.com/other' },
+        ],
+        notice: 'History mode ignores timestamp. Set the date range with from and to.',
       });
     });
 
     it('history mode answers an original URL with no captures with an empty list', async () => {
-      mockService.fetchHistory.mockResolvedValue({ records: [], complete: true });
+      mockService.fetchHistory.mockResolvedValue({ records: [] });
 
       const result = await runToolContract(iaFindSnapshots, { url: CAPTURE, mode: 'history' });
 

@@ -53,7 +53,7 @@ const buildService = (): WaybackService =>
 
 /** A 2xx replay response as `fetchWithTimeout` hands it back. */
 const served = (
-  body: BodyInit,
+  body: ConstructorParameters<typeof Response>[0],
   {
     contentType = 'text/html',
     headers = {},
@@ -106,6 +106,23 @@ describe('fetchContent text extraction — existing behavior', () => {
 
   it('separates adjacent cells with a tab (#66)', async () => {
     expect(await textOf('<td>Home</td><td>News</td>')).toBe('Home\tNews');
+  });
+
+  it('keeps a split reference and a quoted tag intact between network chunks', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const run of ['<p title="', '>">One &am', 'p; Two</p>']) {
+          controller.enqueue(new TextEncoder().encode(run));
+        }
+        controller.close();
+      },
+    });
+    expect((await fetchContent(served(body))).text).toBe('One & Two');
+  });
+
+  it('reads past the opening scan when markup hides the rest of the page', async () => {
+    const html = `<p>One</p><script>${'x'.repeat(4_194_304)}</script><p>Two</p>`;
+    expect(await textOf(html)).toBe('One\nTwo');
   });
 
   it('keeps the spacing and line breaks of <pre> text (#66)', async () => {
@@ -1201,6 +1218,36 @@ describe('fetchContent as archived (#87)', () => {
     expect(requestedUrls()).toEqual([RAW]);
   });
 
+  it('preserves citations, their live counterparts and local paths in raw HTML only', async () => {
+    const live = 'https://archive.org/about/index.html';
+    const copy = 'https://web.archive.org/web/20000408223908/https://archive.org/about/index.html';
+    const html =
+      '<meta http-equiv=refresh content="0;url=' +
+      copy +
+      '"><a href="' +
+      copy +
+      '#a">Copy</a><a href="' +
+      live +
+      '">Live</a><a href="/web/2020/http://x.org/">Path</a><a href="#self">Here</a><a href="mailto:a@example.org">Mail</a>';
+    const raw = await fetchWith({ asArchived: true, links: true }, REPLAY, served(html));
+    expect(raw.links?.map(({ url }) => url)).toEqual([
+      copy,
+      live,
+      'https://example.gov/web/2020/http://x.org/',
+    ]);
+    expect(raw.redirectTarget).toBe(copy);
+    const replay = await fetchWith({ links: true }, REPLAY, served(html));
+    expect(replay.links?.map(({ url }) => url)).toEqual([live, 'http://x.org/']);
+    const base = await fetchWith(
+      { asArchived: true, links: true },
+      REPLAY,
+      served(`<base href="${copy}"><a href="next">Next</a>`),
+    );
+    expect(base.links?.[0]?.url).toBe(
+      'https://web.archive.org/web/20000408223908/https://archive.org/about/next',
+    );
+  });
+
   it('lists the links of an id_ read as the URLs the page names, beside its redirect target', async () => {
     const result = await fetchWith({ asArchived: true, links: true }, REPLAY, served(utf8(STUB)));
 
@@ -1247,9 +1294,9 @@ describe('fetchContent as archived (#87)', () => {
       'https://www.example.gov/',
     ],
     [
-      'a rewritten /web/ URL, read as the URL it archives',
+      'a local /web/ path in raw HTML',
       '<meta http-equiv=refresh content="0;url=/web/20250203014353/https://www.example.gov/">',
-      'https://www.example.gov/',
+      'https://example.gov/web/20250203014353/https://www.example.gov/',
     ],
     [
       'the page itself, which it only reloads',

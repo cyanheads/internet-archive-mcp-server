@@ -79,40 +79,21 @@ export interface BodySource {
 }
 
 /**
- * Decode an HTML body to text with the charset its bytes, header, or markup declare. An
- * undeclared body stays UTF-8 when it is valid UTF-8, because Wayback's guess is
- * unreliable (a Latin-1 slashdot.org 1999 capture is guessed `ibm852`) and a wrong
- * single-byte guess would turn valid UTF-8 into mojibake. Only bytes that are not UTF-8
- * use the guess, or windows-1252 when the guess names no charset `TextDecoder` knows.
+ * Choose one decoder for the whole response from the opening bytes. Only HTML admits
+ * a meta declaration. Validate undeclared UTF-8 without treating an unfinished final
+ * character as a decoding error. The streaming decoder stays nonfatal for later bytes.
  */
-export function decodeHtml(bytes: Uint8Array, source: BodySource): string {
-  return decode(bytes, source, true);
-}
-
-/**
- * Decode a non-HTML text body (plain text, JSON, XML, JavaScript) as `decodeHtml` does,
- * except that no `<meta>` declaration is read: in such a body that markup is content.
- */
-export function decodeText(bytes: Uint8Array, source: BodySource): string {
-  return decode(bytes, source, false);
-}
-
-/** The decode both body kinds share; `markup` admits a `<meta>` declaration as a source. */
-function decode(bytes: Uint8Array, source: BodySource, markup: boolean): string {
+export function replayDecoder(bytes: Uint8Array, source: BodySource, markup: boolean): TextDecoder {
   const { contentType, guessedCharset, truncated } = source;
-  // On a cut body, `stream` drops a character split at the end instead of replacing it,
-  // so the split cannot fail the strict UTF-8 check either.
-  const options = { stream: truncated };
   const declared =
     decoderFor(bomEncoding(bytes)) ??
     decoderFor(contentType ? HEADER_CHARSET.exec(contentType)?.[1] : undefined) ??
     (markup ? metaDecoder(metaCharset(bytes)) : undefined);
-  if (declared) return declared.decode(bytes, options);
-
+  if (declared) return declared;
   try {
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes, options);
+    new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: truncated });
   } catch {
-    const fallback = decoderFor(guessedCharset?.trim()) ?? new TextDecoder('windows-1252');
-    return fallback.decode(bytes, options);
+    return decoderFor(guessedCharset?.trim()) ?? new TextDecoder('windows-1252');
   }
+  return new TextDecoder();
 }

@@ -26,7 +26,10 @@
  * @module services/html-text
  */
 
+import type { StatementSync } from 'node:sqlite';
+import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { NAMED_CHARACTER_REFERENCES } from './html-entities.js';
+import type { ScanStorage } from './scan-storage.js';
 
 /** Elements whose body is raw text: nothing inside is markup until their end tag. */
 const RAW_TEXT_ELEMENTS = ['script', 'style'] as const;
@@ -284,7 +287,7 @@ const isSameLineSpace = (code: number): boolean =>
  * after `=` (and optional whitespace), and that value may hold `>`; a quote anywhere
  * else is an ordinary character.
  */
-function tagEnd(html: string, from: number): number {
+function tagEnd(html: string, from: number, unclosed = html.length): number {
   for (let i = from; i < html.length; i++) {
     const char = html[i];
     if (char === '>') return i + 1;
@@ -294,19 +297,24 @@ function tagEnd(html: string, from: number): number {
     const quote = html[valueStart];
     if (quote === '"' || quote === "'") {
       const close = html.indexOf(quote, valueStart + 1);
-      if (close < 0) return html.length;
+      if (close < 0) return unclosed;
       i = close;
     } else {
       i = valueStart - 1;
     }
   }
-  return html.length;
+  return unclosed;
 }
 
 /** Index just past the comment whose body starts at `from` (after `<!--`), or the page length. */
-function commentEnd(html: string, from: number): number {
-  if (html.startsWith('>', from)) return from + 1;
-  if (html.startsWith('->', from)) return from + 2;
+function commentEnd(
+  html: string,
+  from: number,
+  continuation = false,
+  unclosed = html.length,
+): number {
+  if (!continuation && html.startsWith('>', from)) return from + 1;
+  if (!continuation && html.startsWith('->', from)) return from + 2;
   for (
     let dashes = html.indexOf('--', from);
     dashes >= 0;
@@ -315,7 +323,7 @@ function commentEnd(html: string, from: number): number {
     if (html[dashes + 2] === '>') return dashes + 3;
     if (html[dashes + 2] === '!' && html[dashes + 3] === '>') return dashes + 4;
   }
-  return html.length;
+  return unclosed;
 }
 
 /** Index just past the `name` end tag at or after `from` — `</name` then whitespace, `/`, or `>` — or the page length. */
@@ -368,6 +376,294 @@ function scanMarkup(
 }
 
 /**
+ * A tag that crosses a chunk boundary. Keep only the first relevant attributes.
+ * Attribute names, unquoted values and quotes may all end in a later chunk.
+ */
+class OpenTag {
+  private state: 'name' | 'between' | 'attribute' | 'equals' | 'value' | 'quoted' | 'plain' =
+    'name';
+  private name = '';
+  private attribute = '';
+  private quote = '';
+  private readonly values = new Map<string, string>();
+  private readonly links: boolean;
+  private readonly refresh: boolean;
+  private keep = false;
+  private value = '';
+  private readonly closing: boolean;
+
+  constructor(closing: boolean, links: boolean, refresh: boolean) {
+    this.closing = closing;
+    this.links = links;
+    this.refresh = refresh;
+  }
+
+  private relevant(): boolean {
+    if (this.closing || this.values.has(this.attribute)) return false;
+    switch (this.attribute) {
+      case 'href':
+        return (
+          (this.name === 'a' && this.links) ||
+          (this.name === 'base' && (this.links || this.refresh))
+        );
+      case 'content':
+      case 'http-equiv':
+        return this.name === 'meta' && this.refresh;
+      case 'hidden':
+      case 'style':
+        return HIDEABLE_ELEMENTS.has(this.name);
+      case 'shadowrootmode':
+        return this.name === 'template';
+      default:
+        return false;
+    }
+  }
+
+  private endAttribute(): void {
+    if (this.keep) this.values.set(this.attribute, this.value);
+    this.value = '';
+    this.attribute = '';
+    this.keep = false;
+    this.state = 'between';
+  }
+
+  read(html: string, start: number): number {
+    for (let i = start; i < html.length; i++) {
+      const c = html.charAt(i);
+      const space = isSpace(html.charCodeAt(i));
+      if (this.state === 'quoted' || this.state === 'plain') {
+        if (this.state === 'quoted' ? c === this.quote : space || c === '>') {
+          this.endAttribute();
+          if (c === '>' && !this.quote) return i + 1;
+          this.quote = '';
+          continue;
+        }
+        const begin = i;
+        if (this.quote) {
+          const close = html.indexOf(this.quote, i);
+          i = (close < 0 ? html.length : close) - 1;
+        } else {
+          while (i + 1 < html.length && !isSpace(html.charCodeAt(i + 1)) && html[i + 1] !== '>')
+            i++;
+        }
+        if (this.keep) {
+          if (this.value.length + i + 1 - begin > 4 * 1024 * 1024) {
+            throw serviceUnavailable(
+              'An HTML attribute needed to read this capture exceeds 4,194,304 characters.',
+              {
+                retryable: false,
+                recovery: { hint: 'Open the replay in a browser or try without include_links.' },
+              },
+            );
+          }
+          this.value += html.slice(begin, i + 1);
+        }
+        continue;
+      }
+      if (c === '>') return i + 1;
+      if (this.state === 'name') {
+        if (space || c === '/') this.state = 'between';
+        else if (this.name.length <= LONGEST_ELEMENT_NAME) this.name += c.toLowerCase();
+        continue;
+      }
+      if (this.state === 'value') {
+        if (space) continue;
+        if (c === '"' || c === "'") {
+          this.quote = c;
+          this.state = 'quoted';
+        } else {
+          this.state = 'plain';
+          i--;
+        }
+        continue;
+      }
+      if (this.state === 'attribute' || this.state === 'equals') {
+        if (c === '=') {
+          this.keep = this.relevant();
+          this.state = 'value';
+          continue;
+        }
+        if (space) {
+          this.state = 'equals';
+          continue;
+        }
+        if (this.state === 'attribute' && c !== '/') {
+          if (this.attribute.length < 16) this.attribute += c.toLowerCase();
+          continue;
+        }
+        this.booleanAttribute();
+      }
+      if (!space && c !== '/') {
+        this.attribute = c.toLowerCase();
+        this.state = 'attribute';
+      }
+    }
+    return -1;
+  }
+
+  private booleanAttribute(): void {
+    this.keep = this.attribute !== 'href' && this.relevant();
+    this.endAttribute();
+  }
+
+  finish(): string {
+    if (this.state === 'attribute' || this.state === 'equals') this.booleanAttribute();
+    else this.endAttribute();
+    let tag = `<${this.closing ? '/' : ''}${this.name}`;
+    for (const [key, value] of this.values) {
+      tag += ` ${key}="${value.replaceAll('"', '&quot;')}"`;
+    }
+    return `${tag}>`;
+  }
+}
+
+/** Only a numeric reference can still succeed after the longest named reference. */
+const OPEN_REFERENCE = /^&(?:#(?:[xX][\da-fA-F]*|\d*)?|[A-Za-z][A-Za-z0-9]*)?$/;
+
+/** Streams comments and raw text without retaining their bodies. */
+class MarkupStream {
+  private readonly text: (text: string) => void;
+  private readonly markup: (tag: string) => void;
+  private readonly links: boolean;
+  private readonly refresh: boolean;
+  private tail = '';
+  private zeros = 0;
+  private tag: OpenTag | undefined;
+  private closingRaw = false;
+  private raw: string | undefined;
+  private comment = false;
+
+  constructor(
+    text: (text: string) => void,
+    markup: (tag: string) => void,
+    links: boolean,
+    refresh: boolean,
+  ) {
+    this.text = text;
+    this.markup = markup;
+    this.links = links;
+    this.refresh = refresh;
+  }
+
+  /** Defer a possible reference only while it can still decode. */
+  private run(run: string, partial: boolean): void {
+    if (this.zeros) {
+      const prefix = run[2] === 'x' || run[2] === 'X' ? 3 : 2;
+      const digits =
+        prefix === 3 ? /^[\da-fA-F]*/.exec(run.slice(prefix)) : /^\d*/.exec(run.slice(prefix));
+      const end = prefix + (digits?.[0].length ?? 0);
+      const ref = run.slice(0, end);
+      if (partial && end === run.length && this.defer(ref)) return;
+      if (run[end] !== ';' || decodeReferences(`${ref};`) === `${ref};`) {
+        this.text(run.slice(0, prefix));
+        for (let i = 0; i < this.zeros; i += 65536)
+          this.text('0'.repeat(Math.min(65536, this.zeros - i)));
+        run = run.slice(prefix);
+      }
+      this.zeros = 0;
+    }
+    if (partial) {
+      const at = run.lastIndexOf('&');
+      if (at >= 0 && this.defer(run.slice(at))) run = run.slice(0, at);
+    }
+    if (run) this.text(run);
+  }
+
+  private defer(ref: string): boolean {
+    if (!OPEN_REFERENCE.test(ref)) return false;
+    if (ref.length > 40) {
+      const prefix = /^&#[xX]?0+/.exec(ref)?.[0];
+      if (!prefix) return false;
+      const keep = ref[2] === 'x' || ref[2] === 'X' ? 3 : 2;
+      if (ref.length - prefix.length > 7) return false;
+      this.zeros += prefix.length - keep - 1;
+      ref = ref.slice(0, keep + 1) + ref.slice(prefix.length);
+    }
+    this.tail = ref;
+    return true;
+  }
+
+  private accept(tag: string): void {
+    this.markup(tag);
+    this.raw = RAW_TEXT_ELEMENTS.find((name) => tagNameIs(tag, 1, name));
+  }
+
+  push(chunk: string, eof: boolean): void {
+    const html = this.tail + chunk;
+    this.tail = '';
+    let at = 0;
+    while (at < html.length) {
+      if (this.tag) {
+        at = this.tag.read(html, at);
+        if (at < 0) break;
+        if (!this.closingRaw) this.accept(this.tag.finish());
+        this.closingRaw = false;
+        this.tag = undefined;
+      } else if (this.comment) {
+        const end = commentEnd(html, at, true, -1);
+        if (end < 0) {
+          this.tail = html.slice(-3);
+          return;
+        }
+        this.comment = false;
+        at = end;
+      } else if (this.raw) {
+        let open = html.indexOf('</', at);
+        while (open >= 0 && !tagNameIs(html, open + 2, this.raw))
+          open = html.indexOf('</', open + 2);
+        if (open < 0 || (!eof && open + this.raw.length + 2 === html.length)) {
+          this.tail = html.slice(Math.max(at, html.length - this.raw.length - 2));
+          return;
+        }
+        this.raw = undefined;
+        const end = tagEnd(html, open + 2, eof ? html.length : -1);
+        if (end < 0) {
+          this.closingRaw = true;
+          this.tag = new OpenTag(true, false, false);
+          at = open + 2;
+        } else at = end;
+      } else {
+        let lt = html.indexOf('<', at);
+        while (
+          lt >= 0 &&
+          lt + 1 < html.length &&
+          !isAsciiLetter(html.charCodeAt(lt + 1)) &&
+          !'/!?'.includes(html.charAt(lt + 1))
+        ) {
+          lt = html.indexOf('<', lt + 1);
+        }
+        if (lt < 0 || (lt === html.length - 1 && eof)) {
+          this.run(html.slice(at), !eof);
+          return;
+        }
+        this.run(html.slice(at, lt), false);
+        if (!eof && (lt === html.length - 1 || (html[lt + 1] === '!' && html.length - lt < 6))) {
+          this.tail = html.slice(lt);
+          return;
+        }
+        if (html.startsWith('<!--', lt)) {
+          this.markup('<!>');
+          at = commentEnd(html, lt + 4, false, eof ? html.length : -1);
+          if (at < 0) {
+            this.comment = true;
+            this.tail = html.slice(Math.max(lt + 4, html.length - 3));
+            return;
+          }
+        } else {
+          at = tagEnd(html, lt + 1, eof ? html.length : -1);
+          if (at < 0) {
+            const closing = html[lt + 1] === '/';
+            this.tag = new OpenTag(closing, this.links, this.refresh);
+            at = lt + (closing ? 2 : 1);
+          } else this.accept(html.slice(lt, at));
+        }
+      }
+    }
+    if (eof && this.tag && !this.closingRaw) this.accept(this.tag.finish());
+  }
+}
+
+/**
  * The text a reference stands for, or the reference itself when it names nothing: an
  * unknown name, U+0000, a surrogate, or a code point beyond U+10FFFF.
  */
@@ -397,8 +693,8 @@ const collapseSpace = (text: string): string => text.replace(/\s+/g, ' ').trim()
 /**
  * A page's text as lines, built as the markup scan passes each text run and tag. Every
  * separator — line breaks, a cell's tabs, a space, whitespace inside `<pre>` — waits
- * until text follows it, and a line break or block boundary drops the tabs and spaces
- * waiting before it, so none is written at either end of the page or at the end of a line.
+ * until text follows it. A sibling cell replaces its predecessor's trailing breaks with
+ * a tab. A row or nested-table boundary preserves the break and drops trailing tabs.
  * Outside `<pre>`, where only text-level tags stand between two runs of text, one space
  * stays between a letter or digit on each side outside CJK when, among those tags, an end
  * tag comes directly before a start tag other than `<sup>` or `<sub>` and a link tag comes
@@ -408,11 +704,23 @@ const collapseSpace = (text: string): string => text.replace(/\s+/g, ' ').trim()
  * and CJK text join as written.
  */
 class PageLines {
-  private readonly parts: string[] = [];
+  private readonly emit: (text: string) => void;
+  private readonly storage: ScanStorage | undefined;
+  private last: string | undefined;
+  private storedGaps = 0;
+  private storedTables = 0;
+  private afterCR = false;
+
+  constructor(emit: (text: string) => void, storage?: ScanStorage) {
+    this.emit = emit;
+    this.storage = storage;
+  }
   /** UTF-16 length of the text written so far; the scan reads it to place a page's anchors. */
   length = 0;
   /** Line breaks waiting before the next text: at most two outside `<pre>`, so blank lines collapse to one. */
   private lines = 0;
+  /** Breaks belonging to the preceding row or a nested table survive a cell boundary. */
+  private rowBreaks = 0;
   /** Tabs waiting before the next text, one for each cell started on its line after its row's first. */
   private tabs = 0;
   /** Same-line whitespace waiting before the next text: a space outside `<pre>`, the whitespace as written inside. */
@@ -435,8 +743,10 @@ class PageLines {
   text(run: string): void {
     if (run === '') return;
     const text = decodeReferences(run);
-    if (this.preDepth > 0) this.preText(text);
-    else this.flowText(text);
+    if (this.preDepth > 0) {
+      this.preText(this.afterCR && text.startsWith('\n') ? text.slice(1) : text);
+      this.afterCR = text.endsWith('\r');
+    } else this.flowText(text);
   }
 
   /**
@@ -445,6 +755,7 @@ class PageLines {
    * open is one the HTML parser drops, so it leaves the two tags beside it meeting.
    */
   markup(name: string, isEndTag: boolean, endsLink: boolean): void {
+    this.afterCR = false;
     this.afterPreStartTag = false;
     if (name !== 'a' || !isEndTag || endsLink) {
       if (this.afterEndTag && !isEndTag && name !== 'sup' && name !== 'sub') {
@@ -458,6 +769,7 @@ class PageLines {
     } else if ((name === 'td' || name === 'th') && !isEndTag) {
       this.startCell();
     } else if (PAGE_BLOCK_ELEMENTS.has(name)) {
+      if (name === 'table' || ROW_BOUNDARY_ELEMENTS.has(name)) this.tabs = 0;
       this.startLine();
       if (name === 'pre') {
         if (!isEndTag) {
@@ -467,23 +779,36 @@ class PageLines {
           this.preDepth--;
         }
       } else if (name === 'table') {
+        this.rowBreaks = this.lines;
         if (isEndTag) {
+          if (!this.tableCells.length && this.storedTables && this.storage) {
+            const row = this.storage.db
+              .prepare('SELECT cells FROM nesting WHERE id=?')
+              .get(--this.storedTables);
+            if (!(row?.cells instanceof Uint8Array)) throw new Error('Missing table state');
+            for (const n of row.cells) this.tableCells.push(n);
+          }
           this.cells = this.tableCells.pop() ?? 0;
         } else {
-          this.tableCells.push(this.cells);
+          if (this.tableCells.length === 65536 && this.storage) {
+            this.storage.db.exec(
+              'CREATE TABLE IF NOT EXISTS nesting(id INTEGER PRIMARY KEY, cells BLOB)',
+            );
+            this.storage.db
+              .prepare('INSERT OR REPLACE INTO nesting VALUES(?,?)')
+              .run(this.storedTables++, Uint8Array.from(this.tableCells));
+            this.tableCells.length = 0;
+          }
+          this.tableCells.push(Number(this.cells > 0));
           this.cells = 0;
         }
       } else if (ROW_BOUNDARY_ELEMENTS.has(name)) {
+        this.rowBreaks = this.lines;
         this.cells = 0;
       }
     } else if (this.preDepth === 0 && !INLINE_ELEMENTS.has(name)) {
       this.space();
     }
-  }
-
-  /** The text written; separators still waiting are dropped. */
-  finish(): string {
-    return this.parts.join('');
   }
 
   /** Text outside `<pre>`: each whitespace run reads as one space. */
@@ -515,6 +840,15 @@ class PageLines {
       } else if (isWhitespace(code)) {
         while (end < text.length && isSameLineSpace(text.charCodeAt(end))) end++;
         this.gap += text.slice(i, end);
+        if (this.gap.length >= 65536 && this.storage) {
+          this.storage.db.exec(
+            'CREATE TABLE IF NOT EXISTS gaps(id INTEGER PRIMARY KEY, text TEXT)',
+          );
+          this.storage.db
+            .prepare('INSERT OR REPLACE INTO gaps VALUES(?,?)')
+            .run(this.storedGaps++, this.gap);
+          this.gap = '';
+        }
       } else {
         while (end < text.length && !isWhitespace(text.charCodeAt(end))) end++;
         this.write(text.slice(i, end));
@@ -525,24 +859,31 @@ class PageLines {
 
   /** A `<br>`, or a line break inside `<pre>`: one more line break, past two only inside `<pre>`. */
   private breakLine(): void {
+    this.storedGaps = 0;
+    if (this.tabs > 0) {
+      this.gap = '';
+      return;
+    }
     if (this.length > 0 && (this.lines < 2 || this.preDepth > 0)) this.lines++;
-    this.tabs = 0;
     this.gap = '';
   }
 
   /** A block element's start or end tag: a new line, unless one has just started. */
   private startLine(): void {
-    if (this.length > 0 && this.lines === 0) this.lines = 1;
-    this.tabs = 0;
+    this.storedGaps = 0;
+    if (this.tabs === 0 && this.length > 0 && this.lines === 0) this.lines = 1;
     this.gap = '';
   }
 
   /** A `<td>` or `<th>` start tag: a tab, unless it opens its row, where it is any other markup. */
   private startCell(): void {
     if (this.cells > 0) {
+      this.storedGaps = 0;
+      this.lines = this.rowBreaks;
       this.tabs++;
       this.gap = '';
     } else if (this.preDepth === 0) {
+      this.rowBreaks = this.lines;
       this.space();
     }
     this.cells++;
@@ -556,29 +897,49 @@ class PageLines {
   /**
    * Writes `text`, which holds no whitespace, after the separators waiting before it, or after
    * one space where a link and the element beside it met and two words meet (`wordsMeet`
-   * reads the last text written, the last of `parts`).
+   * reads the last code point written).
    */
   private write(text: string): void {
+    if (this.lines > 0 && this.length > 0) this.repeat('\n', this.lines);
+    if (this.tabs > 0) this.repeat('\t', this.tabs);
+    if (this.storedGaps && this.storage) {
+      const read = this.storage.db.prepare('SELECT text FROM gaps WHERE id=?');
+      for (let i = 0; i < this.storedGaps; i++) {
+        const gap = read.get(i)?.text;
+        if (typeof gap !== 'string') throw new Error('Missing whitespace');
+        this.emit(gap);
+        this.length += gap.length;
+      }
+    }
     let separator = this.gap;
-    if (this.tabs > 0) separator = '\t'.repeat(this.tabs) + separator;
-    if (this.lines > 0 && this.length > 0) separator = '\n'.repeat(this.lines) + separator;
     if (
+      !this.lines &&
+      !this.tabs &&
+      !this.storedGaps &&
       separator === '' &&
       this.elementsMeet &&
       this.atLink &&
-      wordsMeet(this.parts.at(-1), text)
+      wordsMeet(this.last, text)
     ) {
       separator = ' ';
     }
-    if (separator !== '') this.parts.push(separator);
-    this.parts.push(text);
+    if (separator !== '') this.emit(separator);
+    this.emit(text);
+    this.last = text.slice(-2);
+    this.storedGaps = 0;
     this.length += separator.length + text.length;
     this.lines = 0;
+    this.rowBreaks = 0;
     this.tabs = 0;
     this.gap = '';
     this.afterEndTag = false;
     this.elementsMeet = false;
     this.atLink = false;
+  }
+
+  private repeat(char: string, count: number): void {
+    this.length += count;
+    for (let i = 0; i < count; i += 65536) this.emit(char.repeat(Math.min(count - i, 65536)));
   }
 }
 
@@ -624,7 +985,11 @@ export interface AnchoredText {
  * (which closes it, as in a browser), or the end of the page.
  */
 class PageAnchors {
-  private readonly spans: { href: string; from: number; to: number }[] = [];
+  private readonly record: ((href: string, from: number, to: number) => void) | undefined;
+
+  constructor(record?: (href: string, from: number, to: number) => void) {
+    this.record = record;
+  }
   /** The anchor whose end has not come yet, and the text length at its start tag. */
   private open: { href: string; from: number } | undefined;
   private baseHref: string | undefined;
@@ -636,13 +1001,13 @@ class PageAnchors {
   /** An `<a>` start tag: it closes the open anchor, and opens one when it has an `href`. */
   start(href: string | undefined, at: number): void {
     this.end(at);
-    if (href !== undefined) this.open = { href, from: at };
+    if (href !== undefined && this.record) this.open = { href, from: at };
   }
 
   /** An `</a>` end tag. */
   end(at: number): void {
     if (!this.open) return;
-    this.spans.push({ ...this.open, to: at });
+    this.record?.(decodeReferences(this.open.href), this.open.from, at);
     this.open = undefined;
   }
 
@@ -681,20 +1046,10 @@ class PageAnchors {
     this.refresh = refreshUrl(decodeReferences(content));
   }
 
-  /**
-   * The anchors in `text`, the page text the scan wrote, an open one ending with it. Text
-   * written after a start tag begins with the separators that waited before it, so an
-   * anchor's text starts at its first character that is not whitespace.
-   */
-  finish(text: string): AnchoredText {
-    this.end(text.length);
-    const anchors = this.spans.map(({ href, from, to }) => {
-      let offset = from;
-      while (offset < to && isWhitespace(text.charCodeAt(offset))) offset++;
-      return { href: decodeReferences(href), offset, text: collapseSpace(text.slice(offset, to)) };
-    });
+  finish(length: number): Pick<AnchoredText, 'baseHref' | 'refresh'> {
+    this.end(length);
     const baseHref = this.baseHref === undefined ? undefined : decodeReferences(this.baseHref);
-    return { anchors, baseHref, refresh: this.refresh?.url, text };
+    return { baseHref, refresh: this.refresh?.url };
   }
 }
 
@@ -753,6 +1108,7 @@ interface HiddenPart {
   endsAtAnchor: boolean;
   name: string;
   opened: Map<string, number>;
+  overflow?: { start: StatementSync; end: StatementSync };
 }
 
 /**
@@ -770,6 +1126,12 @@ interface HiddenPart {
  * is text (`TEXT_CONTENT_ELEMENTS`), no part opens.
  */
 class UnrenderedParts {
+  private readonly storage: ScanStorage | undefined;
+
+  constructor(storage?: ScanStorage) {
+    this.storage = storage;
+  }
+
   /** Open `<template>` elements. */
   private templateDepth = 0;
   /** The open hidden part. */
@@ -817,6 +1179,7 @@ class UnrenderedParts {
       if (kind === undefined) return false;
       const stand = this.passHidden(this.hidden, name, kind);
       if (stand === 'inside') return false;
+      if (this.hidden.overflow) this.storage?.db.exec('DELETE FROM hidden');
       this.hidden = undefined;
       if (stand === 'own end tag') {
         if (name === 'a') this.anchorOpen = false;
@@ -855,7 +1218,19 @@ class UnrenderedParts {
     if (kind === 'start') {
       if (name === 'a' && hidden.endsAtAnchor) return 'ends it';
       if (name === 'template') this.templateDepth = 1;
-      else hidden.opened.set(name, (hidden.opened.get(name) ?? 0) + 1);
+      else if (this.storage && hidden.opened.size >= 32768 && !hidden.opened.has(name)) {
+        const db = this.storage.db;
+        if (!hidden.overflow) {
+          db.exec('CREATE TABLE IF NOT EXISTS hidden(name TEXT PRIMARY KEY, depth INTEGER)');
+          hidden.overflow = {
+            start: db.prepare(
+              'INSERT INTO hidden VALUES(?,1) ON CONFLICT(name) DO UPDATE SET depth=depth+1',
+            ),
+            end: db.prepare('UPDATE hidden SET depth=depth-1 WHERE name=? AND depth>0'),
+          };
+        }
+        hidden.overflow.start.run(name);
+      } else hidden.opened.set(name, (hidden.opened.get(name) ?? 0) + 1);
       return 'inside';
     }
     const opened = hidden.opened.get(name) ?? 0;
@@ -863,44 +1238,68 @@ class UnrenderedParts {
       hidden.opened.set(name, opened - 1);
       return 'inside';
     }
+    if (hidden.overflow?.end.run(name).changes) return 'inside';
     return name === hidden.name ? 'own end tag' : 'ends it';
   }
 }
 
-/** A page's text, built by one scan that also hands its `<a>`, `<base>`, `<meta>`, and `<noscript>` tags to `anchors` when given. */
-function pageText(html: string, anchors?: PageAnchors): string {
-  const lines = new PageLines();
-  const unrendered = new UnrenderedParts();
-  scanMarkup(
-    html,
-    (run) => {
-      if (!unrendered.skips) lines.text(run);
-    },
-    (start, end) => {
-      const isEndTag = html[start + 1] === '/';
-      const nameAt = isEndTag ? start + 2 : start + 1;
-      const name = elementName(html, nameAt);
-      const isTag = isAsciiLetter(html.charCodeAt(nameAt));
-      const kind = isTag ? (isEndTag ? 'end' : 'start') : undefined;
-      // Hiding an element changes how it renders, not the page's base URL or its refresh; a template's content is not in the page.
-      if (anchors && kind !== undefined && !unrendered.inTemplate) {
-        if (name === 'noscript') anchors.noscript(kind);
-        else if (kind === 'start' && name === 'base') anchors.base(hrefOf(html, nameAt + 4, end));
-        else if (kind === 'start' && name === 'meta') anchors.meta(html, nameAt + 4, end);
-      }
-      // An `</a>` with no `<a>` open is one the HTML parser drops, so it ends no link.
-      const endsLink = kind === 'end' && name === 'a' && unrendered.inAnchor;
-      if (!unrendered.tag(html, name, kind, nameAt + name.length, end)) return;
-      if (anchors && name === 'a') {
-        if (isEndTag) anchors.end(lines.length);
-        // A hidden `<a>` still closes the open anchor, but is no link itself.
-        else
-          anchors.start(unrendered.skips ? undefined : hrefOf(html, nameAt + 1, end), lines.length);
-      }
-      lines.markup(name, isEndTag, endsLink);
-    },
-  );
-  return lines.finish();
+/** A single markup scan. Anchor spans refer to emitted UTF-16 text, before label whitespace folds. */
+export class HtmlPage {
+  private readonly lines: PageLines;
+  private readonly unrendered: UnrenderedParts;
+  private readonly anchors: PageAnchors | undefined;
+  private readonly scan: MarkupStream;
+
+  constructor(
+    emit: (text: string) => void,
+    options: {
+      storage?: ScanStorage;
+      anchor?: (href: string, from: number, to: number) => void;
+      refresh?: boolean;
+    } = {},
+  ) {
+    this.lines = new PageLines(emit, options.storage);
+    this.unrendered = new UnrenderedParts(options.storage);
+    if (options.anchor || options.refresh) this.anchors = new PageAnchors(options.anchor);
+    this.scan = new MarkupStream(
+      (text) => {
+        if (!this.unrendered.skips) this.lines.text(text);
+      },
+      (tag) => this.markup(tag, 0, tag.length),
+      Boolean(options.anchor),
+      Boolean(options.refresh),
+    );
+  }
+
+  push(chunk: string): void {
+    this.scan.push(chunk, false);
+  }
+
+  finish(eof: boolean): Pick<AnchoredText, 'baseHref' | 'refresh'> | undefined {
+    if (eof) this.scan.push('', true);
+    return this.anchors?.finish(this.lines.length);
+  }
+
+  private markup(html: string, start: number, end: number): void {
+    const { lines, unrendered, anchors } = this;
+    const isEndTag = html[start + 1] === '/';
+    const nameAt = isEndTag ? start + 2 : start + 1;
+    const name = elementName(html, nameAt);
+    const kind = isAsciiLetter(html.charCodeAt(nameAt)) ? (isEndTag ? 'end' : 'start') : undefined;
+    if (anchors && kind !== undefined && !unrendered.inTemplate) {
+      if (name === 'noscript') anchors.noscript(kind);
+      else if (kind === 'start' && name === 'base') anchors.base(hrefOf(html, nameAt + 4, end));
+      else if (kind === 'start' && name === 'meta') anchors.meta(html, nameAt + 4, end);
+    }
+    const endsLink = kind === 'end' && name === 'a' && unrendered.inAnchor;
+    if (!unrendered.tag(html, name, kind, nameAt + name.length, end)) return;
+    if (anchors && name === 'a') {
+      if (isEndTag) anchors.end(lines.length);
+      else
+        anchors.start(unrendered.skips ? undefined : hrefOf(html, nameAt + 1, end), lines.length);
+    }
+    lines.markup(name, isEndTag, endsLink);
+  }
 }
 
 /**
@@ -936,7 +1335,11 @@ function pageText(html: string, anchors?: PageAnchors): string {
  * opens nothing.
  */
 export function htmlToText(html: string): string {
-  return pageText(html);
+  const parts: string[] = [];
+  const page = new HtmlPage((text) => parts.push(text));
+  page.push(html);
+  page.finish(true);
+  return parts.join('');
 }
 
 /**
@@ -950,8 +1353,21 @@ export function htmlToText(html: string): string {
  * rendered and is a link. A `<base>` or `<meta>` inside a template is not read either.
  */
 export function htmlToTextAndAnchors(html: string): AnchoredText {
-  const anchors = new PageAnchors();
-  return anchors.finish(pageText(html, anchors));
+  const parts: string[] = [];
+  const spans: { href: string; from: number; to: number }[] = [];
+  const page = new HtmlPage((text) => parts.push(text), {
+    anchor: (href, from, to) => spans.push({ href, from, to }),
+    refresh: true,
+  });
+  page.push(html);
+  const metadata = page.finish(true);
+  const text = parts.join('');
+  const anchors = spans.map(({ href, from, to }) => {
+    let offset = from;
+    while (offset < to && isWhitespace(text.charCodeAt(offset))) offset++;
+    return { href, offset, text: collapseSpace(text.slice(offset, to)) };
+  });
+  return { anchors, baseHref: metadata?.baseHref, refresh: metadata?.refresh, text };
 }
 
 /** A character that is not whitespace. */

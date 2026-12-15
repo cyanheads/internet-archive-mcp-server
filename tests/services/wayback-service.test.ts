@@ -56,6 +56,8 @@ import {
   WaybackService,
 } from '@/services/wayback/wayback-service.js';
 
+type LookupErrors = typeof iaFindSnapshots.errors | typeof iaGetSnapshot.errors;
+
 const CDX_HEADER = ['timestamp', 'statuscode', 'mimetype', 'original', 'digest', 'length'];
 
 /** One CDX capture row, in the column order the service requests. */
@@ -134,7 +136,10 @@ const cdxClosest = (...rows: [string, string, string][]): Response =>
  * produced by running the framework helper against a stubbed `fetch`, so its shape is
  * the one production code sees, not a hand-built imitation.
  */
-const upstreamError = async (status: number, headers?: HeadersInit): Promise<McpError> => {
+const upstreamError = async (
+  status: number,
+  headers: ResponseInit['headers'] = {},
+): Promise<McpError> => {
   const actual = await vi.importActual<typeof import('@cyanheads/mcp-ts-core/utils')>(
     '@cyanheads/mcp-ts-core/utils',
   );
@@ -308,6 +313,22 @@ describe('WaybackService.fetchHistory CDX trailer handling', () => {
 });
 
 describe('WaybackService exact collapsed continuation', () => {
+  it('names filters alongside a raw wildcard key without a store and never asks for lookahead (#103)', async () => {
+    const ctx = createMockContext();
+    Reflect.deleteProperty(ctx, 'state');
+    fetchWithTimeout.mockResolvedValueOnce(
+      cdxResponse([CDX_HEADER, capture('20200201000000'), [], [RESUME_KEY]]),
+    );
+    const result = await buildService().fetchHistory(
+      { url: '*.example.org', from: '2020', collapse: 'urlkey', limit: 1 },
+      ctx,
+    );
+    expect(result.resumeKey).toBe(RESUME_KEY);
+    expect(result.notice).toContain('collapse "urlkey", from "2020"');
+    expect(result.notice).toContain('can omit the row');
+    expect(requestedUrl(0).searchParams.get('limit')).toBe('1');
+  });
+
   it('preserves original-limit raw paging when a legacy context has no state', async () => {
     const ctx = createMockContext();
     Reflect.deleteProperty(ctx, 'state');
@@ -383,7 +404,7 @@ describe('WaybackService exact collapsed continuation', () => {
     },
   );
 
-  it('fails the storage fallback as cdx_unavailable naming the deadline when the lookahead spent it', async () => {
+  it('keeps the verified page and names the exhausted deadline when only key recovery ran out of time', async () => {
     vi.useFakeTimers();
     const ctx = createMockContext({ errors: iaFindSnapshots.errors });
     vi.spyOn(ctx.state, 'set').mockRejectedValue(
@@ -394,16 +415,11 @@ describe('WaybackService exact collapsed continuation', () => {
       return cdxResponse([CDX_HEADER, capture('20000101000000'), capture('20000201000000')]);
     });
 
-    await expect(
-      buildService().fetchHistory({ url: 'example.com', limit: 1 }, ctx),
-    ).rejects.toMatchObject({
-      code: JsonRpcErrorCode.ServiceUnavailable,
-      message: 'CDX API did not finish within the 55 s call deadline.',
-      data: {
-        reason: 'cdx_unavailable',
-        recovery: { hint: declaredRecovery(iaFindSnapshots.errors, 'cdx_unavailable') },
-      },
-    });
+    const result = await buildService().fetchHistory({ url: 'example.com', limit: 1 }, ctx);
+    expect(result.records.map((r) => r.timestamp)).toEqual(['20000101000000']);
+    expect(result.resumeKey).toBeUndefined();
+    expect(result.notice).toContain('55 s call deadline');
+    expect(result.notice).toContain('no continuation');
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
   });
 
@@ -561,7 +577,6 @@ describe('WaybackService exact collapsed continuation', () => {
 
     expect(result).toEqual({
       records: [expect.objectContaining({ timestamp: '20150601000000' })],
-      complete: true,
     });
     expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:200']);
     expect(Object.fromEntries(requestedUrl(0).searchParams)).toMatchObject({
@@ -803,6 +818,152 @@ describe('WaybackService exact collapsed continuation', () => {
     };
     const SENT_FILTERS = ['statuscode:200', 'mimetype:(?i)application/pdf(?:$|;)'];
 
+    const a = capture('20151109000000');
+    const b = capture('20150102000000');
+    const c = capture('20150404000000');
+    const d = capture('20150303000000');
+    const timestamps = (page: { records: { timestamp: string }[] }) =>
+      page.records.map((r) => r.timestamp);
+
+    it('returns a carried final record without HTTP, with no seek by timestamp (#103)', async () => {
+      const ctx = createMockContext();
+      const svc = buildService();
+      fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, b]));
+      const first = await svc.fetchHistory({ ...QUERY, limit: 1 }, ctx);
+      expect(timestamps(first)).toEqual(['20151109000000']);
+      expect(first.resumeKey).toMatch(/^ia-history-v1\//);
+      expect(first.notice).toBe(WILDCARD_NOTICE);
+      const last = await svc.fetchHistory(
+        { url: QUERY.url, limit: 1, resumeKey: first.resumeKey },
+        ctx,
+      );
+      expect(timestamps(last)).toEqual(['20150102000000']);
+      expect(last.resumeKey).toBeUndefined();
+      expect(last.notice).toBe(WILDCARD_NOTICE);
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+    });
+
+    it('uses one spare row past the remaining slots at every page size, including an empty keyed page (#103)', async () => {
+      const ctx = createMockContext();
+      const svc = buildService();
+      fetchWithTimeout
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, [], ['EMPTY']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, b, [''], ['ONE']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, c, [], ['TWO']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, d]));
+      const empty = await svc.fetchHistory({ ...QUERY, limit: 2 }, ctx);
+      expect(empty.records).toEqual([]);
+      expect(empty.resumeKey).toMatch(/^ia-history-v1\//);
+      const next = (resumeKey: string | undefined, limit: number) =>
+        svc.fetchHistory({ url: QUERY.url, resumeKey, limit }, ctx);
+      const first = await next(empty.resumeKey, 1);
+      const second = await next(first.resumeKey, 1);
+      const last = await next(second.resumeKey, 2);
+      expect([first, second, last].map(timestamps)).toEqual([
+        ['20151109000000'],
+        ['20150102000000'],
+        ['20150404000000', '20150303000000'],
+      ]);
+      expect(last.resumeKey).toBeUndefined();
+      expect([0, 1, 2, 3].map((n) => Object.fromEntries(requestedUrl(n).searchParams))).toEqual([
+        expect.objectContaining({ ...SENT, limit: '3' }),
+        expect.objectContaining({ ...SENT, limit: '2', resumeKey: 'EMPTY' }),
+        expect.objectContaining({ ...SENT, limit: '1', resumeKey: 'ONE' }),
+        expect.objectContaining({ ...SENT, limit: '2', resumeKey: 'TWO' }),
+      ]);
+    });
+
+    it.each([1, 2])(
+      'loses cursor storage after a carried row at limit %i without losing a row (#103)',
+      async (limit) => {
+        const ctx = createMockContext();
+        const svc = buildService();
+        fetchWithTimeout
+          .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, b, [], ['ONE']]))
+          .mockResolvedValueOnce(
+            cdxResponse([CDX_HEADER, ...[c, d].slice(0, limit), [], ['TOO_FAR']]),
+          )
+          .mockResolvedValueOnce(cdxResponse([CDX_HEADER, c, [], ['TWO']]));
+        const first = await svc.fetchHistory({ ...QUERY, limit: 1 }, ctx);
+        vi.spyOn(ctx.state, 'set').mockRejectedValue(
+          new McpError(JsonRpcErrorCode.ServiceUnavailable, 'store unavailable'),
+        );
+        const result = await svc.fetchHistory(
+          { url: QUERY.url, limit, resumeKey: first.resumeKey },
+          ctx,
+        );
+        expect(timestamps(result)).toEqual(
+          limit === 1 ? ['20150102000000'] : ['20150102000000', '20150404000000'],
+        );
+        expect(result.resumeKey).toBe(limit === 1 ? 'ONE' : 'TWO');
+        expect(result.notice).toContain('mimetype_filter "application/pdf"');
+        expect(result.notice).toContain(WILDCARD_NOTICE);
+        expect(fetchWithTimeout).toHaveBeenCalledTimes(limit === 1 ? 2 : 3);
+        if (limit === 2)
+          expect(Object.fromEntries(requestedUrl(2).searchParams)).toMatchObject({
+            ...SENT,
+            resumeKey: 'ONE',
+            limit: '1',
+          });
+      },
+    );
+
+    it.each([
+      requestCancelled('cancelled'),
+      new DOMException('aborted', 'AbortError'),
+      new TypeError('programmer error'),
+      new McpError(JsonRpcErrorCode.ValidationError, 'invalid input'),
+    ])('propagates %s during raw key recovery', async (error) => {
+      const ctx = createMockContext();
+      vi.spyOn(ctx.state, 'set').mockRejectedValue(
+        new McpError(JsonRpcErrorCode.Timeout, 'offline'),
+      );
+      fetchWithTimeout
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, b]))
+        .mockRejectedValueOnce(error);
+      await expect(buildService().fetchHistory({ ...QUERY, limit: 1 }, ctx)).rejects.toBe(error);
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    });
+
+    it('retains the carried and visible rows if the next raw key would point past a different page', async () => {
+      const ctx = createMockContext();
+      const svc = buildService();
+      fetchWithTimeout
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, b, [], ['ONE']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, c, d, [], ['TOO_FAR']]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, d, [], ['CHANGED']]));
+      const first = await svc.fetchHistory({ ...QUERY, limit: 1 }, ctx);
+      vi.spyOn(ctx.state, 'set').mockRejectedValue(
+        new McpError(JsonRpcErrorCode.Timeout, 'offline'),
+      );
+      const page = await svc.fetchHistory(
+        { url: QUERY.url, limit: 2, resumeKey: first.resumeKey },
+        ctx,
+      );
+      expect(timestamps(page)).toEqual(['20150102000000', '20150404000000']);
+      expect(page.resumeKey).toBeUndefined();
+      expect(page.notice).toContain('no continuation');
+      expect(page.notice).toContain('mimetype_filter "application/pdf"');
+      expect(page.notice).toContain(WILDCARD_NOTICE);
+    });
+
+    it('re-queries from the start on a first-page outage and names no key if there is none (#103)', async () => {
+      const ctx = createMockContext();
+      vi.spyOn(ctx.state, 'set').mockRejectedValue(
+        new McpError(JsonRpcErrorCode.Timeout, 'unavailable'),
+      );
+      fetchWithTimeout
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, b]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a]));
+      const page = await buildService().fetchHistory({ ...QUERY, limit: 1 }, ctx);
+      expect(timestamps(page)).toEqual(['20151109000000']);
+      expect(page.resumeKey).toBeUndefined();
+      expect(page.notice).not.toEqual(expect.stringContaining('pass it with'));
+      expect(page.notice).toContain('another capture');
+      expect(page.notice).toContain('no continuation');
+      expect([0, 1].map((n) => requestedUrl(n).searchParams.get('limit'))).toEqual(['2', '1']);
+    });
+
     it('stores the query beside CDX’s key, so resume_key alone continues the same listing to its end', async () => {
       const ctx = createMockContext({ errors: iaFindSnapshots.errors });
       const svc = buildService();
@@ -846,9 +1007,9 @@ describe('WaybackService exact collapsed continuation', () => {
         SENT_FILTERS,
       ]);
       expect([0, 1, 2].map((n) => Object.fromEntries(requestedUrl(n).searchParams))).toEqual([
-        expect.objectContaining({ ...SENT, limit: '1' }),
-        expect.objectContaining({ ...SENT, limit: '2', resumeKey: 'RAW_1' }),
-        expect.objectContaining({ ...SENT, limit: '100', resumeKey: 'RAW_2' }),
+        expect.objectContaining({ ...SENT, limit: '2' }),
+        expect.objectContaining({ ...SENT, limit: '3', resumeKey: 'RAW_1' }),
+        expect.objectContaining({ ...SENT, limit: '101', resumeKey: 'RAW_2' }),
       ]);
       expect(requestedUrl(0).searchParams.has('resumeKey')).toBe(false);
     });
@@ -919,7 +1080,7 @@ describe('WaybackService exact collapsed continuation', () => {
         notice: `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and collapse "urlkey", from "2015", to "2016", status_filter "200", mimetype_filter "application/pdf". ${WILDCARD_NOTICE}`,
       });
       expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
-      expect(requestedUrl(0).searchParams.get('limit')).toBe('1');
+      expect(requestedUrl(0).searchParams.get('limit')).toBe('2');
     });
 
     it('does not degrade a cancellation during the cursor write to a success carrying CDX’s key', async () => {
@@ -1093,7 +1254,7 @@ describe('WaybackService exact collapsed continuation', () => {
       ];
       fetchWithTimeout.mockResolvedValue(cdxResponse([CDX_HEADER, ...atSecond]));
       let key = await storeCursor(ctx, { digest: 'R', returned: 1 });
-      const pages: string[] = [];
+      const pages: (string | undefined)[] = [];
       for (const expected of [
         { digest: 'S', returned: 2 },
         { digest: 'U', returned: 0 },
@@ -1203,7 +1364,47 @@ describe('WaybackService reads no rows only from a CDX list of rows (#72)', () =
   ])('fetchHistory reads %s as no rows on a complete page', async (_label, body) => {
     fetchWithTimeout.mockResolvedValueOnce(cdxText(body));
 
-    await expect(fetchHistory(10)).resolves.toEqual({ records: [], complete: true });
+    await expect(fetchHistory(10)).resolves.toEqual({ records: [] });
+  });
+
+  it.each([[], ['']].map((separator) => ({ separator })))(
+    'drops the unpaired separator $separator after a revisit (#106)',
+    async ({ separator }) => {
+      fetchWithTimeout.mockResolvedValueOnce(
+        cdxResponse([
+          ['original', 'timestamp', 'statuscode'],
+          ['https://example.org/record', '20190909000000', '-'],
+          separator,
+        ]),
+      );
+      const page = await fetchHistory(2);
+      expect(page.records).toEqual([
+        expect.objectContaining({
+          original: 'https://example.org/record',
+          timestamp: '20190909000000',
+          statuscode: '-',
+        }),
+      ]);
+      expect(page.records[0]).not.toHaveProperty('length');
+    },
+  );
+
+  it.each([
+    { rows: [['original']] },
+    { rows: [['timestamp'], ['20150101000000']] },
+    { rows: [CDX_HEADER, capture('2015010100000X')] },
+    { rows: [CDX_HEADER, capture('2015010100000')] },
+    { rows: [CDX_HEADER, ['20150101000000', '200']] },
+    { rows: [CDX_HEADER, [], capture('20150101000000')] },
+    { rows: [CDX_HEADER, capture('20150101000000'), capture(''), [], [RESUME_KEY]] },
+  ])('rejects malformed history before storing a cursor (#106) $rows', async ({ rows }) => {
+    const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+    const store = vi.spyOn(ctx.state, 'set');
+    fetchWithTimeout.mockResolvedValueOnce(cdxResponse(rows));
+    await expect(
+      buildService().fetchHistory({ url: 'example.com/*', limit: 1 }, ctx),
+    ).rejects.toMatchObject({ data: { reason: 'cdx_unavailable' } });
+    expect(store).not.toHaveBeenCalled();
   });
 
   it('fetchHistory keeps the resume key of a page that holds no rows', async () => {
@@ -1249,7 +1450,7 @@ describe('WaybackService reads no rows only from a CDX list of rows (#72)', () =
   );
 
   describe('the closest-capture CDX fallback', () => {
-    const lookup = (errors: typeof iaFindSnapshots.errors) =>
+    const lookup = (errors: LookupErrors) =>
       buildService().findClosest('example.com', '20200101', createMockContext({ errors }));
 
     it.each([
@@ -1313,7 +1514,7 @@ describe('WaybackService.findClosest resolution', () => {
   const findClosest = (
     url: string,
     timestamp: string | undefined,
-    errors = iaFindSnapshots.errors,
+    errors: LookupErrors = iaFindSnapshots.errors,
   ) => buildService().findClosest(url, timestamp, createMockContext({ errors }));
 
   it('asks both sources for the latest capture when there is no timestamp, naming none', async () => {
@@ -1986,8 +2187,10 @@ describe('WaybackService timeouts and network errors (#31)', () => {
 
 describe('WaybackService.findClosest falls back to CDX when the Availability API fails (#53)', () => {
   const findErrors = iaFindSnapshots.errors;
-  const lookup = (errors = findErrors, ctx = createMockContext({ errors })) =>
-    buildService().findClosest('example.com', '20200101', ctx);
+  const lookup = (
+    errors: LookupErrors = findErrors,
+    ctx: Context = createMockContext({ errors }),
+  ) => buildService().findClosest('example.com', '20200101', ctx);
   const CDX_CAPTURE = () => cdxClosest(['20200101231916', 'https://example.com/', '200']);
   const RESOLVED = {
     snapshotUrl: 'https://web.archive.org/web/20200101231916/https://example.com/',

@@ -3,48 +3,28 @@
  * @module services/wayback/types
  */
 
-/** A single CDX capture record. */
-export interface CdxRecord {
-  /** SHA-1 digest of the content. */
-  digest: string;
-  /**
-   * Size in bytes of the compressed archive record holding the capture, headers included — not
-   * the page's size, and different between captures of the same content, which `digest`
-   * compares. May be missing for older records.
-   */
-  length?: string;
-  /** MIME type of the captured content. */
-  mimetype: string;
-  /** Original URL as captured. */
-  original: string;
-  /** HTTP status code returned at capture time. */
-  statuscode: string;
-  /** Wayback timestamp in YYYYMMDDHHMMSS format. */
-  timestamp: string;
-}
+import type { CdxRecord } from './cdx-page.js';
 
 /** The capture nearest a requested timestamp, or the latest one when none is given, from the Availability API or the CDX fallback. */
 export interface ClosestSnapshot {
   /** Replay URL of the capture on https://web.archive.org. */
   snapshotUrl: string;
-  /** HTTP status at capture time (`-` for a CDX revisit record). */
-  status: string;
+  /** HTTP status at capture time when known (`-` for a CDX revisit record). */
+  status?: string;
   /** Timestamp of the capture in YYYYMMDDHHMMSS format. */
   timestamp: string;
 }
 
 /** Paginated CDX history result. */
 export interface CdxHistoryResult {
-  /** True only when an exact-URL lookahead proves no further captures remain. */
-  complete?: boolean;
   /**
    * What paging by CDX's own key can omit — a wildcard url, or a key the server did not issue —
-   * led, when cursor storage was unavailable, by the fields to send beside the raw key returned.
+   * plus the fields needed to continue or restart if cursor storage was unavailable.
    */
   notice?: string;
   /** CDX records for this page. */
   records: CdxRecord[];
-  /** Opaque resume key for fetching the next page, if more records exist. */
+  /** Opaque resume key for fetching the next page, if available. */
   resumeKey?: string;
 }
 
@@ -85,7 +65,7 @@ export type RedirectDeadEnd =
 /** A link in a capture's page text. */
 export interface PageLink {
   /**
-   * UTF-16 offset in `SnapshotContent.text` where the link's first occurrence starts: its
+   * Absolute UTF-16 offset in the capture where the link's first occurrence starts: its
    * text, or for an occurrence with none (an image-only link), the end of the text before it.
    */
   offset: number;
@@ -105,6 +85,15 @@ export interface SnapshotContent {
    * `fetchContent` was asked for links, and empty for a capture that is not HTML.
    */
   links?: PageLink[] | undefined;
+  /** Counts through the scanned prefix and the first phrase match, for a paged read. */
+  page?: {
+    totalChars: number;
+    matchOffset?: number;
+    totalLinks?: number;
+    provisionalBase?: boolean;
+  };
+  /** The scan ran short of time after reaching the requested offset. */
+  partial?: boolean;
   /**
    * The archived redirects the replay followed to the served capture, in order; absent when
    * it passed through none. Wayback's own redirects to a nearest capture are not listed.
@@ -125,13 +114,13 @@ export interface SnapshotContent {
   /** HTTP status Wayback replayed the served capture with. */
   status: string;
   /**
-   * The capture's whole text, read from at most `REPLAY_BYTE_CEILING` bytes: an HTML page
+   * The requested text: an HTML page
    * stripped to plain text, or another text type's body as archived; empty for an archived
    * redirect an as-archived read ended on.
    */
   text: string;
   /** Capture timestamp (YYYYMMDDHHMMSS) read from `replayUrl`, when it carries one. */
   timestamp?: string | undefined;
-  /** Set when the body ran past the read ceiling: the text comes from this many leading bytes. */
+  /** When the read stopped before EOF, how many leading bytes were scanned. */
   truncatedAtBytes?: number | undefined;
 }

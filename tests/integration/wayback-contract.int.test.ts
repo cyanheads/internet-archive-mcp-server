@@ -10,8 +10,9 @@
  * @module tests/integration/wayback-contract.int.test
  */
 
+import type { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createInMemoryStorage,
@@ -25,6 +26,7 @@ import { getServerConfig } from '@/config/server-config.js';
 import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshots.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { initWaybackService } from '@/services/wayback/wayback-service.js';
+import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -48,7 +50,7 @@ const cdxRows =
 
 /** A capture replayed as a page: `body`, served as HTML unless `headers` say otherwise. */
 const replay =
-  (body: BodyInit, headers: Record<string, string> = {}) =>
+  (body: ConstructorParameters<typeof Response>[0], headers: Record<string, string> = {}) =>
   () =>
     new Response(body, { headers: { 'content-type': 'text/html', ...headers } });
 
@@ -74,18 +76,6 @@ const LOOKUP_FAILED_MESSAGE =
 /** The route a lookup that could not answer names: history mode, then the exact-timestamp read. */
 const NO_LOOKUP_ROUTE =
   /history mode, passing from and to around the timestamp, then read one with ia_get_snapshot and its exact 14-digit timestamp/;
-
-/** A responder that answers with `respond()` after `ms`, unless the request's signal aborts first. */
-const answerAfter =
-  (ms: number, respond: () => Response): FetchMockResponder =>
-  (request) =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => resolve(respond()), ms);
-      request.signal.addEventListener('abort', () => {
-        clearTimeout(timer);
-        reject(request.signal.reason);
-      });
-    });
 
 const UNAVAILABLE = () => new Response('Service Unavailable', { status: 503 });
 
@@ -195,6 +185,225 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+});
+
+describe('ia_find_snapshots mode-specific fields (#101)', () => {
+  const closest = { url: 'https://example.com/', mode: 'closest', timestamp: '20200101' } as const;
+  const answer = () =>
+    Response.json({
+      archived_snapshots: {
+        closest: {
+          available: true,
+          timestamp: '20200102000000',
+          url: 'http://web.archive.org/web/20200102000000/https://example.com/',
+          status: '200',
+        },
+      },
+    });
+
+  it('names just the ignored fields without reading their values or looking up the cursor', async () => {
+    routeAvailability(answer);
+    const plain = await runToolContract(iaFindSnapshots, closest);
+    const extra = await runToolContract(iaFindSnapshots, {
+      ...closest,
+      from: 'yesterday',
+      to: 'tomorrow',
+      status_filter: '404',
+      mimetype_filter: 'application/pdf',
+      collapse: 'urlkey',
+      resume_key: 'ia-history-v1/private',
+    });
+    const notice =
+      'Closest mode ignores from, to, status_filter, mimetype_filter, collapse, resume_key. Use history mode to apply them.';
+    expect(plain.structuredContent).toEqual({
+      snapshots: [
+        {
+          timestamp: '20200102000000',
+          replay_url: 'https://web.archive.org/web/20200102000000/https://example.com/',
+          statuscode: '200',
+        },
+      ],
+    });
+    expect(extra.structuredContent).toEqual({ ...(plain.structuredContent as object), notice });
+    expect(contentText(extra)).toContain(notice);
+    expect(contentText(extra)).not.toMatch(
+      /yesterday|tomorrow|404|application\/pdf|urlkey|private/,
+    );
+    expect(http.calls.map((c) => c.request.url)).toEqual([
+      http.calls[0]!.request.url,
+      http.calls[0]!.request.url,
+    ]);
+  });
+
+  it('joins a history timestamp notice to empty-page guidance without parsing it', async () => {
+    routeCdx(cdxRows());
+    const result = await runToolContract(iaFindSnapshots, {
+      ...closest,
+      mode: 'history',
+      timestamp: 'yesterday',
+    });
+    const notice =
+      'History mode ignores timestamp. Set the date range with from and to. The Wayback Machine lists no captures of this URL.';
+    expect(result.structuredContent).toEqual({ snapshots: [], notice });
+    expect(contentText(result)).toContain(notice);
+    expect(calls(isCdx)).toHaveLength(1);
+    expect(new URL(http.calls[0]!.request.url).searchParams.has('timestamp')).toBe(false);
+  });
+
+  it('keeps schema validation even on fields the selected mode does not read', async () => {
+    for (const field of [
+      { status_filter: 'ok' },
+      { mimetype_filter: 'pdf' },
+      { collapse: 'none' },
+    ]) {
+      const result = await runToolContract(iaFindSnapshots, { ...closest, ...field });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(contentText(result)).toContain(Object.keys(field)[0]);
+    }
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('gives blank fields and a history URL’s embedded timestamp no effect or notice', async () => {
+    routeAvailability(answer);
+    routeCdx(cdxRows(['20200102000000', 'https://example.com/', '200']));
+    const plain = await runToolContract(iaFindSnapshots, closest);
+    const blank = await runToolContract(iaFindSnapshots, {
+      ...closest,
+      from: ' ',
+      to: '',
+      status_filter: '',
+      mimetype_filter: '',
+      collapse: '',
+      resume_key: '  ',
+    });
+    expect(blank.structuredContent).toEqual(plain.structuredContent);
+    expect(blank.content).toEqual(plain.content);
+    const history = await runToolContract(iaFindSnapshots, {
+      url: 'https://web.archive.org/web/20230303000000/https://example.com/',
+      mode: 'history',
+      timestamp: ' ',
+    });
+    expect(history.structuredContent).toMatchObject({
+      snapshots: [{ timestamp: '20200102000000' }],
+    });
+    expect(history.structuredContent).not.toHaveProperty('notice');
+    expect(new URL(calls(isCdx)[0]!.request.url).searchParams.has('from')).toBe(false);
+  });
+});
+
+describe('Wayback capture identity (#106)', () => {
+  const url = 'https://example.com/';
+  const timestamp = '20170102000000';
+  const replayUrl = 'https://web.archive.org/web/20170102000000/https://example.com/';
+  const input = { url, mode: 'closest', timestamp: '2017' } as const;
+  const header = ['original', 'statuscode', 'timestamp'];
+  const unusable = [header, [url, '200', timestamp], ['   ', '301', '20160101000000']];
+
+  it.each([
+    { available: false },
+    { timestamp: '2020' },
+    { timestamp: 20170102000000 },
+    { url: [replayUrl] },
+    { url: 'https://web.archive.org/help' },
+  ])(
+    'falls back for an unusable Availability capture %o and prefers the 200 by header',
+    async (change) => {
+      routeAvailability(() =>
+        Response.json({
+          archived_snapshots: { closest: { url: replayUrl, timestamp, ...change } },
+        }),
+      );
+      routeCdx(() =>
+        Response.json([
+          header,
+          [url, '301', timestamp],
+          ['https://example.com/b', '200', '20161231000000'],
+        ]),
+      );
+      const result = await runToolContract(iaFindSnapshots, input);
+      expect(result.structuredContent).toEqual({
+        snapshots: [
+          {
+            timestamp: '20161231000000',
+            statuscode: '200',
+            replay_url: 'https://web.archive.org/web/20161231000000/https://example.com/b',
+          },
+        ],
+      });
+      expect(contentText(result)).toContain('**Status:** 200');
+      expect(calls(isCdx)).toHaveLength(1);
+    },
+  );
+
+  it.each(['Availability', 'CDX'])(
+    'omits an unknown %s status on both surfaces',
+    async (source) => {
+      routeAvailability(
+        source === 'CDX'
+          ? EMPTY_AVAILABILITY
+          : () =>
+              Response.json({
+                archived_snapshots: { closest: { url: replayUrl, timestamp, available: true } },
+              }),
+      );
+      routeCdx(() =>
+        Response.json([
+          ['timestamp', 'original'],
+          [timestamp, url],
+        ]),
+      );
+      const result = await runToolContract(iaFindSnapshots, input);
+      expect(result.structuredContent).toStrictEqual({
+        snapshots: [{ timestamp, replay_url: replayUrl }],
+      });
+      expect(contentText(result)).toContain(replayUrl);
+      expect(contentText(result)).not.toContain('**Status:**');
+      expect(calls(isCdx)).toHaveLength(source === 'CDX' ? 1 : 0);
+    },
+  );
+
+  it('retries a malformed lookahead before returning any capture or cursor', async () => {
+    routeCdx(() => Response.json([...unusable, [], ['KEY']]));
+    const result = await runWithRetries(() =>
+      runToolContract(iaFindSnapshots, {
+        url: 'example.com/*',
+        mode: 'history',
+        limit: 1,
+      }),
+    );
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'cdx_unavailable', retryAttempts: 4 } },
+    });
+    expect(contentText(result)).toContain(hint(iaFindSnapshots.errors, 'cdx_unavailable'));
+    expect(contentText(result)).not.toContain('Resume Key');
+    expect(calls(isCdx)).toHaveLength(4);
+  });
+
+  it.each([
+    ['find', 'empty', 'cdx_unavailable'],
+    ['find', 'error', 'availability_unavailable'],
+    ['read', 'empty', 'content_fetch_failed'],
+  ])(
+    'validates past the preferred 200 for %s after %s Availability as %s',
+    async (kind, answer, reason) => {
+      routeAvailability(
+        answer === 'empty'
+          ? EMPTY_AVAILABILITY
+          : () => Response.json({ error: { code: 'timeout' } }),
+      );
+      routeCdx(() => Response.json(unusable));
+      const result =
+        kind === 'find'
+          ? await runToolContract(iaFindSnapshots, input)
+          : await runToolContract(iaGetSnapshot, { url, timestamp: '2017' });
+      expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
+      expect(contentText(result)).toContain(reason);
+      expect(calls(isCdx)).toHaveLength(1);
+      expect(calls(isReplay)).toHaveLength(0);
+    },
+  );
 });
 
 describe('ia_find_snapshots closest mode', () => {
@@ -661,6 +870,79 @@ describe('ia_find_snapshots history-mode limit above the 10,000 cap', () => {
       ...input,
     });
 
+  it('combines the wildcard boundary, timestamp, clamp and continuation on both surfaces (#101, #103)', async () => {
+    routeCdx(cdxHistory(10_001));
+    const result = await history({ url: '*.example.com', limit: 20_000, timestamp: 'yesterday' });
+    const page = historyOf(result);
+    expect(sentLimits()).toEqual(['10001']);
+    expect(page.snapshots).toHaveLength(10_000);
+    expect(page).toMatchObject({
+      truncated: true,
+      shown: 10_000,
+      cap: 10_000,
+      resume_key: expect.stringMatching(/^ia-history-v1\//),
+    });
+    for (const part of [
+      'History mode ignores timestamp',
+      'above the cap',
+      'next page',
+      'can omit the row',
+    ]) {
+      expect(page.notice).toContain(part);
+      expect(contentText(result)).toContain(part);
+    }
+    expect(contentText(result)).not.toContain('yesterday');
+  });
+
+  it.each(['example.com', 'example.com/*'])(
+    'keeps verified captures for %s when neither storage nor CDX can give a usable key (#103)',
+    async (url) => {
+      const { state } = createMockContext();
+      vi.spyOn(state, 'set').mockRejectedValue(serviceUnavailable('store unavailable'));
+      const definition: typeof iaFindSnapshots = {
+        ...iaFindSnapshots,
+        handler: (input, ctx) => iaFindSnapshots.handler(input, { ...ctx, state }),
+      };
+      const first = cdxRows(
+        ['20150101000000', 'http://example.com/', '200'],
+        ['20150102000000', 'http://example.com/', '200'],
+      );
+      routeCdx(inSequence(first, () => new Response(null, { status: 403 })));
+      const result = await runToolContract(definition, {
+        url,
+        mode: 'history',
+        limit: 1,
+        from: '2015',
+        timestamp: 'ignored',
+      });
+      expect(sentLimits()).toEqual(['2', '1']);
+      expect(historyOf(result).snapshots).toMatchObject([{ timestamp: '20150101000000' }]);
+      for (const field of ['truncated', 'resume_key', 'cap', 'shown'])
+        expect(result.structuredContent).not.toHaveProperty(field);
+      for (const phrase of [
+        'ignores timestamp',
+        'another capture',
+        'no continuation',
+        'from "2015"',
+      ]) {
+        expect(historyOf(result).notice).toContain(phrase);
+        expect(contentText(result)).toContain(phrase);
+      }
+      expect(contentText(result)).toContain('20150101000000');
+      expect(contentText(result)).not.toMatch(/20150102000000|does not serve|Resume Key/);
+    },
+  );
+
+  it('does not claim a continuation on a full, final wildcard page (#103)', async () => {
+    routeCdx(cdxHistory(1));
+    const result = await history({ url: 'example.com/*', limit: 1 });
+    expect(historyOf(result).snapshots).toHaveLength(1);
+    for (const field of ['notice', 'truncated', 'resume_key'])
+      expect(result.structuredContent).not.toHaveProperty(field);
+    expect(contentText(result)).not.toMatch(/truncated|Narrow from and to|Resume Key/);
+    expect(sentLimits()).toEqual(['2']);
+  });
+
   it('sends limit 20000 to CDX as 10000 and discloses the cap with the resume_key', async () => {
     routeCdx(cdxHistory(25_000));
 
@@ -698,25 +980,27 @@ describe('ia_find_snapshots history-mode limit above the 10,000 cap', () => {
     expect(atCap.notice).not.toContain('above the cap');
   });
 
-  it('serves the 150,000 ceiling at 10,000', async () => {
+  it.each([150_000, 150_001])('serves limit %i at 10,000', async (limit) => {
     routeCdx(cdxHistory(25_000));
 
-    const result = await history({ limit: 150_000 });
+    const result = await history({ limit });
 
     expect(sentLimits()).toEqual(['10001']);
     expect(historyOf(result)).toMatchObject({ truncated: true, shown: 10_000, cap: 10_000 });
   });
 
-  it('sets no truncation or notice when the clamp withheld nothing', async () => {
-    routeCdx(cdxHistory(42));
+  it.each([0, 42])('discloses the clamp without truncating a page of %i', async (count) => {
+    routeCdx(cdxHistory(count));
 
     const result = await history({ limit: 20_000 });
 
     expect(sentLimits()).toEqual(['10001']);
     const out = historyOf(result);
-    expect(out.snapshots).toHaveLength(42);
+    expect(out.snapshots).toHaveLength(count);
     expect(out).not.toHaveProperty('truncated');
-    expect(out).not.toHaveProperty('notice');
+    expect(out.notice).toContain('limit 20000 is above the cap of 10,000 per call');
+    expect(contentText(result)).toContain('limit 20000 is above the cap of 10,000 per call');
+    if (!count) expect(out.notice).toContain('No captures');
     expect(out).not.toHaveProperty('resume_key');
   });
 
@@ -738,7 +1022,7 @@ describe('ia_find_snapshots history-mode limit above the 10,000 cap', () => {
   });
 
   it.each([
-    ['above the 150,000 ceiling', 150_001, 'limit: Too big: expected number to be <=150000'],
+    ['unsafe', 2 ** 53, 'limit: Too big'],
     ['zero', 0, 'limit: Too small: expected number to be >=1'],
     ['a non-integer', 2.5, 'limit: Invalid input: expected int'],
   ])('rejects limit %s at the schema, with no request', async (_label, limit, named) => {
@@ -866,7 +1150,7 @@ describe('ia_find_snapshots collapsed cursor contract', () => {
         ...(selected.length > limit ? [[], ['RAW_SKIPS_BOUNDARY']] : []),
       ]);
     });
-    const base = { url: 'example.com', mode: 'history' };
+    const base = { url: 'example.com', mode: 'history' } as const;
     const first = await runToolContract(definition, {
       ...base,
       collapse: 'timestamp:6',
@@ -966,7 +1250,12 @@ describe('ia_find_snapshots collapsed cursor contract', () => {
   it('answers a CDX key whose next page is empty with the continuation notice, then the omission notice', async () => {
     let empty = false;
     routeCdx(() => Response.json(empty ? [] : [header, rows[0]]));
-    const continuation = { url: 'example.com/*', mode: 'history', resume_key: 'RAW', limit: 10 };
+    const continuation = {
+      url: 'example.com/*',
+      mode: 'history',
+      resume_key: 'RAW',
+      limit: 10,
+    } as const;
     // The final non-empty page carries the omission notice alone.
     const omission = out(await runToolContract(iaFindSnapshots, continuation)).notice;
     expect(omission).toContain('can omit the row at each page boundary');
@@ -1048,10 +1337,11 @@ describe('ia_find_snapshots history mode by media type (#81)', () => {
         ctx: Parameters<typeof iaFindSnapshots.handler>[1],
       ) => iaFindSnapshots.handler(input, { ...ctx, state: shared.state }),
     };
-    const history = { url: PREFIX, mode: 'history', limit: 5 };
+    const history = { url: PREFIX, mode: 'history', limit: 5 } as const;
 
     const first = await runToolContract(definition, {
       ...history,
+      limit: 4,
       collapse: 'urlkey',
       mimetype_filter: 'Application/PDF',
     });
@@ -1071,19 +1361,22 @@ describe('ia_find_snapshots history mode by media type (#81)', () => {
       resume_key: out(first).resume_key,
     });
 
+    // The fifth PDF on CDX's first page starts both continuations, even as the caller changes limit.
+    const continued = [PAGE_ONE[5]!, ...PAGE_TWO.slice(1, 5)];
     for (const [page, listed] of [
-      [first, PAGE_ONE],
-      [second, PAGE_TWO],
-      [repeated, PAGE_TWO],
+      [first, PAGE_ONE.slice(1, 5)],
+      [second, continued],
+      [repeated, continued],
     ] as const) {
       expect(page.isError, contentText(page)).toBeFalsy();
       expect(out(page).snapshots.map((s) => [s.original_url, s.mimetype])).toEqual(
-        listed.slice(1, 6).map((r) => [r[0], r[1]]),
+        listed.map((r) => [r[0], r[1]]),
       );
       expect(out(page).resume_key).toMatch(/^ia-history-v1\//);
       expect(out(page).notice).toContain('can omit the row at each page boundary');
       const text = contentText(page);
-      expect(text.match(/\*\*MIME:\*\* application\/pdf/g)).toHaveLength(5);
+      expect(text.match(/\*\*MIME:\*\* application\/pdf/g)).toHaveLength(listed.length);
+      for (const [original] of listed) expect(text).toContain(`<${original}>`);
       expect(text).toContain(`**Resume Key:** ${out(page).resume_key}`);
     }
     const sent = calls(isCdx).map((c) => new URL(c.request.url).searchParams);
@@ -1338,7 +1631,10 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
    * Every page of `query` at `limit`, following each resume_key with limit alone, through one
    * state store as a session's cursors persist between its calls.
    */
-  const walk = async (query: Record<string, unknown>, limit: number): Promise<ToolResult[]> => {
+  const walk = async (
+    query: z.input<typeof iaFindSnapshots.input>,
+    limit: number,
+  ): Promise<ToolResult[]> => {
     const shared = createMockContext();
     const definition = {
       ...iaFindSnapshots,
@@ -1390,7 +1686,7 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
         from: '2015',
         to: '2015',
         collapse: 'digest',
-      };
+      } as const;
       const unpaged = await runToolContract(iaFindSnapshots, { ...query, ...filter });
       expect(joined([unpaged])).toEqual(listing);
       for (let limit = 1; limit <= listing.length; limit++) {
@@ -1488,8 +1784,8 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
   });
 
   it('pages a url ending in * under urlkey by CDX’s own key under a server resume_key, which alone keeps the query, with its notice on both surfaces', async () => {
-    // CDX's two pages of info.cern.ch/hypertext/WWW/Summary* at limit 4, captured on 2026-11-22:
-    // its timestamps, statuses, and originals, with digests cut short and one length throughout.
+    /** Four rows plus a key even though the server asks for five. Rows captured at limit 4
+     * on 2026-11-22, with digests cut short and one length throughout. */
     const keyOne =
       'eJxLztBJTi3K08nMS8vX1M-oLEgtKkmtKNEvLy_XLy7NzU0sqtTLKMnNMcrLTM0pTs1TMDIwMjIwNDI0MDc0MzICAOm2FW0';
     const summary = 'http://info.cern.ch/hypertext/WWW/Summary.html';
@@ -1528,7 +1824,7 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
       mode: 'history',
       collapse: 'urlkey',
       limit: 4,
-    };
+    } as const;
     const shared = createMockContext();
     const definition = {
       ...iaFindSnapshots,
@@ -1558,7 +1854,7 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
     expect(out(second).resume_key).not.toBe(out(first).resume_key);
     expect(sentParams()).toEqual([
       expect.not.objectContaining({ resumeKey: expect.anything() }),
-      expect.objectContaining({ collapse: 'urlkey', limit: '4', resumeKey: keyOne }),
+      expect.objectContaining({ collapse: 'urlkey', limit: '5', resumeKey: keyOne }),
     ]);
   });
 
@@ -2781,6 +3077,262 @@ describe('ia_get_snapshot by the replay’s media type (#49)', () => {
   });
 });
 
+describe('ia_get_snapshot streamed pages (#108)', () => {
+  const read = (params: Record<string, unknown>, signal?: AbortSignal) =>
+    runToolContract(
+      iaGetSnapshot,
+      { url: 'https://example.org/abc', timestamp: '20170102000000', ...params },
+      signal ? { context: { signal } } : {},
+    );
+  const size = 4_194_304;
+
+  it.each(['text/plain', 'application/json', 'application/xml', 'text/javascript', 'text/html'])(
+    'walks %s across the first window with no gap and confirms the final boundary',
+    async (media) => {
+      const tail = '😀AfterLongText';
+      const start = size - 1;
+      routeReplay(replay('x'.repeat(start) + tail, { 'content-type': media }));
+      const params = { as_archived: true, max_chars: 5 };
+      const parts: string[] = [];
+      for (const offset of [start, start + 5, start + 10, start + 15]) {
+        const result = await read({ ...params, char_offset: offset });
+        const page = iaGetSnapshot.output.parse(result.structuredContent);
+        expect(page.char_offset).toBe(offset);
+        expect(page.has_more).toBe(offset < start + 10);
+        expect(page.total_chars).toBe(start + 15);
+        parts.push(page.text);
+        expect(contentText(result)).toContain(page.text);
+      }
+      expect(parts.join('')).toBe(tail);
+      const hit = await read({ ...params, find: '😀After' });
+      expect(hit.structuredContent).toMatchObject({ match_offset: start, text: '😀Aft' });
+    },
+  );
+
+  it('reads a split entity, preserves cell-edge tabs and resolves a late base across the first window', async () => {
+    const head = '<a href="x"><img></a><td>First<br></td><td><p><a href="y">';
+    const html =
+      head +
+      ' '.repeat(size - head.length - 3) +
+      '&amp;Label</a></p></td><base href="/a/"><a href="x">Again</a><a href="z"><img></a>';
+    routeReplay(replay(html));
+    const result = await read({ include_links: true });
+    expect(result.structuredContent).toMatchObject({
+      text: 'First\t&Label\nAgain',
+      total_links: 3,
+      has_more: false,
+      links: [
+        { url: 'https://example.org/a/x', text: 'Again' },
+        { url: 'https://example.org/a/y', text: '&Label' },
+        { url: 'https://example.org/a/z', text: '' },
+      ],
+    });
+    expect(contentText(result)).toContain('[Again](<https://example.org/a/x>)');
+  });
+
+  it('renders every link on a large page on both surfaces', async () => {
+    const anchors = Array.from({ length: 135_000 }, (_, i) => `<a href="/${i}"></a>`).join('');
+    routeReplay(replay(anchors));
+    const result = await read({ include_links: true });
+    const page = iaGetSnapshot.output.parse(result.structuredContent);
+    expect(page.links).toHaveLength(135_000);
+    expect(page.links?.at(-1)?.url).toBe('https://example.org/134999');
+    expect(contentText(result)).toContain('(<https://example.org/134999>)');
+  });
+
+  it('qualifies link resolution when the scan can still reach a base on a later page', async () => {
+    const html = `<a href="x">One</a>Two<script>${'x'.repeat(size)}</script><base href="/late/">`;
+    routeReplay(replay(html));
+    const first = await read({ max_chars: 3, include_links: true });
+    expect(first.structuredContent).toMatchObject({
+      links: [{ text: 'One', url: 'https://example.org/x' }],
+      notice: expect.stringContaining('relative links'),
+    });
+    expect(contentText(first)).toContain('relative links');
+    const full = await read({ include_links: true });
+    expect(full.structuredContent).toMatchObject({
+      links: [{ text: 'One', url: 'https://example.org/late/x' }],
+      has_more: false,
+    });
+    expect(contentText(full)).not.toContain('relative links');
+  });
+
+  it.each([
+    ['<base href="/known/"><a href="x">One</a>', true, 'text/html'],
+    ['<a href="https://example.com/x">One</a>', true, 'text/html'],
+    ['<a href="x">One</a>', false, 'text/html'],
+    ['<a href="x">One</a>', true, 'text/plain'],
+  ] as const)('omits a base warning for %s with links %s in %s', async (start, links, type) => {
+    routeReplay(replay(start + 'x'.repeat(size), { 'content-type': type }));
+    const page = await read({ include_links: links, max_chars: 1, as_archived: true });
+    expect(page.structuredContent).toMatchObject({ has_more: true });
+    expect(contentText(page)).toContain('The scan stopped');
+    expect(contentText(page)).not.toContain('relative links');
+  });
+
+  it('qualifies a relative refresh target even without links before the base is known', async () => {
+    const html = `<meta http-equiv="refresh" content="0;url=next">Page${'x'.repeat(size)}`;
+    routeReplay(replay(html));
+    const result = await read({ max_chars: 2, as_archived: true });
+    expect(result.structuredContent).toMatchObject({
+      redirect_target: 'https://example.org/next',
+      notice: expect.stringContaining('redirect_target'),
+    });
+    expect(contentText(result)).toContain('redirect_target');
+  });
+
+  it('remembers every earlier URL and selects labels by their first occurrence after spilling', async () => {
+    const links = Array.from({ length: 33000 }, (_, i) => `<a href="/${i}">A</a>`).join('');
+    routeReplay(
+      replay(
+        links +
+          '<script>' +
+          'x'.repeat(size) +
+          '</script><p><a href="/0">B</a><a href="/new">Here</a><a href="/new">There</a><a href="/end"></a>',
+      ),
+    );
+    const result = await read({ find: 'Here', include_links: true });
+    expect(result.structuredContent).toMatchObject({
+      text: 'Here There',
+      total_links: 33002,
+      links: [
+        { url: 'https://example.org/new', text: 'Here' },
+        { url: 'https://example.org/end', text: '' },
+      ],
+    });
+    expect(contentText(result)).toContain('[Here](<https://example.org/new>)');
+  });
+
+  it('streams past a long unused attribute and preserves later attributes', async () => {
+    const html = `<a data-note="${'x'.repeat(size + 10)}" href="/next">Next</a>`;
+    routeReplay(replay(html));
+    const result = await read({ include_links: true });
+    expect(result.structuredContent).toMatchObject({
+      text: 'Next',
+      links: [{ text: 'Next', url: 'https://example.org/next' }],
+    });
+  });
+
+  it('reports a required attribute over the bound only when the requested scan needs it', async () => {
+    const html = `A B<a href="${'x'.repeat(size + 10)}">Next</a>`;
+    routeReplay(replay(html));
+    expect((await read({ max_chars: 1, include_links: true })).structuredContent).toMatchObject({
+      text: 'A',
+      has_more: true,
+    });
+    expect((await read({})).structuredContent).toMatchObject({ text: 'A BNext', has_more: false });
+    const failure = await read({ include_links: true });
+    expect(failure.structuredContent).toMatchObject({
+      error: { data: { reason: 'content_fetch_failed', retryable: false } },
+    });
+    expect(contentText(failure)).toContain('4,194,304 characters');
+    expect(contentText(failure)).toContain('without include_links');
+  });
+
+  it('finds past markup and preserves a column break, a citation and its live counterpart', async () => {
+    const copy = 'https://web.archive.org/web/20000408223908/https://archive.org/about/index.html';
+    const live = 'https://archive.org/about/index.html';
+    const html = `<p>One</p><script>${'x'.repeat(size)}</script><tr><td>A<br></td><td></td><td><p><a href="${copy}">Two</a></p></td><td><a href="${live}">Live</a></td></tr>`;
+    routeReplay(replay(html));
+    const result = await read({ find: 'Two', as_archived: true, include_links: true });
+    expect(result.structuredContent).toMatchObject({
+      text: 'Two\tLive',
+      char_offset: 7,
+      match_offset: 7,
+      total_chars: 15,
+      has_more: false,
+      total_links: 2,
+      links: [
+        { text: 'Two', url: copy },
+        { text: 'Live', url: live },
+      ],
+    });
+    expect(contentText(result)).toContain('Two\tLive');
+    expect(contentText(result)).toContain(`[Two](<${copy}>)`);
+    expect(contentText(result)).toContain('**Match Offset:** 7');
+  });
+
+  it('reads a long plain-text match from its first character through arbitrary whitespace', async () => {
+    const text = `A${' '.repeat(size + 100)}B`;
+    routeReplay(replay(text, { 'content-type': 'text/plain' }));
+    const result = await read({ find: 'a b', max_chars: 3, as_archived: true });
+    expect(result.structuredContent).toMatchObject({
+      text: 'A  ',
+      match_offset: 0,
+      has_more: true,
+    });
+    expect(contentText(result)).toContain('next offset: 3');
+    const miss = await read({ find: 'a c', as_archived: true });
+    expect(miss.structuredContent).toMatchObject({
+      text: '',
+      total_chars: size + 102,
+      has_more: false,
+    });
+    expect(contentText(miss)).toContain('No match');
+  });
+
+  it('keeps an interrupted page and advances only by returned text', async () => {
+    routeReplay(stall(`<script>${'x'.repeat(size)}</script><p>First</p>`));
+    const result = await runWithRetries(() => read({ max_chars: 40 }));
+    expect(result.structuredContent).toMatchObject({
+      text: 'First',
+      has_more: true,
+      total_chars: 5,
+    });
+    expect(contentText(result)).toContain('scan incomplete, check for more (next offset: 5)');
+    expect(contentText(result)).toContain('char_offset 5');
+    expect(contentText(result)).toContain('timed out');
+  });
+
+  it('preserves a confirmed match before the whole-call deadline after a slow redirect', async () => {
+    const capture = 'https://web.archive.org/web/20170102000001/https://example.org/abc';
+    const body = stall(`<script>${'x'.repeat(size)}</script><p>First word</p>`);
+    if (typeof body !== 'function') throw new Error('Expected a stalled response factory');
+    routeReplay(inSequence(answerAfter(29_000, nearestCapture(capture)), body));
+    const result = await runWithRetries(() => read({ find: 'word' }));
+    expect(result.structuredContent).toMatchObject({
+      text: 'word',
+      match_offset: 6,
+      has_more: true,
+    });
+    expect(contentText(result)).toContain('char_offset 10');
+    expect(contentText(result)).toContain('timed out');
+  });
+
+  it.each([{ find: 'First word' }, { char_offset: 10 }])(
+    'fails without guessing a continuation or a miss for %o',
+    async (params) => {
+      routeReplay(stall(`<script>${'x'.repeat(size)}</script><p>First</p>`));
+      const result = await runWithRetries(() => read(params));
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          data: {
+            reason: 'content_fetch_failed',
+            recovery: { hint: expect.stringContaining('same char_offset') },
+          },
+        },
+      });
+      expect(contentText(result)).toContain('same char_offset');
+      expect(contentText(result)).not.toContain('No match');
+      expect(calls(isReplay)).toHaveLength(1);
+    },
+  );
+
+  it('never turns caller cancellation into a partial page', async () => {
+    const controller = new AbortController();
+    routeReplay(stall(`<script>${'x'.repeat(size)}</script><p>First</p>`));
+    vi.useFakeTimers();
+    const pending = read({}, controller.signal);
+    await vi.advanceTimersByTimeAsync(10);
+    controller.abort();
+    const result = await pending;
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.RequestCancelled },
+    });
+    expect(contentText(result)).toMatch(/cancel|abort/i);
+  });
+});
+
 describe('ia_get_snapshot paging (#44)', () => {
   const PAGE = getServerConfig().maxSnapshotChars;
   const WW2 = { url: 'https://en.wikipedia.org/wiki/World_War_II', timestamp: '20200101030920' };
@@ -3674,13 +4226,6 @@ describe('one call deadline spans every request a Wayback call chains (#55)', ()
 
   const CDX_CAPTURE = cdxRows(['20200101000000', 'https://example.com/', '200']);
 
-  /** Answers each request with the next responder, repeating the last. */
-  const inSequence = (...sequence: FetchMockResponder[]): FetchMockResponder => {
-    let n = 0;
-    return (request, ...rest) =>
-      (sequence[Math.min(n++, sequence.length - 1)] as FetchMockResponder)(request, ...rest);
-  };
-
   const getLookup = (signal?: AbortSignal) =>
     runToolContract(
       iaGetSnapshot,
@@ -4498,7 +5043,7 @@ describe('Wayback log level for an upstream non-2xx', () => {
   /** The fetch's own records of an HTTP `status` answer, by level. */
   const statusRecords = (status: number) => {
     const pattern = new RegExp(`^Fetch failed for .* with status ${status}\\.$`);
-    const matching = (spy: typeof error) =>
+    const matching = (spy: { mock: { calls: readonly unknown[][] } }) =>
       spy.mock.calls.filter(([message]) => typeof message === 'string' && pattern.test(message));
     return { error: matching(error).length, debug: matching(debug).length };
   };
@@ -5409,6 +5954,30 @@ describe('ia_get_snapshot as_archived (#87)', () => {
     expect(contentText(plain)).not.toContain('Redirect Target');
     expect(archived.structuredContent).toMatchObject({ replay_url: RAW, redirect_target: TARGET });
     expect(replayUrls()).toEqual([PLAIN, www, RAW]);
+  });
+
+  it('continues and reports a miss on the URL Wayback served after its own redirect', async () => {
+    const www = `https://web.archive.org/web/20250201213328/${TARGET}`;
+    http.route({ match: PLAIN, respond: nearestCapture(www) });
+    http.route({ match: www, respond: replay('<p>Alpha Beta</p>') });
+    routeUnrouted();
+    const input = { url: URL_ASKED, timestamp: TS, max_chars: 5 };
+    const first = await runToolContract(iaGetSnapshot, input);
+    const missed = await runToolContract(iaGetSnapshot, { ...input, find: 'missing' });
+    for (const result of [first, missed]) {
+      expect(result.structuredContent).toMatchObject({
+        replay_url: www,
+        notice: expect.stringContaining(TARGET),
+      });
+      expect(contentText(result)).toContain(`\`${TARGET}\``);
+    }
+    const next = await runToolContract(iaGetSnapshot, {
+      url: TARGET,
+      timestamp: '20250201213328',
+      char_offset: 5,
+    });
+    expect(next.structuredContent).toMatchObject({ text: ' Beta', has_more: false });
+    expect(replayUrls()).toEqual([PLAIN, www, PLAIN, www, www]);
   });
 
   it('follows Wayback’s own redirect from a timestamp that is no capture to the capture, keeping the id_ form', async () => {

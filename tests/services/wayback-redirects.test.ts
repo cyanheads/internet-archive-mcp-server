@@ -62,16 +62,14 @@ const nearest =
  * The replay of a capture that is itself an archived redirect: the status the site sent,
  * the capture's Memento-Datetime, and its `Location` as Wayback rewrote it, if it had one.
  */
-const archived =
-  (status: number, timestamp: string, location?: string): FetchMockResponder =>
-  () =>
-    new Response(null, {
-      status,
-      headers: {
-        'memento-datetime': httpDate(timestamp),
-        ...(location !== undefined && { location }),
-      },
-    });
+const archived = (status: number, timestamp: string, location?: string) => () =>
+  new Response(null, {
+    status,
+    headers: {
+      'memento-datetime': httpDate(timestamp),
+      ...(location !== undefined && { location }),
+    },
+  });
 
 /** A capture replayed as an HTML page. */
 const page =
@@ -1234,7 +1232,8 @@ describe('fetchContent on the runtime’s own fetch (#63)', () => {
           location: '/web/20250805171636/http://redirected.example.org/',
           'memento-datetime': 'Tue, 05 Aug 2025 17:16:36 GMT',
         });
-        return res.end();
+        res.end();
+        return;
       }
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end('<p>page of the target</p>');

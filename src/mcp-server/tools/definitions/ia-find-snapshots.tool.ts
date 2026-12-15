@@ -6,6 +6,8 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
+import { pageSizeInput } from '@/config/server-config.js';
+import { pageSize } from '@/mcp-server/tools/page-size.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
 import type { CdxHistoryResult } from '@/services/wayback/types.js';
 import { readCaptureTarget } from '@/services/wayback/wayback-capture-url.js';
@@ -22,9 +24,6 @@ const WAYBACK_WEB = 'https://web.archive.org/web';
 /** CDX records returned per call. A larger history-mode `limit` is sent to CDX as this cap. */
 const LIMIT_CAP = 10_000;
 
-/** The largest `limit` accepted: the CDX server's documented per-query maximum. */
-const LIMIT_CEILING = 150_000;
-
 /** The `[field, value]` pairs of `fields` whose value is set, in order. */
 const setFields = (fields: Record<string, string | undefined>): [string, string][] =>
   Object.entries(fields).filter((entry): entry is [string, string] => entry[1] !== undefined);
@@ -38,9 +37,7 @@ const rangeInverted = (from: string | undefined, to: string | undefined): boolea
   from !== undefined && to !== undefined && from.padEnd(14, '0') > to.padEnd(14, '9');
 
 /**
- * The one notice for a history page CDX listed no rows for — why it holds no captures, then
- * the continuation limitation the service reported, if any — since the framework keeps only
- * the last notice set. It names fields and quotes only values as sent to CDX (digits, a status
+ * Why a history page holds no captures. Quote only values as sent to CDX (digits, a status
  * code, and a lowercased media type), never the URL: a notice renders as live Markdown.
  */
 function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): string {
@@ -71,7 +68,7 @@ function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): str
         ].join(', or ');
     why = `No captures ${under ? `under this ${under}` : 'of this URL'} match ${sent.map(([field, value]) => `${field} "${value}"`).join(', ')}; ${remedy}.`;
   }
-  return page.notice ? `${why} ${page.notice}` : why;
+  return why;
 }
 
 export const iaFindSnapshots = tool('ia_find_snapshots', {
@@ -137,14 +134,10 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .describe(
         'Filter CDX results to one media type (history mode only): "type/subtype" as CDX lists it, such as "application/pdf", matched in any case and whether or not CDX lists parameters after it, or "unk" for captures CDX recorded no usable type for. A recapture of unchanged content is a "warc/revisit" row, which a filter for the page\'s own type leaves out. It applies alongside status_filter, before the collapse: with collapse "urlkey", a url ending in "*" lists each URL under the prefix that has a capture of that type.',
       ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(LIMIT_CEILING)
+    limit: pageSizeInput(LIMIT_CAP)
       .default(100)
       .describe(
-        'Maximum number of CDX records to return (history mode only, default 100). One call returns at most 10,000: a larger value (up to 150,000) is served as 10,000, and the resume_key continues from there.',
+        'Maximum number of CDX records to return (history mode only, default 100). One call returns at most 10,000. By default a larger request is served at 10,000 with a notice. Pass resume_key to continue.',
       ),
     collapse: z
       .union([
@@ -210,7 +203,9 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
     truncated: z
       .boolean()
       .optional()
-      .describe('True when the snapshot list was capped at the limit.'),
+      .describe(
+        'True when a full history page has a resume_key. A shorter page can also have a key.',
+      ),
     shown: z.number().optional().describe('Number of snapshots returned.'),
     cap: z
       .number()
@@ -220,7 +215,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .string()
       .optional()
       .describe(
-        "Why a history page holds no snapshots (no captures of the URL or under its wildcard, none matching the from, to, status_filter, or mimetype_filter sent, or none left past resume_key), pagination guidance, cap disclosure, that cursor storage is unavailable and which fields to send with the raw CDX key returned, or what CDX's own continuation can omit for a wildcard url or a raw CDX key, joined into one notice when several apply.",
+        "Fields ignored by the selected mode, why a history page holds no snapshots (no captures of the URL or under its wildcard, none matching the from, to, status_filter, or mimetype_filter sent, or none left past resume_key), pagination guidance, cap disclosure, which fields to repeat with a raw key or when a known continuation could not be recovered after a storage failure, or what CDX's own continuation can omit for a wildcard url or a raw CDX key, joined into one notice when several apply.",
       ),
   },
 
@@ -346,13 +341,27 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       // No timestamp, from either source, looks up the latest capture.
       const result = await svc.findClosest(url, timestamp, ctx, deadline);
       ctx.log.info('Closest snapshot found', { url, timestamp: result.timestamp });
+      const historyFields = [
+        'from',
+        'to',
+        'status_filter',
+        'mimetype_filter',
+        'collapse',
+        'resume_key',
+      ] as const;
+      const ignored = historyFields.filter((field) => input[field]?.trim());
+      if (ignored.length) {
+        ctx.enrich.notice(
+          `Closest mode ignores ${ignored.join(', ')}. Use history mode to apply ${ignored.length === 1 ? 'it' : 'them'}.`,
+        );
+      }
 
       return {
         snapshots: [
           {
             timestamp: result.timestamp,
             replay_url: result.snapshotUrl,
-            statuscode: result.status,
+            ...(result.status && { statuscode: result.status }),
           },
         ],
       };
@@ -360,7 +369,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
 
     // history mode
     const collapseParam = input.collapse || undefined;
-    const limit = Math.min(input.limit, LIMIT_CAP);
+    const { size: limit, notice } = pageSize(ctx, 'limit', input.limit, LIMIT_CAP);
 
     const query: FetchHistoryParams = {
       url,
@@ -382,33 +391,32 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
     });
 
     const shown = histResult.records.length;
-    if (shown === 0) {
-      ctx.enrich.notice(emptyPageNotice(query, histResult));
-    } else if (shown >= limit && !histResult.complete) {
-      const clamped =
-        limit < input.limit
-          ? `limit ${input.limit} is above the cap of ${LIMIT_CAP.toLocaleString('en-US')} per call, so this page holds ${shown.toLocaleString('en-US')} captures. `
-          : `This page holds ${shown.toLocaleString('en-US')} captures, the limit. `;
-      ctx.enrich.truncated({
-        shown,
-        cap: limit,
-        guidance:
-          (histResult.resumeKey
-            ? `${clamped}Pass this response's resume_key as resume_key for the next page.`
-            : `${clamped}Narrow from and to to list the captures past it.`) +
-          (histResult.notice ? ` ${histResult.notice}` : ''),
-      });
-    } else if (histResult.notice) {
-      ctx.enrich.notice(histResult.notice);
+    const notices: string[] = [];
+    if (input.timestamp?.trim()) {
+      notices.push('History mode ignores timestamp. Set the date range with from and to.');
+    }
+    if (notice) notices.push(notice);
+    if (shown === 0) notices.push(emptyPageNotice(query, histResult));
+    const truncated = shown === limit && !!histResult.resumeKey;
+    if (truncated) {
+      notices.push(
+        `This page holds ${shown.toLocaleString('en-US')} ${shown === 1 ? 'capture' : 'captures'}, the limit. Pass this response's resume_key as resume_key for the next page.`,
+      );
+    }
+    if (histResult.notice) notices.push(histResult.notice);
+    if (truncated) {
+      ctx.enrich.truncated({ shown, cap: limit, guidance: notices.join(' ') });
+    } else if (notices.length) {
+      ctx.enrich.notice(notices.join(' '));
     }
 
     const snapshots = histResult.records.map((r) => ({
       timestamp: r.timestamp,
-      replay_url: `${WAYBACK_WEB}/${r.timestamp}/${r.original || url}`,
-      statuscode: r.statuscode || undefined,
-      mimetype: r.mimetype || undefined,
-      original_url: r.original || undefined,
-      digest: r.digest || undefined,
+      replay_url: `${WAYBACK_WEB}/${r.timestamp}/${r.original}`,
+      ...(r.statuscode && { statuscode: r.statuscode }),
+      ...(r.mimetype && { mimetype: r.mimetype }),
+      original_url: r.original,
+      ...(r.digest && { digest: r.digest }),
       ...(r.length ? { length: r.length } : {}),
     }));
 

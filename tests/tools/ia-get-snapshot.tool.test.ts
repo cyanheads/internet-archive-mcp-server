@@ -15,9 +15,11 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { getServerConfig } from '@/config/server-config.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
 import { expectLinearDoubling } from '../helpers/cpu-time.js';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 vi.mock('@/services/wayback/wayback-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/wayback/wayback-service.js')>()),
@@ -28,6 +30,8 @@ vi.mock('@/services/wayback/wayback-service.js', async (importOriginal) => ({
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: vi.fn().mockReturnValue({
     requestTimeoutMs: 30_000,
+    allowOmittedTimestamp: true,
+    clampLimits: true,
     maxSnapshotChars: 50_000,
     userAgent: undefined,
   }),
@@ -44,6 +48,7 @@ const mockService = {
 
 /** The call deadline the handler starts and passes on: 55 s at the 30 s request timeout. */
 const CALL_DEADLINE = expect.objectContaining({ budgetSeconds: 55, requestTimeoutMs: 30_000 });
+const FIRST_PAGE = { offset: 0, maxChars: 50_000, phrase: undefined };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -339,7 +344,7 @@ describe('iaGetSnapshot', () => {
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
     const input = iaGetSnapshot.input.parse({ url: 'example.com', timestamp: '20200101' });
-    const err = await iaGetSnapshot.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(iaGetSnapshot.handler(input, ctx)).catch((e: unknown) => e);
 
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
@@ -419,7 +424,7 @@ describe('iaGetSnapshot', () => {
     });
   });
 
-  it('discloses a body cut at the byte ceiling in a notice', async () => {
+  it('discloses a scan that stopped before EOF in a notice', async () => {
     mockService.buildReplayUrl.mockReturnValue(
       'https://web.archive.org/web/20240601000205/https://edition.cnn.com/',
     );
@@ -474,7 +479,7 @@ describe('iaGetSnapshot', () => {
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
     const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '20200101' });
-    const err = await iaGetSnapshot.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(iaGetSnapshot.handler(input, ctx)).catch((e: unknown) => e);
 
     expect(err).toMatchObject({
       message: 'Availability API returned HTTP 429 (rate limited).',
@@ -515,7 +520,7 @@ describe('iaGetSnapshot', () => {
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
     const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '20200101' });
-    const err = await iaGetSnapshot.handler(input, ctx).catch((e: unknown) => e);
+    const err = await Promise.resolve(iaGetSnapshot.handler(input, ctx)).catch((e: unknown) => e);
 
     expect(err).toMatchObject({
       data: {
@@ -564,6 +569,7 @@ describe('iaGetSnapshot', () => {
         replayUrl,
         expect.anything(),
         CALL_DEADLINE,
+        { page: FIRST_PAGE },
       );
       expect(mockService.fetchContent.mock.calls[0]?.[2]).toBe(
         mockService.findClosest.mock.calls[0]?.[3],
@@ -584,6 +590,7 @@ describe('iaGetSnapshot', () => {
         replayUrl,
         expect.anything(),
         CALL_DEADLINE,
+        { page: FIRST_PAGE },
       );
     });
 
@@ -684,6 +691,7 @@ describe('iaGetSnapshot', () => {
     });
 
     it.each([
+      ['omitted', undefined],
       ['empty', ''],
       ['whitespace-only', '  '],
     ])(
@@ -699,11 +707,14 @@ describe('iaGetSnapshot', () => {
 
         const result = await runToolContract(iaGetSnapshot, {
           url: 'https://example.com',
-          timestamp,
+          ...(timestamp !== undefined && { timestamp }),
         });
 
         expect(result.isError).toBeFalsy();
         expect(result.structuredContent).toMatchObject({ resolved_timestamp: '20260101000000' });
+        expect(result.content).toContainEqual(
+          expect.objectContaining({ text: expect.stringContaining('latest') }),
+        );
         expect(mockService.findClosest).toHaveBeenCalledWith(
           'https://example.com',
           undefined,
@@ -712,6 +723,35 @@ describe('iaGetSnapshot', () => {
         );
       },
     );
+
+    it('can require an explicit timestamp while still accepting blank for latest', async () => {
+      const defaults = getServerConfig();
+      await vi.mocked(getServerConfig).withImplementation(
+        () => ({ ...defaults, allowOmittedTimestamp: false }),
+        async () => {
+          const url = 'https://example.com';
+          const omitted = await runToolContract(iaGetSnapshot, { url });
+          expect(omitted.structuredContent).toMatchObject({
+            error: { data: { reason: 'invalid_timestamp', field: 'timestamp' } },
+          });
+          expect(omitted.content).toContainEqual(
+            expect.objectContaining({ text: expect.stringContaining('invalid_timestamp') }),
+          );
+          expect(mockService.findClosest).not.toHaveBeenCalled();
+          expect(mockService.fetchContent).not.toHaveBeenCalled();
+
+          const replayUrl = 'https://web.archive.org/web/20260101000000/https://example.com';
+          mockService.findClosest.mockResolvedValue({
+            snapshotUrl: replayUrl,
+            timestamp: '20260101000000',
+            status: '200',
+          });
+          mockService.fetchContent.mockResolvedValue({ text: 'latest', replayUrl, status: '200' });
+          const blank = await runToolContract(iaGetSnapshot, { url, timestamp: '' });
+          expect(blank.structuredContent).toMatchObject({ resolved_timestamp: '20260101000000' });
+        },
+      );
+    });
 
     it('names the resolved latest capture, never an undefined timestamp, when its page fetch fails', async () => {
       const { notFound, serviceUnavailable } = await import('@cyanheads/mcp-ts-core/errors');
@@ -763,6 +803,7 @@ describe('iaGetSnapshot', () => {
       result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
 
     it.each([
+      ['omitted', undefined],
       ['blank', ''],
       ['its own digits', '20241231012939'],
       ['its own digits as an ISO date-time', '2024-12-31T01:29:39Z'],
@@ -771,9 +812,13 @@ describe('iaGetSnapshot', () => {
       async (_label, timestamp) => {
         serveCapture();
 
-        const result = await runToolContract(iaGetSnapshot, { url: CAPTURE, timestamp });
+        const result = await runToolContract(iaGetSnapshot, {
+          url: CAPTURE,
+          ...(timestamp !== undefined && { timestamp }),
+        });
 
         expect(result.isError).toBeFalsy();
+        expect(textOf(result)).toContain('UCD');
         expect(result.structuredContent).toMatchObject({
           text: 'UCD',
           resolved_timestamp: '20241231012939',
@@ -952,7 +997,9 @@ describe('iaGetSnapshot', () => {
             notice,
           );
         expect(printed).not.toBeNull();
-        const [, nextUrl, nextTimestamp, nextOffset] = printed as RegExpExecArray;
+        if (!printed?.[1] || !printed[2] || !printed[3])
+          throw new Error('Missing next-page fields');
+        const [, nextUrl, nextTimestamp, nextOffset] = printed;
 
         mockService.buildReplayUrl.mockClear();
         const next = await runToolContract(iaGetSnapshot, {
@@ -1320,22 +1367,17 @@ describe('iaGetSnapshot', () => {
         'text',
         TEXT,
         200_000,
-        "char_offset 200000 is at or past the end of the 177671 characters read from this capture's first 4,194,304 bytes; use a char_offset below 177671.",
+        "char_offset 200000 is at or past the end of this capture's 177671 characters; use a char_offset below 177671.",
       ],
-      [
-        'no text',
-        '',
-        5,
-        "char_offset 5 is past the end of the text read from this capture's first 4,194,304 bytes, which is empty.",
-      ],
+      ['no text', '', 5, "char_offset 5 is past the end of this capture's text, which is empty."],
     ])(
-      'names the read limit, not the capture’s length, for a past-end char_offset on a capture cut there with %s, joined after the cut and clamp notices',
+      'names the confirmed end of a longer scan with %s after the clamp notice',
       async (_label, text, char_offset, pastEnd) => {
-        serve(text, { truncatedAtBytes: 4_194_304 });
+        serve('', { page: { totalChars: text.length } });
 
         const { page, content } = await read({ char_offset, max_chars: 60_000 });
 
-        const notice = `The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. ${pastEnd}`;
+        const notice = `max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. ${pastEnd}`;
         expect(page.notice).toBe(notice);
         expect(content).toContain(`> ${notice}`);
       },
@@ -1430,9 +1472,10 @@ describe('iaGetSnapshot', () => {
     });
 
     it('names a url holding a backtick in a code span that reads back as exactly that url, on both surfaces', async () => {
-      serve();
+      const url = 'https://example.com/a`b';
+      serve(TEXT, { replayUrl: `https://web.archive.org/web/20200101030920/${url}` });
 
-      const { page, content } = await read({ url: 'https://example.com/a`b' });
+      const { page, content } = await read({ url });
 
       // CommonMark: a span opened by two backticks ends at the next run of exactly two, so the one inside stays literal.
       const notice =
@@ -1549,12 +1592,16 @@ describe('iaGetSnapshot', () => {
       expect(textOf(result)).toContain(`> ${notice}`);
     });
 
-    it('opens the notice with the archived redirect when the read-limit and max_chars notices fire too, on both surfaces', async () => {
-      serveRedirected('home page', [TO_TARGET], { truncatedAtBytes: 4_194_304 });
+    it('opens the notice with the archived redirect when a partial read and max_chars notices fire too, on both surfaces', async () => {
+      serveRedirected('home page', [TO_TARGET], {
+        page: { totalChars: 9 },
+        partial: true,
+        truncatedAtBytes: 4_194_304,
+      });
 
       const result = await read({ max_chars: 60_000 });
 
-      const notice = `${NOTICE} The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000.`;
+      const notice = `${NOTICE} The scan timed out after the first 4,194,304 bytes. Counts cover the portion read and can grow on later pages. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. The scan is incomplete: call ia_get_snapshot again with url \`http://redirected.example.org/\`, timestamp 20250828072413 (resolved_timestamp), and char_offset 9 for the next page.`;
       expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
       expect(textOf(result)).toContain(`> ${notice}`);
     });
@@ -1796,7 +1843,9 @@ describe('iaGetSnapshot', () => {
 
       const { page, content } = await read({ max_chars: 100 });
 
-      expect(mockService.fetchContent.mock.calls[0]).toHaveLength(3);
+      expect(mockService.fetchContent.mock.calls[0]?.[3]).toStrictEqual({
+        page: { ...FIRST_PAGE, maxChars: 100 },
+      });
       expect(page).toStrictEqual({
         text: TEXT.slice(0, 100),
         replay_url: REPLAY,
@@ -1822,7 +1871,7 @@ describe('iaGetSnapshot', () => {
         REPLAY,
         expect.anything(),
         CALL_DEADLINE,
-        { links: true },
+        { links: true, page: FIRST_PAGE },
       );
       expect(page.links).toStrictEqual([
         { text: 'hypermedia', url: 'http://info.cern.ch/hypertext/WWW/WhatIs.html' },
@@ -1988,10 +2037,11 @@ describe('iaGetSnapshot', () => {
     });
 
     it('rejects an include_links that is not a boolean by its type, without a Wayback call', async () => {
+      const malformed: Record<string, unknown> = { include_links: 'yes' };
       const result = await runToolContract(iaGetSnapshot, {
         url: PAGE_URL,
         timestamp: TIMESTAMP,
-        include_links: 'yes',
+        ...malformed,
       });
 
       expect(result.isError).toBe(true);
@@ -2079,8 +2129,6 @@ describe('iaGetSnapshot', () => {
     /** The notice of a miss from `from` in the capture of `url` at `timestamp`. */
     const miss = (from: number, url = PAGE_URL, timestamp = TIMESTAMP) =>
       `No match for find in the capture of \`${url}\` at ${timestamp} (resolved_timestamp) from char_offset ${from} to the end of its text.`;
-    const CUT =
-      " The search covered only the text of the page's first 4,194,304 bytes; the phrase may still appear past them.";
 
     it('starts the page at the first match, reading it as the call at that offset without find does, with match_offset, on both surfaces', async () => {
       serve();
@@ -2093,6 +2141,9 @@ describe('iaGetSnapshot', () => {
         find: ' you  CAN\nexport ',
       });
 
+      if (!without.structuredContent || typeof without.structuredContent !== 'object') {
+        throw new Error('Missing page without find');
+      }
       expect(found.structuredContent).toStrictEqual({
         ...without.structuredContent,
         match_offset: 92,
@@ -2116,8 +2167,14 @@ describe('iaGetSnapshot', () => {
         [TIMESTAMP, PAGE_URL],
         [TIMESTAMP, PAGE_URL],
       ]);
-      const fetched = [REPLAY, expect.anything(), CALL_DEADLINE, { links: true }];
-      expect(mockService.fetchContent.mock.calls).toEqual([fetched, fetched]);
+      const fetched = [REPLAY, expect.anything(), CALL_DEADLINE];
+      expect(mockService.fetchContent.mock.calls).toEqual([
+        [...fetched, { links: true, page: FIRST_PAGE }],
+        [
+          ...fetched,
+          { links: true, page: { ...FIRST_PAGE, phrase: expect.objectContaining({ length: 6 }) } },
+        ],
+      ]);
     });
 
     it('searches on to the next match when the same find is passed with the next-page notice’s char_offset', async () => {
@@ -2207,18 +2264,18 @@ describe('iaGetSnapshot', () => {
       },
     );
 
-    it('adds the read-limit clause to a miss only when the page was cut there, joined after every other notice, on both surfaces', async () => {
+    it('reports a confirmed miss after an extended scan beside every other notice, on both surfaces', async () => {
       const target = 'https://policies.google.com/privacy?hl=en';
       serve({
         replayUrl: `https://web.archive.org/web/20230101003700/${target}`,
         timestamp: '20230101003700',
         redirects: [{ status: 301, captureTimestamp: TIMESTAMP, target }],
-        truncatedAtBytes: 4_194_304,
+        page: { totalChars: 5_000_000 },
       });
 
       const result = await read({ find: 'right to be forgotten', max_chars: 60_000 });
 
-      const notice = `The capture at ${TIMESTAMP} is an archived HTTP 301 redirect to \`${target}\`, and the text comes from the capture Wayback served for that URL (replay_url). The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. ${miss(0, target, '20230101003700')}${CUT}`;
+      const notice = `The capture at ${TIMESTAMP} is an archived HTTP 301 redirect to \`${target}\`, and the text comes from the capture Wayback served for that URL (replay_url). max_chars 60,000 is above this server's maximum of 50,000 characters per call, so this page holds up to 50,000. ${miss(0, target, '20230101003700')}`;
       expect((result.structuredContent as { notice?: string }).notice).toBe(notice);
       expect(textOf(result)).toContain(`> ${notice}`);
     });
@@ -2524,7 +2581,12 @@ describe('iaGetSnapshot', () => {
       await read(input);
 
       expect(mockService.fetchContent.mock.calls).toEqual([
-        [REPLAY, expect.anything(), CALL_DEADLINE, ...options],
+        [
+          REPLAY,
+          expect.anything(),
+          CALL_DEADLINE,
+          { page: FIRST_PAGE, ...Object.assign({}, ...options) },
+        ],
       ]);
       expect(mockService.findClosest).not.toHaveBeenCalled();
     });
@@ -2678,7 +2740,7 @@ describe('iaGetSnapshot', () => {
       const { page } = await read({ as_archived: true, max_chars: 10 });
 
       expect(page.notice).toBe(
-        `The archived page is longer than 4,194,304 bytes; the text comes from its first 4,194,304 bytes. Open replay_url for the full page. ${NEXT_PAGE(10, 'and as_archived true')}`,
+        `The scan stopped after the first 4,194,304 bytes. Counts cover the portion read and can grow on later pages. ${NEXT_PAGE(10, 'and as_archived true')}`,
       );
     });
 
@@ -2727,16 +2789,18 @@ describe('iaGetSnapshot', () => {
         'https://web.archive.org/web/20150103131822/http://www.iana.org/domains/reserved';
       const text =
         '\tTitle\t\tReserved Top Level DNS Names\n   1. Introduction....1\nDomain\tLanguage\n\nEnd of text';
-      const [block] = iaGetSnapshot.format!({
-        text,
-        replay_url: replay,
-        resolved_timestamp: '20150103131822',
-        resolved_status: '200',
-        char_offset: 0,
-        max_chars: 50_000,
-        has_more: false,
-        total_chars: text.length,
-      }) as [{ text: string }];
+      const block = firstTextBlock(
+        iaGetSnapshot.format!({
+          text,
+          replay_url: replay,
+          resolved_timestamp: '20150103131822',
+          resolved_status: '200',
+          char_offset: 0,
+          max_chars: 50_000,
+          has_more: false,
+          total_chars: text.length,
+        }),
+      );
 
       // A CommonMark parse reads the text back exactly: edge whitespace as character
       // references, each line break as a hard break, the blank line as one standing alone.

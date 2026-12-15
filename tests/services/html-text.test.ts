@@ -12,11 +12,48 @@
 import { describe, expect, it } from 'vitest';
 import {
   descriptionToText,
+  HtmlPage,
   htmlToText,
   htmlToTextAndAnchors,
   type PageAnchor,
 } from '@/services/html-text.js';
 import { expectLinearDoubling } from '../helpers/cpu-time.js';
+
+describe('streamed markup', () => {
+  it.each([
+    ['A<!-- --!>B<script>x</scripture></script>C<style>x</style>D', 'A B C D'],
+    ['<pre>\r\ny\r\nz&#13;&#10;a</pre>', 'y\nz\na'],
+    ['A<span title=">" style="display:none">x</span>B', 'AB'],
+    ['<tr><td><p>One</p></td><td><br>Two<br>Three</td>', 'One\tTwo\nThree'],
+    [`&#${'0'.repeat(80)}65; &#x${'0'.repeat(80)}42;`, 'A B'],
+    [`&#${'0'.repeat(80)}0;`, `&#${'0'.repeat(80)}0;`],
+  ])('keeps text independent of every split in %s', (html, expected) => {
+    for (let width = 1; width <= html.length; width++) {
+      let text = '';
+      const page = new HtmlPage((run) => {
+        text += run;
+      });
+      for (let at = 0; at < html.length; at += width) page.push(html.slice(at, at + width));
+      page.finish(true);
+      expect(text).toBe(expected);
+    }
+  });
+
+  it.each(['title="', 'href="', 'href='])(
+    'scans an open %s attribute in linear time',
+    async (attribute) => {
+      await expectLinearDoubling((n) => {
+        const body = `<a ${attribute}${'x'.repeat(n)}`;
+        return () => {
+          const page = new HtmlPage(() => {}, { anchor: () => {} });
+          for (let at = 0; at < body.length; at += 512) page.push(body.slice(at, at + 512));
+          page.finish(true);
+        };
+      }, 0.001);
+    },
+    0,
+  );
+});
 
 describe('htmlToText', () => {
   it.each([
@@ -372,11 +409,24 @@ describe('htmlToText table cells (#66)', () => {
     ['a > inside quoted cell attributes', '<td title="a>b">x</td><td title=\'>\'>y</td>', 'x\ty'],
     ['a <tdx>, which is not a cell', '<td>a</td><tdx>b', 'a b'],
     ['a <br> inside a cell', '<tr><td>a<br>b</td><td>c</td></tr>', 'a\nb\tc'],
-    ['a block after the text of a row', '<tr><td>a</td><td><p>x</p></td></tr>', 'a\nx'],
+    ['a block after the text of a row', '<tr><td>a</td><td><p>x</p></td></tr>', 'a\tx'],
+    ['a trailing break', '<td>a<br></td><td>b</td>', 'a\tb'],
+    ['a leading break', '<td>a</td><td><br>b</td>', 'a\tb'],
     [
-      'a block that opens a later cell, which takes the place of its tab',
+      'blocks in adjacent cells',
+      '<tr><td><p>a</p></td><td><p>b</p></td><td>c</td></tr>',
+      'a\tb\tc',
+    ],
+    ['blocks inside a cell', '<td>a</td><td><p>x</p><p>y</p></td>', 'a\tx\ny'],
+    [
+      'column identity across rows',
+      '<table><tr><th>Station</th><th>Jan</th><th>Feb</th></tr><tr><td>A</td><td></td><td><p>7</p></td></tr><tr><td>B</td><td><p>7</p></td><td></td></tr></table>',
+      'Station\tJan\tFeb\nA\t\t7\nB\t7',
+    ],
+    [
+      'a block that opens a later cell after a row break',
       '<tr><td>a</td></tr><tr><td></td><td><div>x</div></td></tr>',
-      'a\nx',
+      'a\n\tx',
     ],
     [
       'a row of empty cells, then a row',
@@ -443,7 +493,7 @@ describe('htmlToText <pre> (#66)', () => {
     [
       'a <pre> inside a cell, then the next cell after a tab',
       '<td>a<pre>  x  </pre></td><td>b</td>',
-      'a\n  x\n\tb',
+      'a\n  x\tb',
     ],
     [
       'a table inside, its cells tab-separated, then the spacing after it',
@@ -1705,14 +1755,18 @@ describe('htmlToText <template>', () => {
     expect(htmlToText(html)).toBe(want);
   });
 
-  it.each([
+  it.each<[string, string, string]>([
     ['a </template> with no opener', 'a</template>b', 'a b'],
     ['a <templates>, which is no template', 'a<templates>x</templates>b', 'a x b'],
     ['a <template> inside a <textarea>', 'a<textarea><template></textarea>b<p>c', 'a b\nc'],
     ['a <template> inside a <title>', '<title>My <template> page</title><p>body', 'My page\nbody'],
     ...['an <xmp>', 'an <iframe>', 'a <noembed>', 'a <noframes>'].map((element) => {
       const name = element.slice(element.indexOf('<') + 1, -1);
-      return [`a <template> inside ${element}`, `a<${name}><template></${name}>b`, 'a b'] as const;
+      return [
+        `a <template> inside ${element}`,
+        `a<${name}><template></${name}>b`,
+        'a b',
+      ] satisfies [string, string, string];
     }),
   ])('reads %s as its tag', (_name, html, want) => {
     expect(htmlToText(html)).toBe(want);
