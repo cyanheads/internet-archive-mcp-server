@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-14 · ⚠️ Breaking
+
+Search book OCR for page citations and read Wayback captures beyond the first 4 MiB.
+
 ## [0.6.5](changelog/0.6.x/0.6.5.md) — 2026-12-09
 
 ia_get_snapshot as_archived reads a capture as archived and reports an archived redirect's target, ia_get_item returns nine provenance fields, and wildcard URLs, sort keys, and several notices that misdirected callers are fixed. Adds opt-in usage reports.
