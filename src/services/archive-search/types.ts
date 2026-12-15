@@ -5,7 +5,7 @@
 
 /** A single search result item from the Internet Archive. */
 export interface SearchResultItem {
-  /** Average review rating, 0 to 5; absent when the index holds none. */
+  /** Average of rated reviews only, 0 when no review has a rating. */
   avg_rating?: number;
   /** Collections the item belongs to, without `fav-` favorites lists. */
   collection?: string | string[];
@@ -15,13 +15,13 @@ export interface SearchResultItem {
   creator_count?: number;
   /** Publication date(s); a few records carry a list. */
   date?: string | string[];
-  /** Total download count. */
+  /** All-time views, including playback and file downloads. */
   downloads?: number;
   /** Internet Archive item identifier. */
   identifier: string;
   /** Media type (texts, audio, movies, software, image, etc.). */
   mediatype?: string;
-  /** Reviews behind `avg_rating`; absent when the index holds none. */
+  /** All reviews, including unrated ones. */
   num_reviews?: number;
   /** When the item became public on the Archive, ISO 8601 in UTC as Advanced Search returns it. */
   publicdate?: string | string[];
@@ -33,6 +33,10 @@ export interface SearchResultItem {
 export interface SearchResult {
   /** Whether both date bounds were sent and `dateFrom` starts after `dateTo` ends, a range that matches nothing. */
   dateRangeInverted: boolean;
+  /** The q parameter, including applied filters. */
+  effectiveQuery: string;
+  /** Each sort[] parameter in request order. */
+  effectiveSort: string[];
   /** Items returned for this page. */
   items: SearchResultItem[];
   /** Current page number (1-indexed). */

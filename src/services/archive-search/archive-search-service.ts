@@ -3,7 +3,7 @@
  * @module services/archive-search/archive-search-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   invalidParams,
@@ -24,6 +24,7 @@ import {
   statusOf,
   transportError,
 } from '../upstream-errors.js';
+import { ignoredSearchTerm } from './ignored-search-term.js';
 import { languageSpellings } from './language-spellings.js';
 import type { SearchResult, SearchResultItem } from './types.js';
 
@@ -167,6 +168,13 @@ function searchQuery(params: SearchParams, { from, to }: DateBounds, ctx: Contex
       { reason: 'invalid_query', ...ctx.recoveryFor('invalid_query') },
     );
   }
+  const ignored = ignoredSearchTerm(query, filters.length > 0);
+  if (ignored) {
+    throw invalidParams(
+      `Advanced Search ignores the punctuation-only term “${ignored}”. Use *:* to search by filters alone.`,
+      { reason: 'invalid_query', ...ctx.recoveryFor('invalid_query') },
+    );
+  }
   if (filters.length === 0) return query;
   return `(${query}) AND ${filters.join(' AND ')}`;
 }
@@ -247,14 +255,14 @@ export class ArchiveSearchService {
 
   /**
    * Search the Internet Archive library. An impossible date, a creator or language with no
-   * letter or digit, or a query ending in a backslash that escapes nothing throws
+   * letter or digit, an ignored punctuation term or a dangling backslash throws
    * (`invalid_date_range`, `invalid_filter`, `invalid_query`) before any request.
    * Advanced Search reports a rejected request as an HTTP 200 whose body holds `error` and no
    * `response`; that body is answered after one request, as `invalid_query` when the error
    * blames the query or sort and as
    * `search_unavailable` otherwise. An HTTP 5xx, a network error (a connection dropped
-   * mid-body included), an HTML page, an unparseable body, a body with neither key, or `docs`
-   * that are not a list of records is `search_unavailable` after the retry loop; a 429,
+   * mid-body included), an HTML page, an unparseable body, a body with neither key or a
+   * malformed page is `search_unavailable` after the retry loop; a 429,
    * another 4xx, or a request timeout
    * (headers or body) is `search_unavailable` after one request, a 429 with a hint to wait.
    * The retry loop runs under what remains of the call's `deadline`, and every request gets the
@@ -276,7 +284,8 @@ export class ArchiveSearchService {
       from: dateBoundary(params.dateFrom, 'date_from', ctx),
       to: dateBoundary(params.dateTo, 'date_to', ctx),
     };
-    const q = searchQuery(params, bounds, ctx);
+    // URLSearchParams converts lone surrogates to U+FFFD. Echo that same wire value.
+    const q = searchQuery(params, bounds, ctx).toWellFormed();
     const dateRangeInverted = inverted(bounds);
     return withRetry(
       async ({ signal }) => {
@@ -306,8 +315,8 @@ export class ArchiveSearchService {
         const text = await response.text().catch((err: unknown) => {
           throw bodyReadError(err, UPSTREAM);
         });
-        const body = readEnvelope(text, ctx);
-        const totalFound = body.numFound ?? 0;
+        const body = readEnvelope(text, (page - 1) * rows, rows, ctx);
+        const totalFound = body.numFound;
 
         const items: SearchResultItem[] = body.docs.map((d) => {
           const title = stringOrList(d.title);
@@ -319,7 +328,7 @@ export class ArchiveSearchService {
           const collection =
             storedCollection === undefined ? undefined : withoutFavorites(storedCollection);
           return {
-            identifier: (d.identifier as string) ?? '',
+            identifier: d.identifier,
             ...(title !== undefined ? { title } : {}),
             ...(creator !== undefined ? creators(creator) : {}),
             // The output row holds one mediatype, so a list of them is left out.
@@ -334,7 +343,15 @@ export class ArchiveSearchService {
         });
 
         ctx.log.debug('Search completed', { query: q, totalFound, count: items.length });
-        return { items, totalFound, page, rows, dateRangeInverted };
+        return {
+          items,
+          totalFound,
+          page,
+          rows,
+          dateRangeInverted,
+          effectiveQuery: q,
+          effectiveSort: qp.getAll('sort[]'),
+        };
       },
       {
         // No `operation` label: withRetry copies it into an exhausted error's data, which reaches the caller.
@@ -412,44 +429,69 @@ function creators(creator: string | string[]): Pick<SearchResultItem, 'creator' 
   return { creator: creator.slice(0, CREATOR_LIMIT), creator_count: creator.length };
 }
 
-/** Fields of the Advanced Search `response` object this service reads, `docs` checked as records. */
-interface SearchEnvelope {
-  docs: Record<string, unknown>[];
-  numFound?: number | undefined;
-}
-
-/** A search row as Advanced Search sends one: a JSON object, not `null` or a list. */
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+/** Read the upstream error before validating any accompanying results. */
+const envelope = z.object({ error: z.unknown().optional(), response: z.unknown().optional() });
+const searchPage = z.object({
+  numFound: z.int().nonnegative(),
+  start: z.unknown().optional(),
+  docs: z.array(z.looseObject({ identifier: z.string().regex(/\S/) })).nullish(),
+});
 
 /**
  * The `response` object of an Advanced Search body. An `error` body throws after this one
  * request: `invalid_query` when it blames the query or sort, otherwise `search_unavailable`
- * marked `retryable: false`. An HTML page, unparseable text, a body with neither key, or `docs`
- * present but not a list of records throws `search_unavailable` with the outage hint, which the
- * retry loop retries like a 5xx. An absent or `null` `docs` reads as no rows.
+ * marked `retryable: false`. An unreadable body or inconsistent page retries like a 5xx.
+ * Only a zero total permits missing docs. An occupied page must fit the requested
+ * window. An exhausted page has no first record whose position we could check.
  */
-function readEnvelope(text: string, ctx: Context): SearchEnvelope {
+function readEnvelope(text: string, offset: number, rows: number, ctx: Context) {
   if (isHtmlPage(text)) {
     throw serviceUnavailable('Advanced Search returned an HTML page instead of JSON.', outage());
   }
-  let parsed: { error?: unknown; response?: { docs?: unknown; numFound?: number } };
+  let parsed: unknown;
   try {
-    parsed = JSON.parse(text) as typeof parsed;
+    parsed = JSON.parse(text);
   } catch {
     throw serviceUnavailable('Advanced Search returned an unparseable response.', outage());
   }
-  if (parsed?.error != null) throw upstreamError(parsed.error, ctx);
-  if (!parsed?.response) {
+  const body = envelope.safeParse(parsed).data;
+  if (body?.error != null) throw upstreamError(body.error, ctx);
+  if (body?.response == null) {
     throw serviceUnavailable(
       'Advanced Search returned a body with neither results nor an error.',
       outage(),
     );
   }
-  const { docs, numFound } = parsed.response;
-  if (docs != null && !(Array.isArray(docs) && docs.every(isRecord))) {
+  const page = searchPage.safeParse(body.response);
+  if (!page.success) {
+    const path = page.error.issues[0]?.path;
+    if (path?.[0] !== 'docs') {
+      throw serviceUnavailable('Advanced Search returned results without a valid total.', outage());
+    }
+    if (path[2] === 'identifier') {
+      throw serviceUnavailable(
+        'Advanced Search returned a record without a valid identifier.',
+        outage(),
+      );
+    }
     throw serviceUnavailable(
       'Advanced Search returned results whose docs are not a list of records.',
+      outage(),
+    );
+  }
+  const { docs, numFound, start } = page.data;
+  if (docs == null ? numFound !== 0 : (docs.length === 0) !== offset >= numFound) {
+    throw serviceUnavailable(
+      'Advanced Search returned a page inconsistent with its total.',
+      outage(),
+    );
+  }
+  if (
+    docs?.length &&
+    ((start !== undefined && start !== offset) || docs.length > Math.min(rows, numFound - offset))
+  ) {
+    throw serviceUnavailable(
+      'Advanced Search returned records outside the requested page.',
       outage(),
     );
   }

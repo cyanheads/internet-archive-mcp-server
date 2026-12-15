@@ -19,6 +19,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import { initArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
 import { cpuMsPerCall } from '../helpers/cpu-time.js';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -31,7 +32,11 @@ const isSearch = (r: Request) => r.url.startsWith('https://archive.org/advanceds
 const routeSearch = (numFound: number, docs: unknown[] = []) =>
   http.route({
     match: isSearch,
-    respond: () => Response.json({ response: { numFound, start: 0, docs } }),
+    respond: (request) => {
+      const params = new URL(request.url).searchParams;
+      const start = (Number(params.get('page')) - 1) * Number(params.get('rows'));
+      return Response.json({ response: { numFound, start, docs } });
+    },
   });
 
 /** Answers every Advanced Search request with `respond`. */
@@ -119,7 +124,7 @@ const hint = (reason: string) => {
 };
 
 /** Runs the tool under fake timers so the real retry loop's backoff elapses instantly. */
-const runWithRetries = async (input: Record<string, unknown>): Promise<ToolResult> => {
+const runWithRetries = async (input: z.input<typeof iaSearchItems.input>): Promise<ToolResult> => {
   vi.useFakeTimers();
   const pending = runToolContract(iaSearchItems, input);
   await vi.runAllTimersAsync();
@@ -145,7 +150,11 @@ const contentText = (result: ToolResult): string =>
     .join('\n');
 
 const errorOf = (result: ToolResult) =>
-  (result.structuredContent as { error: { code: number; data: { reason: string } } }).error;
+  (
+    result.structuredContent as {
+      error: { code: number; message: string; data: { reason: string } };
+    }
+  ).error;
 
 beforeAll(() => {
   initArchiveSearchService(
@@ -354,6 +363,8 @@ describe('ia_search_items inverted date range (#91)', () => {
       expect(requested()).toEqual(['https://archive.org/advancedsearch.php']);
       expect(solrQueries()).toEqual([`(seattle) AND mediatype:"texts" AND date:[${range}]`]);
       expect(result.structuredContent).toEqual({
+        effective_query: `(seattle) AND mediatype:"texts" AND date:[${range}]`,
+        effective_sort: ['downloads desc', 'identifier asc'],
         items: [],
         total_found: 0,
         page: 1,
@@ -414,6 +425,23 @@ describe('ia_search_items inverted date range (#91)', () => {
 });
 
 describe('ia_search_items sort order sent upstream', () => {
+  it.each(['downloads:dsec', 'date asc,downloads dsec', 'date : backwards'])(
+    'rejects the invalid direction in %j before HTTP',
+    async (sort) => {
+      routeSearch(0);
+      const result = await runToolContract(iaSearchItems, { query: '*:*', sort });
+      const badKey = sort.slice(sort.lastIndexOf(',') + 1);
+      expect(errorOf(result)).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        message: expect.stringContaining(badKey),
+        data: { reason: 'invalid_query', recovery: { hint: hint('invalid_query') } },
+      });
+      expect(contentText(result)).toContain(badKey);
+      expect(contentText(result)).toContain('asc or desc');
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+
   it.each([
     ['the default', {}, ['downloads desc', 'identifier asc']],
     ['date asc', { sort: 'date asc' }, ['date asc', 'identifier asc']],
@@ -458,6 +486,9 @@ describe('ia_search_items sort order sent upstream', () => {
     ['- downloads', ['- downloads', 'identifier asc']],
     ['downloads desc,,publicdate desc', ['downloads desc,,publicdate desc', 'identifier asc']],
     ['date desc extra', ['date desc extra', 'identifier asc']],
+    ['date ascending, downloads : DeScEnDiNg', ['date asc,downloads desc', 'identifier asc']],
+    ['date:ASCENDING, downloads descending', ['date asc,downloads desc', 'identifier asc']],
+    ['Random descending', ['random desc']],
   ])('sends sort %j with its direction normalized and no notice', async (sort, sorts) => {
     routeSearch(1, [{ identifier: 'a' }]);
 
@@ -508,27 +539,35 @@ describe('ia_search_items sort order sent upstream', () => {
     expect(contentText(result)).toContain('sort gives no direction for "x\\[1\\]"');
   });
 
-  it('joins the direction notice to the rows-cap continuation on page 1 with rows above 200', async () => {
+  it('joins the direction notice to the rows-cap continuation on page 1 with rows above 2500', async () => {
     routeSearch(
       75_700,
-      Array.from({ length: 200 }, (_, i) => ({ identifier: `item-${i + 1}` })),
+      Array.from({ length: 2500 }, (_, i) => ({ identifier: `item-${i + 1}` })),
     );
 
     const result = await runToolContract(iaSearchItems, {
       query: 'tesla',
       sort: 'downloads',
-      rows: 500,
+      rows: 4000,
     });
 
     expect(result.isError).toBeFalsy();
     expect(sentSorts()).toEqual([['downloads asc', 'identifier asc']]);
     const out = result.structuredContent as { notice?: string; truncated?: boolean };
-    expect(out).toMatchObject({ truncated: true, shown: 200, cap: 200, rows: 200 });
+    expect(out).toMatchObject({ truncated: true, shown: 2500, cap: 2500, rows: 2500 });
+    expect(out).toMatchObject({
+      effective_query: 'tesla',
+      effective_sort: ['downloads asc', 'identifier asc'],
+    });
+    expect(contentText(result)).toContain('**Effective query:**\n```\ntesla\n```');
+    expect(contentText(result)).toContain(
+      '**Effective sort:**\n```\ndownloads asc\n```\n```\nidentifier asc\n```',
+    );
     expect(out.notice).toBe(
-      'rows 500 is above the cap of 200 per call, so this page holds results 1–200 of 75,700. Request rows: 200, page: 2 for results 201–400. sort gives no direction for "downloads", so it was sent as "downloads asc", ascending; add desc for descending, e.g. "downloads desc".',
+      'rows 4000 is above the cap of 2,500 per call. This page holds results 1–2500 of 75,700. Request rows: 2500, page: 2 for results 2501–5000. sort gives no direction for "downloads", so it was sent as "downloads asc", ascending; add desc for descending, e.g. "downloads desc".',
     );
     const text = contentText(result);
-    expect(text).toContain('Request rows: 200, page: 2 for results 201–400.');
+    expect(text).toContain('Request rows: 2500, page: 2 for results 2501–5000.');
     expect(text).toContain('sort gives no direction for "downloads"');
   });
 
@@ -576,6 +615,35 @@ describe('ia_search_items sort order sent upstream', () => {
 });
 
 describe('ia_search_items empty-result notice', () => {
+  it.each([
+    { query: 'title:Paris', language: 'fr', sort: '-publicdate' },
+    { query: 'tesla\ud800', sort: 'titleSorter asc' },
+    {
+      query: 'title:"[a]*\\b"\nAND subject:"a```"',
+      creator: 'Charles Dickens',
+      sort: 'date asc,downloads desc',
+    },
+    { query: '*:*', sort: 'random', rows: 1, page: 2 },
+    { query: 'tesla', rows: 3000, sort: 'downloads' },
+    { query: 'tesla' },
+  ])(
+    'echoes the exact wire query and ordered sort values on both surfaces for %j',
+    async (input) => {
+      routeSearch(input.page ? 1 : 0);
+      const result = await runToolContract(iaSearchItems, input);
+      expect(http.calls).toHaveLength(1);
+      const [q] = solrQueries();
+      const sort = sentSorts().flat();
+      expect(result.structuredContent).toMatchObject({
+        effective_query: q,
+        effective_sort: sort,
+        notice: expect.stringContaining(input.page ? 'past the last page' : 'No items matched'),
+      });
+      const blocks = [...contentText(result).matchAll(/^(`{3,})\n([\s\S]*?)\n\1$/gm)];
+      expect(blocks.map((block) => block[2])).toEqual([q, ...sort]);
+    },
+  );
+
   it('names the canonical mediatype on both surfaces when nothing matched', async () => {
     routeSearch(0);
 
@@ -620,6 +688,99 @@ describe('ia_search_items empty-result notice', () => {
 });
 
 describe('ia_search_items query precedence', () => {
+  it.each([
+    [{ query: '...', collection: 'gutenberg' }, '...'],
+    [{ query: '"..."', date_from: '1900' }, '"..."'],
+    [{ query: 'title:"..." AND creator:dickens' }, 'title:"..."'],
+    [{ query: 'creator:dickens AND title:...' }, 'title:...'],
+    [{ query: 'title:…' }, 'title:…'],
+    [{ query: 'title:"?"' }, 'title:"?"'],
+    ...[
+      'backup_location',
+      'contributor',
+      'coverage',
+      'creator',
+      'description',
+      'format',
+      'genre',
+      'language',
+      'publisher',
+      'rights',
+      'scanningcentre',
+      'source',
+      'stripped_tags',
+      'subject',
+      'text',
+      'title',
+      'type',
+      'volume',
+      'Title',
+    ].map((field): [{ query: string }, string] => [
+      { query: `${field}:"..." AND creator:dickens` },
+      `${field}:"..."`,
+    ]),
+  ])('rejects ignored punctuation in %j before HTTP', async (input, term) => {
+    routeSearch(0);
+    const result = await runToolContract(iaSearchItems, input);
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: expect.stringContaining(term),
+      data: { reason: 'invalid_query', recovery: { hint: hint('invalid_query') } },
+    });
+    expect(contentText(result)).toContain(term);
+    expect(contentText(result)).toContain('\\*:\\*');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it.each([
+    'war & peace',
+    'title:"AT&T"',
+    '"title:..."',
+    '"https://example.org/title:..."',
+    'title: "..."',
+    'title:"a title:... phrase"',
+    'name:...',
+    'external-identifier:...',
+    'call_number:...',
+    'licenseurl:...',
+    'title:/.../',
+    'title\\:...',
+    'title:\\.',
+    '"quoted \\" title:... words"',
+    'title:(...)',
+    '(creator:(dickens OR title:...) AND title:"...")',
+    'date:[* TO 1900]',
+    'title:{... TO z}',
+    'collection:"..."',
+    'identifier:"..."',
+    'mediatype:...',
+    'unknown:...',
+    'title:"..."~2',
+    '*:*',
+    'title:*',
+    'title:?',
+    'title:...*',
+    '??',
+    '山',
+    '🎸',
+    '🇫🇷',
+    'title:"🇫🇷"',
+    '‼️',
+  ])('keeps the filtered query %j intact', async (query) => {
+    routeSearch(0);
+    const result = await runToolContract(iaSearchItems, { query, collection: 'gutenberg' });
+    expect(result.isError).toBeFalsy();
+    expect(solrQueries()).toEqual([`(${query}) AND collection:"gutenberg"`]);
+  });
+
+  it('keeps the empty-page notice for unfiltered punctuation', async () => {
+    routeSearch(0);
+    const result = await runToolContract(iaSearchItems, { query: '...', creator: ' ' });
+    expect(solrQueries()).toEqual(['...']);
+    expect(result.structuredContent).toMatchObject({ items: [], total_found: 0 });
+    expect(contentText(result)).toContain('No items matched "..."');
+  });
+
   it.each([
     ['a top-level OR', 'tesla OR edison', '(tesla OR edison) AND mediatype:"texts"'],
     ['a leading NOT', 'NOT edison', '(NOT edison) AND mediatype:"texts"'],
@@ -993,6 +1154,8 @@ describe('ia_search_items filter and sort text in linear time', () => {
     ['sort', 'a field and a whitespace run', (n: number) => `1${' '.repeat(n - 2)}x`],
     ['sort', 'fields with no direction', (n: number) => fill('1,', n)],
     ['sort', 'commas only', (n: number) => ','.repeat(n)],
+    ['sort', 'a long direction word', (n: number) => `date:${'d'.repeat(n)}`],
+    ['sort', 'a run of backticks', (n: number) => '`'.repeat(n)],
     ['sort', 'a dash and one digit run', (n: number) => `-${'1'.repeat(n - 1)}`],
     ['sort', 'one digit run, a colon, and a direction', (n: number) => `${'1'.repeat(n - 5)}:DESC`],
     [
@@ -1066,7 +1229,7 @@ describe('ia_search_items list-valued title and date', () => {
     ]);
     expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
 
-    expect(contentText(result)).toBe(
+    expect(firstTextBlock(result.content).text).toBe(
       "**3 total results** — Page 1 (3 shown, 50 per page)\n\n## TuxCastDE-News-1-vom-23-45-6789\n**Title:**\n\n- T\n- u\n- x\n- C\n- a\n- s\n- t\n- D\n- E\n- N\n- e\n- w\n- \\#\n- 1\n- v\n- o\n- m\n- 2\n- 3\n- .\n- 4\n- 5\n- 6\n- 7\n- 8\n- 9\n\n**Identifier:** TuxCastDE-News-1-vom-23-45-6789\n**Media Type:** movies\n**Date:**\n\n- 0006-01-01T00:00:00Z\n- 0007-01-01T00:00:00Z\n- 0008-01-01T00:00:00Z\n- 0009-01-01T00:00:00Z\n- 0004-01-01T00:00:00Z\n- 0005-01-01T00:00:00Z\n- 0002-01-01T00:00:00Z\n- 0003-01-01T00:00:00Z\n\n## Piracy\n**Identifier:** ArchiveIt-Collection-3226\n**Media Type:** collection\n**Creator:** Seamen's Church Institute of NY & NJ\n**Date:**\n\n- 2012-06-26T00:00:00Z\n- 2012-08-14T00:00:00Z\n\n## Plain Title\n**Identifier:** plain\n**Date:** 1998-01-01T00:00:00Z\n",
     );
   });
@@ -1097,7 +1260,7 @@ describe('ia_search_items list-valued title and date', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(contentText(result)).toBe(
+    expect(firstTextBlock(result.content).text).toBe(
       '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## Pride and prejudice\n**Identifier:** prideprejudice00aust\n**Media Type:** texts\n**Creator:**\n\n- Austen, Jane, 1775-1817\n- Thomson, Hugh, 1860-1920, ill\n\n**Date:** 1894-01-01T00:00:00Z\n**Collection:**\n\n- newyorkpubliclibrary\n- americana\n\n## 00hamigoog\n**Title:**\n\n- Afganistan\n- Афганистанъ\n\n**Identifier:** 00hamigoog\n**Media Type:** texts\n**Creator:** Hamilton, A. (Angus), 1874-1913\n**Date:** 1908-01-01T00:00:00Z\n**Collection:** americana\n',
     );
   });
@@ -1166,7 +1329,7 @@ describe('ia_search_items publicdate', () => {
       },
     ]);
     expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
-    expect(contentText(result)).toBe(
+    expect(firstTextBlock(result.content).text).toBe(
       '**4 total results** — Page 1 (4 shown, 50 per page)\n\n## achristmascarol19505gut\n**Identifier:** achristmascarol19505gut\n**Public Date:** 2014-10-24T16:15:43Z\n\n## HisNewJobCharlesChaplin-1915\n**Identifier:** HisNewJobCharlesChaplin-1915\n**Public Date:** 2012-08-02T23:04:20Z\n\n## kinematographyea1931kine\n**Identifier:** kinematographyea1931kine\n**Date:** 1931-01-01T00:00:00Z\n**Public Date:** 2011-06-09T13:41:55Z\n\n## prideprejudice00aust\n**Identifier:** prideprejudice00aust\n**Date:** 1894-01-01T00:00:00Z\n**Public Date:** 2007-07-26T11:49:20Z\n',
     );
   });
@@ -1179,8 +1342,8 @@ describe('ia_search_items publicdate', () => {
     expect(result.isError).toBeFalsy();
     expect((result.structuredContent as { items: unknown[] }).items).toEqual([NO_PUBLICDATE]);
     expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
-    expect(contentText(result)).toBe(
-      "**1 total results** — Page 1 (1 shown, 50 per page)\n\n## Boosting America's Sagging Self Image\n**Identifier:** openmind_ep431\n**Media Type:** movies\n**Creator:** Open Mind\n**Date:** 2007-09-27T00:00:00Z\n**Downloads:** 259\n**Collection:**\n\n- open_mind\n- newsandpublicaffairs\n",
+    expect(firstTextBlock(result.content).text).toBe(
+      "**1 total results** — Page 1 (1 shown, 50 per page)\n\n## Boosting America's Sagging Self Image\n**Identifier:** openmind_ep431\n**Media Type:** movies\n**Creator:** Open Mind\n**Date:** 2007-09-27T00:00:00Z\n**Views:** 259\n**Collection:**\n\n- open_mind\n- newsandpublicaffairs\n",
     );
   });
 
@@ -1220,7 +1383,7 @@ describe('ia_search_items publicdate', () => {
 });
 
 describe('ia_search_items review ratings', () => {
-  /** Barton Hall, 1977-05-08: a 5 from one review sorts above 4.78 from 300 under avg_rating desc. */
+  /** Barton Hall, 1977-05-08: 5 with one review sorts above 4.78 with 300 reviews. */
   const BARTON_HALL = [
     {
       identifier: 'gd1977-05-08.137571.mtx-2aud.dusborne.flac24',
@@ -1261,8 +1424,8 @@ describe('ia_search_items review ratings', () => {
     expect(result.isError).toBeFalsy();
     expect((result.structuredContent as { items: unknown[] }).items).toEqual(BARTON_HALL);
     expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
-    expect(contentText(result)).toBe(
-      '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## gd1977-05-08.137571.mtx-2aud.dusborne.flac24\n**Identifier:** gd1977-05-08.137571.mtx-2aud.dusborne.flac24\n**Media Type:** etree\n**Average Rating:** 5\n**Reviews:** 1\n\n## gd77-05-08.sbd.hicks.4982.sbeok.shnf\n**Identifier:** gd77-05-08.sbd.hicks.4982.sbeok.shnf\n**Media Type:** etree\n**Downloads:** 2,000,000\n**Average Rating:** 4.78\n**Reviews:** 300\n',
+    expect(firstTextBlock(result.content).text).toBe(
+      '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## gd1977-05-08.137571.mtx-2aud.dusborne.flac24\n**Identifier:** gd1977-05-08.137571.mtx-2aud.dusborne.flac24\n**Media Type:** etree\n**Average Rating:** 5\n**Reviews:** 1\n\n## gd77-05-08.sbd.hicks.4982.sbeok.shnf\n**Identifier:** gd77-05-08.sbd.hicks.4982.sbeok.shnf\n**Media Type:** etree\n**Views:** 2,000,000\n**Average Rating:** 4.78\n**Reviews:** 300\n',
     );
   });
 
@@ -1292,13 +1455,17 @@ describe('ia_search_items review ratings', () => {
       BARTON_HALL[1],
     ]);
     expect(contentText(result)).toContain(
-      '## unrated\n**Identifier:** unrated\n**Downloads:** 7\n\n## gd77-05-08',
+      '## unrated\n**Identifier:** unrated\n**Views:** 7\n\n## gd77-05-08',
     );
   });
 
   it('describes both fields on the row and in the tool description', () => {
     const row = iaSearchItems.output.shape.items.element.shape;
     expect(row.avg_rating.description).toContain('0 to 5');
+    expect(row.avg_rating.description).toContain('rated reviews only');
+    expect(row.num_reviews.description).toContain('unrated');
+    expect(row.downloads.description).toContain('views');
+    expect(iaSearchItems.input.shape.sort.description).toContain('downloads orders by views');
     expect(row.num_reviews.description).toContain('reviews');
     expect(iaSearchItems.description).toContain('average review ratings (avg_rating)');
     expect(iaSearchItems.description).toContain('review counts (num_reviews)');
@@ -1356,7 +1523,7 @@ describe('ia_search_items row fields of another shape', () => {
         downloads: 812,
         collection: ['gutenberg', 'americana'],
       },
-      text: '## achristmascarol19505gut\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
+      text: '## achristmascarol19505gut\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Views:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
     },
     {
       field: 'creator',
@@ -1371,7 +1538,7 @@ describe('ia_search_items row fields of another shape', () => {
         downloads: 812,
         collection: ['gutenberg', 'americana'],
       },
-      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
+      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Views:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
     },
     {
       field: 'creator',
@@ -1386,7 +1553,7 @@ describe('ia_search_items row fields of another shape', () => {
         downloads: 812,
         collection: ['gutenberg', 'americana'],
       },
-      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
+      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Views:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
     },
     {
       field: 'mediatype',
@@ -1401,7 +1568,7 @@ describe('ia_search_items row fields of another shape', () => {
         downloads: 812,
         collection: ['gutenberg', 'americana'],
       },
-      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
+      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Views:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
     },
     {
       field: 'date',
@@ -1416,7 +1583,7 @@ describe('ia_search_items row fields of another shape', () => {
         downloads: 812,
         collection: ['gutenberg', 'americana'],
       },
-      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
+      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Public Date:** 2014-10-24T16:15:43Z\n**Views:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
     },
     {
       field: 'publicdate',
@@ -1431,7 +1598,7 @@ describe('ia_search_items row fields of another shape', () => {
         downloads: 812,
         collection: ['gutenberg', 'americana'],
       },
-      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Downloads:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
+      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Views:** 812\n**Collection:**\n\n- gutenberg\n- americana\n\n',
     },
     {
       field: 'collection',
@@ -1446,7 +1613,7 @@ describe('ia_search_items row fields of another shape', () => {
         publicdate: '2014-10-24T16:15:43Z',
         downloads: 812,
       },
-      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 812\n\n',
+      text: '## A Christmas Carol\n**Identifier:** achristmascarol19505gut\n**Media Type:** texts\n**Creator:** Dickens, Charles, 1812-1870\n**Date:** 1843-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Views:** 812\n\n',
     },
   ])(
     'leaves out a $field that is $shape, keeping its row and the next on both surfaces',
@@ -1458,7 +1625,7 @@ describe('ia_search_items row fields of another shape', () => {
       expect(result.isError).toBeFalsy();
       expect((result.structuredContent as { items: unknown[] }).items).toEqual([item, PRIDE_ITEM]);
       expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
-      expect(contentText(result)).toBe(`${HEADER}${text}${PRIDE_TEXT}`);
+      expect(firstTextBlock(result.content).text).toBe(`${HEADER}${text}${PRIDE_TEXT}`);
     },
   );
 
@@ -1512,8 +1679,8 @@ describe('ia_search_items row fields of another shape', () => {
       },
     ]);
     expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
-    expect(contentText(result)).toBe(
-      '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## A title\n**Identifier:** every-field-a-string\n**Media Type:** audio\n**Creator:** An author\n**Date:** 1950-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Downloads:** 5\n**Collection:** opensource_audio\n\n## every-field-a-list\n**Title:**\n\n- First title\n- Second title\n\n**Identifier:** every-field-a-list\n**Media Type:** texts\n**Creator:**\n\n- Author One\n- Author Two\n\n**Date:**\n\n- 1908-01-01T00:00:00Z\n- 1909-01-01T00:00:00Z\n\n**Public Date:**\n\n- 2012-08-02T21:50:12Z\n- 2012-08-02T23:04:20Z\n\n**Downloads:** 37\n**Collection:**\n\n- americana\n- europeanlibraries\n',
+    expect(firstTextBlock(result.content).text).toBe(
+      '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## A title\n**Identifier:** every-field-a-string\n**Media Type:** audio\n**Creator:** An author\n**Date:** 1950-01-01T00:00:00Z\n**Public Date:** 2014-10-24T16:15:43Z\n**Views:** 5\n**Collection:** opensource_audio\n\n## every-field-a-list\n**Title:**\n\n- First title\n- Second title\n\n**Identifier:** every-field-a-list\n**Media Type:** texts\n**Creator:**\n\n- Author One\n- Author Two\n\n**Date:**\n\n- 1908-01-01T00:00:00Z\n- 1909-01-01T00:00:00Z\n\n**Public Date:**\n\n- 2012-08-02T21:50:12Z\n- 2012-08-02T23:04:20Z\n\n**Views:** 37\n**Collection:**\n\n- americana\n- europeanlibraries\n',
     );
   });
 });
@@ -1555,7 +1722,7 @@ describe('ia_search_items collection and creator lists', () => {
     const result = await runToolContract(iaSearchItems, { query: 'tesla' });
 
     expect(itemsOf(result)[0]?.collection).toEqual(['americana', 'library_of_congress']);
-    expect(contentText(result)).toBe(
+    expect(firstTextBlock(result.content).text).toBe(
       '**1 total results** — Page 1 (1 shown, 50 per page)\n\n## mixed\n**Identifier:** mixed\n**Collection:**\n\n- americana\n- library_of_congress\n',
     );
   });
@@ -1629,7 +1796,7 @@ describe('ia_search_items collection and creator lists', () => {
   });
 });
 
-describe('ia_search_items rows above the 200 cap', () => {
+describe('ia_search_items rows above the 2500 cap', () => {
   type Paged = {
     items: { identifier: string }[];
     rows: number;
@@ -1646,79 +1813,93 @@ describe('ia_search_items rows above the 200 cap', () => {
     ['omitted', {}],
     ['1', { page: 1 }],
   ])(
-    'serves rows 500 at 200 with page %s, disclosing the cap and the next page',
+    'serves rows 4000 at 2500 with page %s, disclosing the cap and the next page',
     async (_label, page) => {
-      routeSearch(75_700, docs(200));
+      routeSearch(75_700, docs(2500));
 
-      const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 500, ...page });
+      const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 4000, ...page });
 
       expect(result.isError).toBeFalsy();
-      expect(sentPaging()).toEqual([{ rows: '200', page: '1' }]);
+      expect(sentPaging()).toEqual([{ rows: '2500', page: '1' }]);
       const out = paged(result);
-      expect(out.items).toHaveLength(200);
-      expect(out).toMatchObject({ rows: 200, truncated: true, shown: 200, cap: 200 });
+      expect(out.items).toHaveLength(2500);
+      expect(out).toMatchObject({ rows: 2500, truncated: true, shown: 2500, cap: 2500 });
       expect(out.notice).toContain(
-        'results 1–200 of 75,700. Request rows: 200, page: 2 for results 201–400.',
+        'results 1–2500 of 75,700. Request rows: 2500, page: 2 for results 2501–5000.',
       );
       const text = contentText(result);
-      expect(text).toContain('rows: 200, page: 2');
-      expect(text).toContain('200 per page');
+      expect(text).toContain('rows: 2500, page: 2');
+      expect(text).toContain('2500 per page');
     },
   );
 
-  it('serves the 10,000 ceiling at 200', async () => {
-    routeSearch(75_700, docs(200));
+  it.each([10_000, 10_001])('serves rows %i at 2500', async (rows) => {
+    routeSearch(75_700, docs(2500));
 
-    const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 10_000 });
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', rows });
 
-    expect(sentPaging()).toEqual([{ rows: '200', page: '1' }]);
-    expect(paged(result)).toMatchObject({ rows: 200, truncated: true, cap: 200 });
+    expect(sentPaging()).toEqual([{ rows: '2500', page: '1' }]);
+    expect(paged(result)).toMatchObject({ rows: 2500, truncated: true, cap: 2500 });
   });
 
-  it('sets no truncation or notice when the cap withheld nothing', async () => {
+  it('discloses a clamp even when it withheld nothing', async () => {
     routeSearch(150, docs(150));
 
-    const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 500 });
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 4000 });
 
     const out = paged(result);
     expect(out.items).toHaveLength(150);
-    expect(out.rows).toBe(200);
+    expect(out.rows).toBe(2500);
     expect(out).not.toHaveProperty('truncated');
-    expect(out).not.toHaveProperty('notice');
+    expect(out.notice).toContain('rows 4000 is above the cap of 2,500');
     expect(contentText(result)).not.toContain('page: 2');
   });
 
-  it('answers the continuation with the next 200 results', async () => {
+  it('keeps the no-match notice alongside a clamp', async () => {
+    routeSearch(0, []);
+    const result = await runToolContract(iaSearchItems, { query: 'absent', rows: 4000 });
+    expect(paged(result)).not.toHaveProperty('truncated');
+    for (const message of ['No items matched', 'rows 4000 is above the cap of 2,500']) {
+      expect(paged(result).notice).toContain(message);
+      expect(contentText(result)).toContain(message);
+    }
+  });
+
+  it('answers the continuation with the next 2500 results', async () => {
     /** Serves the `rows`-sized block the request's `page` addresses, as Advanced Search does. */
     routeSearchWith((request) => {
       const params = new URL(request.url).searchParams;
       const rows = Number(params.get('rows'));
       const page = Number(params.get('page'));
       return Response.json({
-        response: { numFound: 75_700, start: 0, docs: docs(rows, (page - 1) * rows + 1) },
+        response: {
+          numFound: 75_700,
+          start: (page - 1) * rows,
+          docs: docs(rows, (page - 1) * rows + 1),
+        },
       });
     });
 
-    const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 200, page: 2 });
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 2500, page: 2 });
 
-    expect(sentPaging()).toEqual([{ rows: '200', page: '2' }]);
+    expect(sentPaging()).toEqual([{ rows: '2500', page: '2' }]);
     const out = paged(result);
-    expect(out.items.map((i) => i.identifier)).toEqual(docs(200, 201).map((d) => d.identifier));
-    expect(out.rows).toBe(200);
+    expect(out.items.map((i) => i.identifier)).toEqual(docs(2500, 2501).map((d) => d.identifier));
+    expect(out.rows).toBe(2500);
     expect(out).not.toHaveProperty('truncated');
   });
 
   it.each([2, 50])(
-    'rejects rows 500 on page %i as rows_over_cap naming the 200 cap, with no request',
+    'rejects rows 4000 on page %i as rows_over_cap naming the 2500 cap, with no request',
     async (page) => {
-      routeSearch(75_700, docs(200));
+      routeSearch(75_700, docs(2500));
 
-      const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 500, page });
+      const result = await runToolContract(iaSearchItems, { query: 'tesla', rows: 4000, page });
 
       expect(result.structuredContent).toMatchObject({
         error: {
           code: JsonRpcErrorCode.InvalidParams,
-          message: expect.stringContaining('200'),
+          message: expect.stringContaining('2500'),
           data: { reason: 'rows_over_cap', recovery: { hint: hint('rows_over_cap') } },
         },
       });
@@ -1728,11 +1909,11 @@ describe('ia_search_items rows above the 200 cap', () => {
   );
 
   it.each([
-    ['above the 10,000 ceiling', 10_001, 'rows: Too big: expected number to be <=10000'],
+    ['unsafe', 2 ** 53, 'rows: Too big'],
     ['zero', 0, 'rows: Too small: expected number to be >=1'],
     ['a non-integer', 1.5, 'rows: Invalid input: expected int'],
   ])('rejects rows %s at the schema, with no request', async (_label, rows, named) => {
-    routeSearch(75_700, docs(200));
+    routeSearch(75_700, docs(2500));
 
     const result = await runToolContract(iaSearchItems, { query: 'tesla', rows });
 
@@ -1744,21 +1925,25 @@ describe('ia_search_items rows above the 200 cap', () => {
     expect(http.calls).toHaveLength(0);
   });
 
-  it.each([1, 50, 200])('sends rows %i as requested, with no truncation', async (rows) => {
-    routeSearch(75_700, docs(rows));
+  it.each([1, 50, 200, 500, 2500])(
+    'sends rows %i as requested, with no truncation',
+    async (rows) => {
+      routeSearch(75_700, docs(rows));
 
-    const result = await runToolContract(iaSearchItems, { query: 'tesla', rows });
+      const result = await runToolContract(iaSearchItems, { query: 'tesla', rows });
 
-    expect(sentPaging()).toEqual([{ rows: String(rows), page: '1' }]);
-    expect(paged(result).rows).toBe(rows);
-    expect(paged(result)).not.toHaveProperty('truncated');
-  });
+      expect(sentPaging()).toEqual([{ rows: String(rows), page: '1' }]);
+      expect(paged(result).rows).toBe(rows);
+      expect(paged(result)).not.toHaveProperty('truncated');
+    },
+  );
 });
 
 describe('ia_search_items 10,000-result paging limit', () => {
   it.each([
     [50, 200],
     [200, 50],
+    [2500, 4],
     [7, 1428],
   ])('searches rows %i, page %i (page × rows ≤ 10,000) as one request', async (rows, page) => {
     routeSearch(75_700, [{ identifier: 'a' }]);
@@ -1774,6 +1959,7 @@ describe('ia_search_items 10,000-result paging limit', () => {
     [7, 1429, 1428],
     [50, 999, 200],
     [200, 51, 50],
+    [2500, 5, 4],
   ])(
     'rejects rows %i, page %i as page_limit_exceeded naming page %i, with no request',
     async (rows, page, lastPage) => {
@@ -1806,6 +1992,82 @@ describe('ia_search_items 10,000-result paging limit', () => {
 });
 
 describe('ia_search_items Advanced Search error bodies', () => {
+  it.each([
+    ['a repeated first page', 0, 8, ['first']],
+    ['more docs than requested', 2, 8, ['a', 'b', 'c']],
+    ['more docs than remain', 2, 3, ['a', 'b']],
+  ] as const)('retries %s before returning the requested page', async (_, start, numFound, ids) => {
+    const responses = [
+      { start, numFound, docs: ids.map((identifier) => ({ identifier })) },
+      { start: 2, numFound, docs: [{ identifier: 'third' }] },
+    ];
+    routeSearchWith(() => Response.json({ response: responses.shift() }));
+    const result = await runWithRetries({ query: 'tesla', page: 2, rows: 2 });
+    expect(result.structuredContent).toMatchObject({
+      items: [{ identifier: 'third' }],
+      total_found: numFound,
+    });
+    expect(contentText(result)).toContain('**Identifier:** third');
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('accepts an exhausted page even when the returned start is zero', async () => {
+    routeSearchWith(() => Response.json({ response: { start: 0, numFound: 2, docs: [] } }));
+    const result = await runWithRetries({ query: 'tesla', page: 2, rows: 2 });
+    expect(result.structuredContent).toMatchObject({ items: [], total_found: 2 });
+    expect(contentText(result)).toContain('past the last page');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([
+    { numFound: 34, start: 0 },
+    { numFound: 34, start: 0, docs: [] },
+    { numFound: 34, docs: null },
+    { docs: [{ identifier: 'a' }] },
+    { numFound: 1, docs: [{ title: 'No ID' }] },
+    { numFound: 2, docs: [{ identifier: 'a' }, { identifier: '  ' }] },
+    { numFound: 1, docs: [{ identifier: 1 }] },
+    { numFound: 0, docs: [{ identifier: 'a' }] },
+    ...[-1, 0.1, 2 ** 53, '1', null].map((numFound) => ({ numFound, docs: [] })),
+  ])('retries incomplete or inconsistent results %j', async (response) => {
+    routeSearchWith(() => Response.json({ response }));
+    const result = await runWithRetries({ query: 'tesla' });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'search_unavailable', retryAttempts: 4, recovery: { hint: OUTAGE_HINT } },
+      },
+    });
+    expect(contentText(result)).toContain('reason search_unavailable');
+    expect(contentText(result)).toContain(`Recovery: ${OUTAGE_HINT}`);
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it('retries both inconsistent page shapes and missing docs past the end until a valid short page', async () => {
+    const responses = [
+      { numFound: 5, docs: [] },
+      { numFound: 4, docs: [{ identifier: 'a' }] },
+      { numFound: 4 },
+      { numFound: 5, docs: [{ identifier: 'e' }] },
+    ];
+    routeSearchWith(() => Response.json({ response: responses.shift() }));
+    const result = await runWithRetries({ query: 'tesla', page: 3, rows: 2 });
+    expect(result.structuredContent).toMatchObject({
+      items: [{ identifier: 'e' }],
+      total_found: 5,
+    });
+    expect(contentText(result)).toContain('**Identifier:** e');
+    expect(http.calls).toHaveLength(4);
+  });
+
+  it('gives a query error precedence over a malformed response', async () => {
+    routeSearchWith(() => Response.json({ error: UPSTREAM_ERRORS.unclosedGroup, response: {} }));
+    const result = await runWithRetries({ query: 'title:(tesla' });
+    expect(errorOf(result).data.reason).toBe('invalid_query');
+    expect(contentText(result)).toContain(UPSTREAM_ERRORS.unclosedGroup);
+    expect(http.calls).toHaveLength(1);
+  });
+
   it.each([
     ['an unclosed group', { query: 'title:(tesla' }, UPSTREAM_ERRORS.unclosedGroup],
     ['a bare NOT', { query: 'NOT' }, UPSTREAM_ERRORS.bareNot],
@@ -2166,7 +2428,7 @@ describe('ia_search_items timeouts and network errors surface as search_unavaila
   const REQUEST_TIMEOUT_MS = 30_000;
 
   /** Runs the tool under fake timers to completion, reporting the fake time it took. */
-  const runTimed = async (input: Record<string, unknown>) => {
+  const runTimed = async (input: z.input<typeof iaSearchItems.input>) => {
     vi.useFakeTimers();
     const start = Date.now();
     const pending = runToolContract(iaSearchItems, input);

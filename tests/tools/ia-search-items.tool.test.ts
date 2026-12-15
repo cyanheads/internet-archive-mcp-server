@@ -5,9 +5,10 @@
 
 import { JsonRpcErrorCode, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
+import { firstTextBlock } from '../helpers/first-text-block.js';
 
 vi.mock('@/services/archive-search/archive-search-service.js', () => ({
   getArchiveSearchService: vi.fn(),
@@ -55,7 +56,15 @@ const CANONICAL_MEDIATYPES = [
   'account',
 ];
 
-const EMPTY_PAGE = { items: [], totalFound: 0, page: 1, rows: 50, dateRangeInverted: false };
+const EMPTY_PAGE = {
+  effectiveQuery: 'tesla',
+  effectiveSort: ['downloads desc', 'identifier asc'],
+  items: [],
+  totalFound: 0,
+  page: 1,
+  rows: 50,
+  dateRangeInverted: false,
+};
 
 /** The mediatype the handler forwarded to the service on its only call. */
 const forwardedMediatype = () => {
@@ -273,7 +282,13 @@ describe('iaSearchItems empty-result notice (assembled result)', () => {
   });
 
   it('says the page is past the end, not that nothing matched, when results exist', async () => {
-    mockService.search.mockResolvedValue({ items: [], totalFound: 120, page: 5, rows: 50 });
+    mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
+      items: [],
+      totalFound: 120,
+      page: 5,
+      rows: 50,
+    });
 
     const result = await runToolContract(iaSearchItems, {
       query: 'tesla',
@@ -290,6 +305,7 @@ describe('iaSearchItems empty-result notice (assembled result)', () => {
 
   it('sets no notice when the page has results', async () => {
     mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
       items: [{ identifier: 'a' }],
       totalFound: 1,
       page: 1,
@@ -306,6 +322,7 @@ describe('iaSearchItems empty-result notice (assembled result)', () => {
 describe('iaSearchItems', () => {
   it('returns items and pagination metadata on a successful search', async () => {
     mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
       items: [
         {
           identifier: 'pg1342',
@@ -321,13 +338,13 @@ describe('iaSearchItems', () => {
       rows: 50,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
     const input = iaSearchItems.input.parse({ query: 'pride and prejudice' });
     const result = await iaSearchItems.handler(input, ctx);
 
     expect(result.items).toHaveLength(1);
-    expect(result.items[0].identifier).toBe('pg1342');
-    expect(result.items[0].title).toBe('Pride and Prejudice');
+    expect(result.items[0]?.identifier).toBe('pg1342');
+    expect(result.items[0]?.title).toBe('Pride and Prejudice');
     expect(result.total_found).toBe(1);
     expect(result.page).toBe(1);
     expect(result.rows).toBe(50);
@@ -335,13 +352,14 @@ describe('iaSearchItems', () => {
 
   it('returns empty items array with zero total when no results', async () => {
     mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
       items: [],
       totalFound: 0,
       page: 1,
       rows: 50,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
     const input = iaSearchItems.input.parse({ query: 'zzznoresultszzzz' });
     const result = await iaSearchItems.handler(input, ctx);
 
@@ -351,16 +369,18 @@ describe('iaSearchItems', () => {
 
   it('handles sparse item — optional fields absent', async () => {
     mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
       items: [{ identifier: 'sparse-item' }],
       totalFound: 1,
       page: 1,
       rows: 50,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
     const input = iaSearchItems.input.parse({ query: 'sparse' });
     const result = await iaSearchItems.handler(input, ctx);
 
+    assert.isDefined(result.items[0]);
     expect(result.items[0].identifier).toBe('sparse-item');
     expect(result.items[0].title).toBeUndefined();
     expect(result.items[0].creator).toBeUndefined();
@@ -369,6 +389,7 @@ describe('iaSearchItems', () => {
 
   it('handles items with array creator and collection fields', async () => {
     mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
       items: [
         {
           identifier: 'multi',
@@ -381,18 +402,24 @@ describe('iaSearchItems', () => {
       rows: 50,
     });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
     const input = iaSearchItems.input.parse({ query: 'multi' });
     const result = await iaSearchItems.handler(input, ctx);
 
-    expect(result.items[0].creator).toEqual(['Author A', 'Author B']);
-    expect(result.items[0].collection).toEqual(['col1', 'col2']);
+    expect(result.items[0]?.creator).toEqual(['Author A', 'Author B']);
+    expect(result.items[0]?.collection).toEqual(['col1', 'col2']);
   });
 
   it('passes filters through to the service', async () => {
-    mockService.search.mockResolvedValue({ items: [], totalFound: 0, page: 1, rows: 10 });
+    mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
+      items: [],
+      totalFound: 0,
+      page: 1,
+      rows: 10,
+    });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
     const input = iaSearchItems.input.parse({
       query: 'test',
       mediatype: 'texts',
@@ -430,10 +457,12 @@ describe('iaSearchItems', () => {
     ['downloads', 'downloads asc', true],
     ['-downloads', 'downloads desc', false],
     ['downloads:DESC', 'downloads desc', false],
+    ['downloads descending', 'downloads desc', false],
     ['RANDOM', 'random', false],
     ['   ', undefined, false],
   ])('forwards sort %j as %j, with a direction notice: %s', async (sort, forwarded, notice) => {
     mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
       items: [{ identifier: 'a' }],
       totalFound: 1,
       page: 1,
@@ -457,9 +486,15 @@ describe('iaSearchItems', () => {
   });
 
   it('strips whitespace-only optional filters before forwarding', async () => {
-    mockService.search.mockResolvedValue({ items: [], totalFound: 0, page: 1, rows: 50 });
+    mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
+      items: [],
+      totalFound: 0,
+      page: 1,
+      rows: 50,
+    });
 
-    const ctx = createMockContext();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
     const input = iaSearchItems.input.parse({
       query: 'test',
       mediatype: '   ',
@@ -500,7 +535,7 @@ describe('iaSearchItems', () => {
           return Promise.reject(cancelled);
         },
       );
-      const ctx = createMockContext({ signal: caller.signal });
+      const ctx = createMockContext({ errors: iaSearchItems.errors, signal: caller.signal });
 
       await expect(
         iaSearchItems.handler(iaSearchItems.input.parse({ query: 'tesla' }), ctx),
@@ -535,6 +570,7 @@ describe('iaSearchItems', () => {
       expect(text).toContain('pg1342');
       expect(text).toContain('Pride and Prejudice');
       expect(text).toContain('Jane Austen');
+      expect(text).toContain('**Views:** 100');
       expect(text).toContain('1');
     });
 
@@ -552,7 +588,7 @@ describe('iaSearchItems', () => {
         page: 1,
         rows: 50,
       };
-      const [block] = iaSearchItems.format!(output) as [{ text: string }];
+      const block = firstTextBlock(iaSearchItems.format!(output));
       expect(block.text).toBe(
         '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## multi\n**Identifier:** multi\n**Creator:**\n\n- A\n- B\n\n**Collection:**\n\n- c1\n- c2\n\n## next\n**Identifier:** next\n',
       );
@@ -573,7 +609,7 @@ describe('iaSearchItems', () => {
         page: 1,
         rows: 50,
       };
-      const [block] = iaSearchItems.format!(output) as [{ text: string }];
+      const block = firstTextBlock(iaSearchItems.format!(output));
       expect(block.text).toBe(
         '**1 total results** — Page 1 (1 shown, 50 per page)\n\n## listy\n**Title:**\n\n- Part One\n- Part Two\n\n**Identifier:** listy\n**Creator:** (2 of 409; ia_get_item lists all)\n\n- A\n- B\n\n**Date:**\n\n- 2012-06-26T00:00:00Z\n- 2012-08-14T00:00:00Z\n',
       );
@@ -595,9 +631,9 @@ describe('iaSearchItems', () => {
         page: 1,
         rows: 50,
       };
-      const [block] = iaSearchItems.format!(output) as [{ text: string }];
+      const block = firstTextBlock(iaSearchItems.format!(output));
       expect(block.text).toBe(
-        '**1 total results** — Page 1 (1 shown, 50 per page)\n\n## Afganistan\n**Identifier:** 00hamigoog\n**Creator:** Berezovskīĭ, V.\n**Date:** 1908\n**Downloads:** 12\n**Collection:** americana\n',
+        '**1 total results** — Page 1 (1 shown, 50 per page)\n\n## Afganistan\n**Identifier:** 00hamigoog\n**Creator:** Berezovskīĭ, V.\n**Date:** 1908\n**Views:** 12\n**Collection:** americana\n',
       );
     });
 
@@ -613,9 +649,9 @@ describe('iaSearchItems', () => {
         rows: 50,
       };
       expect(() => iaSearchItems.output.parse(output)).not.toThrow();
-      const [block] = iaSearchItems.format!(output) as [{ text: string }];
+      const block = firstTextBlock(iaSearchItems.format!(output));
       expect(block.text).toBe(
-        '**3 total results** — Page 1 (3 shown, 50 per page)\n\n## both\n**Identifier:** both\n**Downloads:** 5\n**Average Rating:** 4.78\n**Reviews:** 300\n\n## rating-only\n**Identifier:** rating-only\n**Average Rating:** 4.7834\n\n## reviews-only\n**Identifier:** reviews-only\n**Reviews:** 1,234\n**Collection:** etree\n',
+        '**3 total results** — Page 1 (3 shown, 50 per page)\n\n## both\n**Identifier:** both\n**Views:** 5\n**Average Rating:** 4.78\n**Reviews:** 300\n\n## rating-only\n**Identifier:** rating-only\n**Average Rating:** 4.7834\n\n## reviews-only\n**Identifier:** reviews-only\n**Reviews:** 1,234\n**Collection:** etree\n',
       );
     });
 
@@ -638,9 +674,9 @@ describe('iaSearchItems', () => {
         rows: 50,
       };
       expect(() => iaSearchItems.output.parse(output)).not.toThrow();
-      const [block] = iaSearchItems.format!(output) as [{ text: string }];
+      const block = firstTextBlock(iaSearchItems.format!(output));
       expect(block.text).toBe(
-        '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## prideprejudice00aust\n**Identifier:** prideprejudice00aust\n**Date:** 1894-01-01T00:00:00Z\n**Public Date:** 2007-07-26T11:49:20Z\n**Downloads:** 5\n\n## two-public-dates\n**Identifier:** two-public-dates\n**Public Date:**\n\n- 2012-08-02T21:50:12Z\n- 2012-08-02T23:04:20Z\n',
+        '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## prideprejudice00aust\n**Identifier:** prideprejudice00aust\n**Date:** 1894-01-01T00:00:00Z\n**Public Date:** 2007-07-26T11:49:20Z\n**Views:** 5\n\n## two-public-dates\n**Identifier:** two-public-dates\n**Public Date:**\n\n- 2012-08-02T21:50:12Z\n- 2012-08-02T23:04:20Z\n',
       );
     });
   });
