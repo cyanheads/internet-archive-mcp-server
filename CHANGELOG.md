@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.8.0](changelog/0.8.x/0.8.0.md) — 2026-12-16
+
+Add cross-item full-text search, replay-first Wayback date lookups, and case-insensitive identifier recovery.
+
 ## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-14 · ⚠️ Breaking
 
 Search book OCR for page citations and read Wayback captures beyond the first 4 MiB.
