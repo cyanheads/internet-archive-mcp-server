@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 07:17:06
+Generated on: 2026-12-16 20:37:04
 
 ```text
 internet-archive-mcp-server/
@@ -162,11 +162,13 @@ internet-archive-mcp-server/
 │   │       │   ├── ia-get-item.tool.ts
 │   │       │   ├── ia-get-snapshot.tool.ts
 │   │       │   ├── ia-get-text.tool.ts
+│   │       │   ├── ia-search-full-text.tool.ts
 │   │       │   ├── ia-search-inside.tool.ts
 │   │       │   ├── ia-search-items.tool.ts
 │   │       │   └── index.ts
 │   │       ├── labelled-field.ts
-│   │       └── page-size.ts
+│   │       ├── page-size.ts
+│   │       └── search-filters.ts
 │   ├── services/
 │   │   ├── archive-metadata/
 │   │   │   ├── archive-metadata-service.ts
@@ -177,6 +179,7 @@ internet-archive-mcp-server/
 │   │   │   └── types.ts
 │   │   ├── archive-search/
 │   │   │   ├── archive-search-service.ts
+│   │   │   ├── full-text.ts
 │   │   │   ├── ignored-search-term.ts
 │   │   │   ├── language-spellings.ts
 │   │   │   └── types.ts
@@ -192,6 +195,7 @@ internet-archive-mcp-server/
 │   │   ├── call-deadline.ts
 │   │   ├── html-entities.ts
 │   │   ├── html-text.ts
+│   │   ├── normalize-quotes.ts
 │   │   ├── phrase-matcher.ts
 │   │   ├── scan-storage.ts
 │   │   ├── string-or-list.ts
@@ -210,6 +214,7 @@ internet-archive-mcp-server/
 │   │   ├── archive-metadata-failures.int.test.ts
 │   │   ├── call-deadline-config.int.test.ts
 │   │   ├── ia-get-item-contract.int.test.ts
+│   │   ├── ia-search-full-text-contract.int.test.ts
 │   │   ├── ia-search-inside-contract.int.test.ts
 │   │   ├── ia-search-items-contract.int.test.ts
 │   │   └── wayback-contract.int.test.ts
@@ -224,6 +229,7 @@ internet-archive-mcp-server/
 │   │   ├── html-text.test.ts
 │   │   ├── item-reference.test.ts
 │   │   ├── language-spellings.test.ts
+│   │   ├── normalize-quotes.test.ts
 │   │   ├── phrase-matcher.test.ts
 │   │   ├── upstream-errors.test.ts
 │   │   ├── wayback-capture-url.test.ts
@@ -238,6 +244,7 @@ internet-archive-mcp-server/
 │       ├── ia-get-item.tool.test.ts
 │       ├── ia-get-snapshot.tool.test.ts
 │       ├── ia-get-text.tool.test.ts
+│       ├── ia-search-full-text.tool.test.ts
 │       ├── ia-search-inside.tool.test.ts
 │       ├── ia-search-items.tool.test.ts
 │       ├── labelled-field.test.ts

@@ -22,7 +22,7 @@
   "interface": {
     "displayName": "internet-archive-mcp-server",
     "shortDescription": "Search the Wayback Machine and IA library (125M+ items), fetch archived snapshots, retrieve item metadata and full text via MCP. STDIO or Streamable HTTP.",
-    "longDescription": "Six read-only Internet Archive tools. Find captures with ia_find_snapshots and read them with ia_get_snapshot. Search the library with ia_search_items, inspect metadata and files with ia_get_item, read document text with ia_get_text or locate scanned pages with ia_search_inside. Item metadata is also available at ia://item/{identifier}. No credentials required. Runs over stdio or Streamable HTTP.",
+    "longDescription": "Seven read-only Internet Archive tools. Find captures with ia_find_snapshots and read them with ia_get_snapshot. Search library metadata with ia_search_items, search inside full text across items with ia_search_full_text, inspect metadata and files with ia_get_item, read document text with ia_get_text or locate scanned pages with ia_search_inside. Item metadata is also available at ia://item/{identifier}. No credentials required. Runs over stdio or Streamable HTTP.",
     "developerName": "cyanheads",
     "category": "data",
     "capabilities": ["Read"],

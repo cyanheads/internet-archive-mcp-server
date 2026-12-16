@@ -115,14 +115,18 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
+  clampLimits: z.stringbool().default(true).describe('Serve larger page sizes at the per-call cap.'),
+  allowOmittedTimestamp: z.stringbool().default(true).describe('Read an omitted ia_get_snapshot timestamp as blank.'),
   userAgent: z.string().optional().describe('Custom User-Agent string for IA API requests.'),
-  requestTimeoutMs: z.coerce.number().int().positive().default(30_000).describe('Timeout for each upstream HTTP request, in milliseconds. A whole tool call or resource read ends within 55 s, or within this timeout when it is longer.'),
+  requestTimeoutMs: z.coerce.number().int().positive().default(30_000).describe('Timeout for each upstream HTTP request, in milliseconds. A whole tool call or resource read ends within 55 s, or within this timeout when it is longer (ia_search_full_text uses the full call deadline when shorter).'),
   maxSnapshotChars: z.coerce.number().int().min(1).default(50_000).describe('Default and maximum characters per ia_get_text and ia_get_snapshot page (a larger max_chars is served at it).'),
 });
 
 let _config: ServerConfig | undefined;
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {
+    clampLimits: 'IA_CLAMP_LIMITS',
+    allowOmittedTimestamp: 'IA_ALLOW_OMITTED_TIMESTAMP',
     userAgent: 'IA_USER_AGENT',
     requestTimeoutMs: 'IA_REQUEST_TIMEOUT_MS',
     maxSnapshotChars: 'IA_MAX_SNAPSHOT_CHARS',
@@ -232,47 +236,53 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ## Structure
 
+**Surface:** 7 tools, 3 services (`WaybackService`, `ArchiveSearchService`, `ArchiveMetadataService`), 1 resource (`ia://item/{identifier}`), and 1 published skill (`skills/internet-archive-guide/SKILL.md`).
+
 ```text
 src/
-  index.ts                              # createApp() entry point
+  index.ts                              # createApp() entry point (wires lookupIdentifiers into initArchiveMetadataService)
   config/
-    server-config.ts                    # IA_USER_AGENT, IA_REQUEST_TIMEOUT_MS, IA_MAX_SNAPSHOT_CHARS, IA_CLAMP_LIMITS, IA_ALLOW_OMITTED_TIMESTAMP
+    server-config.ts                    # IA_USER_AGENT, IA_REQUEST_TIMEOUT_MS, IA_MAX_SNAPSHOT_CHARS, IA_CLAMP_LIMITS, IA_ALLOW_OMITTED_TIMESTAMP, pageSizeInput()
   services/
     upstream-errors.ts                  # Shared transport/429 classification + retry predicate
     call-deadline.ts                    # One deadline per tool/resource call: 55 s, or IA_REQUEST_TIMEOUT_MS when longer
-    html-text.ts                        # HTML → plain text (markup scan + line builder + reference decode) and a page's anchors with its first <base href>; archived pages and item descriptions
-    html-entities.ts                    # Named character reference table
-    string-or-list.ts                   # The string-or-list rule for Archive record fields (item metadata, search rows)
-    phrase-matcher.ts                   # Streaming literal find for item text and Wayback replay
+    html-text.ts                        # HTML → plain text (markup scan + line builder + decodePageReferences/decodeReferences) and anchors/base/meta refresh
+    html-entities.ts                    # NAMED_CHARACTER_REFERENCES and 106-entry LEGACY_NAMED_CHARACTER_REFERENCES
+    normalize-quotes.ts                 # Linear-time normalization of matched typographic double quotes (ia_search_items, ia_search_full_text, ia_search_inside)
+    string-or-list.ts                   # The string-or-list rule for Archive record fields (item metadata, search rows, full-text hit fields)
+    phrase-matcher.ts                   # Streaming literal find for ia_get_text and ia_get_snapshot (simple case folding + foldPunctuation 16 quote/dash variants)
     scan-storage.ts                     # Private temporary SQLite storage for large scans
     wayback/
-      wayback-service.ts                # WaybackService — Availability API + CDX API
+      wayback-service.ts                # WaybackService — replay (incl. direct fetchReplay), Availability API, CDX API
       cdx-page.ts                       # CDX header, capture identity and continuation parsing
       read-replay.ts                    # Replay stream decoding, cancellation and deadline
       replay-page.ts                    # Page selection, phrase search and link collection
       wayback-timestamp.ts              # Timestamp forms (1–14 digits, ISO 8601) → Wayback digits
-      wayback-capture-url.ts            # Wayback capture URL → original URL + timestamp (url in both Wayback tools, the service's redirect walk); an href on a replayed page → the URL it names (ia_get_snapshot links); WAYBACK_HOSTS
+      wayback-capture-url.ts            # Wayback capture URL → original URL + timestamp; an href on a replayed page → target; WAYBACK_HOSTS
       html-charset.ts                   # Archived-page charset detection + decoding
       types.ts                          # Wayback domain types
     archive-search/
-      archive-search-service.ts         # ArchiveSearchService — Solr Advanced Search
-      ignored-search-term.ts            # Recognize punctuation-only terms Advanced Search ignores
+      archive-search-service.ts         # ArchiveSearchService — Solr Advanced Search, Full-Text Search, lookupIdentifiers
+      full-text.ts                      # ia-pub-fts-api parsing, error extraction, derived DjVuTXT filename, paired {{{/}}} stripping
+      ignored-search-term.ts            # Iterative linear-time detector for punctuation- or symbol-only terms dropped upstream
       language-spellings.ts             # Every spelling the Archive records a language under (ISO 639, MARC)
-      types.ts                          # Search domain types
+      types.ts                          # Search, full-text, and IdentifierLookup domain types
     archive-metadata/
-      archive-metadata-service.ts       # ArchiveMetadataService — Metadata API + downloads
-      book-reader.ts                    # OCR volume selection and leaf-to-page mapping
+      archive-metadata-service.ts       # ArchiveMetadataService — Metadata API, other_fields/otherMetadata, reviews, downloads, BookReader search
+      book-reader.ts                    # OCR volume selection (incl. multi-volume count), storage routing, leaf-to-page mapping
       manifest.ts                       # Shared file entries and completeness checks
       item-reference.ts                 # Identifier or archive.org item URL → item identifier + file
       read-text-page.ts                 # UTF-16 pages with UTF-8 byte checkpoints, at an offset or at a phrase's first match
-      types.ts                          # Metadata domain types
+      types.ts                          # Metadata, review, and text-content domain types
   mcp-server/
-    tools/labelled-field.ts             # Labelled string-or-list fields (optional per-value renderer) and the item heading, shared by ia_get_item and ia_search_items
+    tools/labelled-field.ts             # Labelled string-or-list fields (optional per-value renderer) and item heading (ia_get_item, ia_search_items, ia_search_full_text)
     tools/page-size.ts                  # Page size clamping and notices
+    tools/search-filters.ts             # Shared MEDIATYPES, MEDIATYPE_BY_SPELLING, and collectionIdentifier (ia_search_items, ia_search_full_text)
     tools/definitions/
       ia-find-snapshots.tool.ts         # ia_find_snapshots
       ia-get-snapshot.tool.ts           # ia_get_snapshot
       ia-search-items.tool.ts           # ia_search_items
+      ia-search-full-text.tool.ts       # ia_search_full_text
       ia-get-item.tool.ts               # ia_get_item
       ia-get-text.tool.ts               # ia_get_text
       ia-search-inside.tool.ts          # ia_search_inside
@@ -281,6 +291,14 @@ src/
     prompts/definitions/
       index.ts                          # No prompts — empty barrel
 ```
+
+### Server Conventions
+
+- **No circular service imports (`lookupIdentifiers`):** `src/index.ts` `setup()` wires `getArchiveSearchService().lookupIdentifiers` into the optional 3rd parameter of `initArchiveMetadataService` (`IdentifierLookupFn`). `ArchiveMetadataService` imports only types from `archive-search/types.ts`.
+- **Direct `fetchReplay` for non-2xx replay responses:** `WaybackService.fetchReplay` uses `fetch` directly (with `AbortController`, `unref?.()` timer composed via `AbortSignal.any`, and `withBodyDeadline` `ReadableStream` wrapper skipping 204/205/304) for closest-mode probes and `as_archived` 400–599 responses carrying `Memento-Datetime`, because `fetchWithTimeout` throws on non-2xx. Keep `readRawText` for `as_archived: false` non-HTML text captures.
+- **Scoped HTML reference decoding:** `decodePageReferences` (106 WHATWG legacy names + numeric references valid without `;`, linear `indexOf('&')` scan) applies only to `PageLines.text`. Attribute values and `descriptionToText` remain strictly `;`-terminated via `decodeReferences`.
+- **`find` punctuation folding vs query quote normalization:** `foldPunctuation` in `phrase-matcher.ts` folds 16 BMP quote/dash variants 1:1 to `'`, `"`, or `-` after the `< 0x80` fast path and before lazy `buildFoldTable()` (leaving guillemets, primes, backtick, fullwidth quotes, accents, `…`, and `--` exact). `normalizeQuotes` in `normalize-quotes.ts` normalizes outermost matched typographic double quotes (including guillemets and fullwidth `＂`) in `ia_search_items`, `ia_search_full_text`, and `ia_search_inside` queries.
+- **Limits and timeouts:** `IA_CLAMP_LIMITS` (via `pageSizeInput`) governs `ia_search_items.rows` (2,500), `ia_search_full_text.limit` (100), `ia_get_item.max_files` (3,000), `ia_find_snapshots.limit` (10,000), and `ia_search_inside.limit` (2,000); `ia_get_item.max_reviews` is uncapped and unaffected. `IA_REQUEST_TIMEOUT_MS` sets the per-request timeout, except `ia_search_full_text`, whose single unretried `POST` passes `deadline.remainingMs()` (`max(55 s, IA_REQUEST_TIMEOUT_MS)`).
 
 ---
 
