@@ -5,8 +5,10 @@
 
 import type { CdxRecord } from './cdx-page.js';
 
-/** The capture nearest a requested timestamp, or the latest one when none is given, from the Availability API or the CDX fallback. */
+/** The capture nearest a requested timestamp, or the latest one when none is given, from the Wayback replay or the Availability/CDX fallback. */
 export interface ClosestSnapshot {
+  /** Set when closest mode fell back from the replay to the Availability API / CDX lookup, which prefers 2xx captures. */
+  notice?: string;
   /** Replay URL of the capture on https://web.archive.org. */
   snapshotUrl: string;
   /** HTTP status at capture time when known (`-` for a CDX revisit record). */
@@ -55,7 +57,7 @@ export interface ArchivedRedirect {
  */
 export type RedirectDeadEnd =
   | { kind: 'not_archived' }
-  | { kind: 'archived_error'; status: number; captureTimestamp: string }
+  | { kind: 'archived_error'; status: number; captureTimestamp: string; replayUrl?: string }
   | { kind: 'refused'; status: number }
   | { kind: 'loop'; url: string }
   | { kind: 'too_many_redirects' }
@@ -119,7 +121,7 @@ export interface SnapshotContent {
    * redirect an as-archived read ended on.
    */
   text: string;
-  /** Capture timestamp (YYYYMMDDHHMMSS) read from `replayUrl`, when it carries one. */
+  /** Capture timestamp (YYYYMMDDHHMMSS) read from `replayUrl`, or from a valid `Memento-Datetime` when the replay answered directly on a shorter timestamp. */
   timestamp?: string | undefined;
   /** When the read stopped before EOF, how many leading bytes were scanned. */
   truncatedAtBytes?: number | undefined;

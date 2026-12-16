@@ -16,7 +16,7 @@ import {
   createInMemoryStorage,
   createMockContext,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fetchWithTimeout = vi.fn();
 
@@ -92,6 +92,8 @@ const buildService = () => {
       svc.fetchHistory(params, ctx, startCallDeadline(ctx.signal)),
     findClosest: (url: string, timestamp: string | undefined, ctx: Context) =>
       svc.findClosest(url, timestamp, ctx, startCallDeadline(ctx.signal)),
+    findLatestAvailable: (url: string, ctx: Context) =>
+      svc.findLatestAvailable(url, ctx, startCallDeadline(ctx.signal)),
   };
 };
 
@@ -230,7 +232,25 @@ const LOOKUP_FAILED = {
 /** The URL the service requested on call `n` (0-based). */
 const requestedUrl = (n: number): URL => new URL(fetchWithTimeout.mock.calls[n]?.[0] as string);
 
+const FALLBACK_NOTICE =
+  'The Wayback replay did not return a capture, so this lookup fell back to the Availability API (and CDX), which prefers 2xx captures; a nearer non-2xx capture may exist.';
+
+/** Prevents any direct-`fetch` replay probe in this file from reaching the network. */
+const replayHttp = createFetchMock();
+
+const routeReplayUnavailable = () => {
+  replayHttp.reset();
+  replayHttp.route({
+    match: (r) => r.method === 'HEAD' && r.url.startsWith('https://web.archive.org/web/'),
+    respond: () => new Response(null, { status: 503 }),
+  });
+};
+
+beforeAll(() => replayHttp.install());
+afterAll(() => replayHttp.restore());
+
 beforeEach(() => {
+  replayHttp.reset();
   fetchWithTimeout.mockReset();
   fetchWithTimeout.mockImplementation((url: string) =>
     Promise.reject(new Error(`unmocked fetch: ${url}`)),
@@ -1450,6 +1470,7 @@ describe('WaybackService reads no rows only from a CDX list of rows (#72)', () =
   );
 
   describe('the closest-capture CDX fallback', () => {
+    beforeEach(routeReplayUnavailable);
     const lookup = (errors: LookupErrors) =>
       buildService().findClosest('example.com', '20200101', createMockContext({ errors }));
 
@@ -1511,6 +1532,7 @@ describe('cdxMatchType reads a url as CDX does (#69)', () => {
 });
 
 describe('WaybackService.findClosest resolution', () => {
+  beforeEach(routeReplayUnavailable);
   const findClosest = (
     url: string,
     timestamp: string | undefined,
@@ -1563,6 +1585,7 @@ describe('WaybackService.findClosest resolution', () => {
       snapshotUrl: 'https://web.archive.org/web/20200101231047/https://example.com/',
       timestamp: '20200101231047',
       status: '200',
+      notice: FALLBACK_NOTICE,
     });
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
     expect(requestedUrl(0).origin + requestedUrl(0).pathname).toBe(
@@ -1584,6 +1607,7 @@ describe('WaybackService.findClosest resolution', () => {
       snapshotUrl: 'https://web.archive.org/web/20200101231916/https://www.nasa.gov/',
       timestamp: '20200101231916',
       status: '200',
+      notice: FALLBACK_NOTICE,
     });
 
     expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
@@ -1627,6 +1651,7 @@ describe('WaybackService.findClosest resolution', () => {
       snapshotUrl: 'https://web.archive.org/web/20200101235909/https://example.com',
       timestamp: '20200101235909',
       status: '-',
+      notice: FALLBACK_NOTICE,
     });
   });
 
@@ -1648,6 +1673,7 @@ describe('WaybackService.findClosest resolution', () => {
         snapshotUrl: 'https://web.archive.org/web/20200101231047/https://example.com/',
         timestamp: '20200101231047',
         status: '200',
+        notice: FALLBACK_NOTICE,
       });
       expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
     },
@@ -1751,6 +1777,7 @@ describe('WaybackService.findClosest resolution', () => {
 });
 
 describe('WaybackService upstream 5xx surfaces as a declared reason (#26)', () => {
+  beforeEach(routeReplayUnavailable);
   const findErrors = iaFindSnapshots.errors;
   const cdxHint = declaredRecovery(findErrors, 'cdx_unavailable');
 
@@ -2047,6 +2074,7 @@ describe('WaybackService upstream 5xx surfaces as a declared reason (#26)', () =
 });
 
 describe('WaybackService timeouts and network errors (#31)', () => {
+  beforeEach(routeReplayUnavailable);
   const findErrors = iaFindSnapshots.errors;
 
   /** Runs `call` through the real retry loop under fake timers, returning what it threw. */
@@ -2186,6 +2214,7 @@ describe('WaybackService timeouts and network errors (#31)', () => {
 });
 
 describe('WaybackService.findClosest falls back to CDX when the Availability API fails (#53)', () => {
+  beforeEach(routeReplayUnavailable);
   const findErrors = iaFindSnapshots.errors;
   const lookup = (
     errors: LookupErrors = findErrors,
@@ -2196,6 +2225,7 @@ describe('WaybackService.findClosest falls back to CDX when the Availability API
     snapshotUrl: 'https://web.archive.org/web/20200101231916/https://example.com/',
     timestamp: '20200101231916',
     status: '200',
+    notice: FALLBACK_NOTICE,
   };
 
   /** Each failed answer that falls back, as the fetch layer throws or returns it. */
@@ -2686,6 +2716,7 @@ describe('WaybackService service-thrown reasons carry the caller’s recovery hi
   });
 
   describe.each(closestCallers)('findClosest under the %s contract', (_name, errors) => {
+    beforeEach(routeReplayUnavailable);
     const hint = declaredRecovery(errors, 'no_snapshot_available');
 
     it('forwards the hint when neither the Availability API nor CDX has a capture', async () => {
@@ -2791,6 +2822,301 @@ describe('WaybackService service-thrown reasons carry the caller’s recovery hi
         data: { reason: 'cdx_unavailable', retryAttempts: 4, recovery: { hint } },
       });
       expect(fetchWithTimeout).toHaveBeenCalledTimes(4);
+    });
+  });
+
+  describe('findClosest replay-first and findLatestAvailable (#111)', () => {
+    it('findLatestAvailable queries Availability without touching the replay and omits notice', async () => {
+      fetchWithTimeout.mockResolvedValueOnce(
+        availability({
+          archived_snapshots: {
+            closest: {
+              url: 'http://web.archive.org/web/20250527224418/https://example.com/',
+              timestamp: '20250527224418',
+              status: '200',
+              available: true,
+            },
+          },
+        }),
+      );
+
+      const ctx = createMockContext({ errors: iaGetSnapshot.errors });
+      const result = await buildService().findLatestAvailable('https://example.com/', ctx);
+
+      expect(result).toStrictEqual({
+        snapshotUrl: 'https://web.archive.org/web/20250527224418/https://example.com/',
+        timestamp: '20250527224418',
+        status: '200',
+      });
+      expect(replayHttp.calls).toHaveLength(0);
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+      expect(requestedUrl(0).searchParams.has('timestamp')).toBe(false);
+    });
+
+    it('findClosest propagates caller abort and FetchSignalTimeout from the replay HEAD without falling back', async () => {
+      replayHttp.route({
+        match: () => true,
+        respond: (req) =>
+          new Promise((_, reject) => {
+            req.signal.addEventListener('abort', () => reject(req.signal.reason));
+          }),
+      });
+
+      const caller = new AbortController();
+      const callerCtx = createMockContext({
+        errors: iaFindSnapshots.errors,
+        signal: caller.signal,
+      });
+      const pendingCaller = buildService().findClosest('https://example.com/', '2020', callerCtx);
+      caller.abort(new Error('stopped'));
+      await expect(pendingCaller).rejects.toMatchObject({
+        code: JsonRpcErrorCode.RequestCancelled,
+        data: { errorSource: 'FetchAborted' },
+      });
+
+      const deadline = new AbortController();
+      const deadlineCtx = createMockContext({
+        errors: iaFindSnapshots.errors,
+        signal: deadline.signal,
+      });
+      const pendingDeadline = buildService().findClosest(
+        'https://example.com/',
+        '2020',
+        deadlineCtx,
+      );
+      deadline.abort(new DOMException('caller timed out', 'TimeoutError'));
+      await expect(pendingDeadline).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        data: { errorSource: 'FetchSignalTimeout' },
+      });
+      expect(fetchWithTimeout).not.toHaveBeenCalled();
+    });
+
+    it('findClosest falls back on a 200 direct short-URL answer whose Memento-Datetime is unparseable', async () => {
+      replayHttp.route({
+        match: () => true,
+        respond: () =>
+          new Response(null, { status: 200, headers: { 'memento-datetime': 'not-a-date' } }),
+      });
+      fetchWithTimeout.mockResolvedValueOnce(
+        availability({
+          archived_snapshots: {
+            closest: {
+              url: 'http://web.archive.org/web/20200101120000/https://example.com/',
+              timestamp: '20200101120000',
+              status: '200',
+            },
+          },
+        }),
+      );
+
+      const result = await buildService().findClosest(
+        'https://example.com/',
+        '20200101',
+        createMockContext({ errors: iaFindSnapshots.errors }),
+      );
+      expect(result).toStrictEqual({
+        snapshotUrl: 'https://web.archive.org/web/20200101120000/https://example.com/',
+        timestamp: '20200101120000',
+        status: '200',
+        notice: FALLBACK_NOTICE,
+      });
+    });
+
+    it('findClosest returns an archived 304 carrying Memento-Datetime immediately without falling back', async () => {
+      const target = 'https://web.archive.org/web/20200101120000/https://example.com/';
+      replayHttp.route({
+        match: target,
+        respond: () =>
+          new Response(null, {
+            status: 304,
+            headers: { 'memento-datetime': 'Wed, 01 Jan 2020 12:00:00 GMT' },
+          }),
+      });
+
+      const result = await buildService().findClosest(
+        'https://example.com/',
+        '20200101120000',
+        createMockContext({ errors: iaFindSnapshots.errors }),
+      );
+      expect(result).toStrictEqual({
+        snapshotUrl: target,
+        timestamp: '20200101120000',
+        status: '304',
+      });
+      expect(fetchWithTimeout).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['AbortError', JsonRpcErrorCode.RequestCancelled, 'FetchAborted'],
+      ['TimeoutError', JsonRpcErrorCode.Timeout, 'FetchSignalTimeout'],
+    ] as const)(
+      'fetchReplay surfaces caller %s triggered during non-2xx body cancel as %s instead of FetchHttpError',
+      async (kind, expectedCode, expectedSource) => {
+        const ac = new AbortController();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('not found'));
+          },
+          cancel() {
+            ac.abort(new DOMException(`caller ${kind}`, kind));
+          },
+        });
+        replayHttp.route({
+          match: () => true,
+          respond: () => new Response(stream, { status: 404 }),
+        });
+
+        const ctx = createMockContext({ signal: ac.signal, errors: iaGetSnapshot.errors });
+        const svc = new WaybackService(
+          { mcpServerVersion: '0.0.0-test' } as AppConfig,
+          {} as StorageService,
+        );
+        await expect(
+          svc.fetchContent(
+            'https://web.archive.org/web/20200101120000/https://example.com/',
+            ctx,
+            startCallDeadline(ac.signal),
+            { asArchived: true },
+          ),
+        ).rejects.toMatchObject({
+          code: expectedCode,
+          data: { errorSource: expectedSource },
+        });
+      },
+    );
+
+    it('fetchReplay defers timeout unref until withBodyDeadline takes ownership of a streamed response', async () => {
+      const unrefSpy = vi.fn();
+      const realSetTimeout = globalThis.setTimeout;
+      let releaseFetch!: (res: Response) => void;
+      const pendingFetch = new Promise<Response>((resolve) => {
+        releaseFetch = resolve;
+      });
+      const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+        fn: (...args: unknown[]) => void,
+        ms?: number,
+        ...args: unknown[]
+      ) => {
+        const handle = realSetTimeout(fn, ms, ...args);
+        if (ms === getServerConfig().requestTimeoutMs) {
+          handle.unref = () => {
+            unrefSpy();
+            return handle;
+          };
+        }
+        return handle;
+      }) as typeof globalThis.setTimeout);
+
+      try {
+        replayHttp.route({ match: () => true, respond: () => pendingFetch });
+        const ac = new AbortController();
+        const ctx = createMockContext({ signal: ac.signal, errors: iaGetSnapshot.errors });
+        const svc = new WaybackService(
+          { mcpServerVersion: '0.0.0-test' } as AppConfig,
+          {} as StorageService,
+        );
+        const call = svc.fetchContent(
+          'https://web.archive.org/web/20200101120000/https://example.com/',
+          ctx,
+          startCallDeadline(ac.signal),
+          { asArchived: true },
+        );
+        await Promise.resolve();
+        expect(unrefSpy).not.toHaveBeenCalled();
+
+        releaseFetch(
+          new Response('<p>ok</p>', {
+            status: 200,
+            headers: {
+              'content-type': 'text/html',
+              'memento-datetime': 'Wed, 01 Jan 2020 12:00:00 GMT',
+            },
+          }),
+        );
+        const content = await call;
+        expect(content.text).toBe('ok');
+        expect(unrefSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        setTimeoutSpy.mockRestore();
+      }
+    });
+
+    it('findClosest names the Wayback replay rather than Availability when the call deadline expires during probeReplay', async () => {
+      vi.useFakeTimers();
+      try {
+        replayHttp.route({
+          match: () => true,
+          respond: (req) =>
+            new Promise((_, reject) => {
+              req.signal.addEventListener('abort', () => reject(req.signal.reason));
+            }),
+        });
+        const ac = new AbortController();
+        const ctx = createMockContext({ signal: ac.signal, errors: iaFindSnapshots.errors });
+        vi.setSystemTime(0);
+        const deadline = {
+          budgetSeconds: 55,
+          requestTimeoutMs: 55_000,
+          remainingMs: () => Math.max(0, 55_000 - Date.now()),
+          nextTimeoutMs: () => Math.max(0, 55_000 - Date.now()),
+          assertTimeLeft() {
+            if (55_000 - Date.now() <= 1) {
+              throw new McpError(JsonRpcErrorCode.Timeout, 'expired', {
+                reason: 'retry_deadline_exceeded',
+              });
+            }
+          },
+          isExpiry(err: unknown) {
+            return (
+              err instanceof McpError &&
+              (err.data?.errorSource === 'FetchTimeout' ||
+                err.data?.reason === 'retry_deadline_exceeded')
+            );
+          },
+        };
+        const svc = new WaybackService(
+          { mcpServerVersion: '0.0.0-test' } as AppConfig,
+          {} as StorageService,
+        );
+        const pending = svc
+          .findClosest('https://example.com/', '20200101', ctx, deadline)
+          .catch((err: unknown) => err);
+        await vi.advanceTimersByTimeAsync(55_000);
+        const err = await pending;
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: { reason: 'availability_unavailable' },
+        });
+        expect((err as McpError).message).toContain('Wayback replay');
+        expect((err as McpError).message).not.toContain('Availability API did not answer');
+        expect(fetchWithTimeout).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('findClosest maps a short-URL archived 403/410/451 with unparseable Memento-Datetime as 404 without NOT_SERVED_HINT', async () => {
+      for (const status of [403, 410, 451]) {
+        replayHttp.reset();
+        replayHttp.route({
+          match: 'https://web.archive.org/web/2020/https://example.com/',
+          respond: () =>
+            new Response(null, { status, headers: { 'memento-datetime': 'bad-date' } }),
+        });
+        const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+        const err = await buildService()
+          .findClosest('https://example.com/', '2020', ctx)
+          .catch((e: unknown) => e);
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'no_snapshot_available' },
+        });
+        expect((err as McpError).message).not.toContain('does not serve');
+        expect((err as McpError).data?.recovery).not.toMatchObject({
+          hint: expect.stringContaining('excluded'),
+        });
+      }
     });
   });
 });

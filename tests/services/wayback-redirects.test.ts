@@ -568,7 +568,12 @@ describe('fetchContent following replay redirects (#63)', () => {
         },
         {
           status: 404,
-          deadEnd: { kind: 'archived_error', status: 404, captureTimestamp: '20250805171640' },
+          deadEnd: {
+            kind: 'archived_error',
+            status: 404,
+            captureTimestamp: '20250805171640',
+            replayUrl: TARGET_AT_TS,
+          },
           redirects: [{ status: 301, captureTimestamp: PROMPT_TS, target: TARGET }],
         },
         2,
@@ -840,7 +845,7 @@ describe('fetchContent following replay redirects (#63)', () => {
       expect(err).toMatchObject({
         code: JsonRpcErrorCode.NotFound,
         message: `The capture at ${PROMPT_TS} is an archived HTTP 503 page.`,
-        data: { status: 503, captureTimestamp: PROMPT_TS },
+        data: { status: 503, captureTimestamp: PROMPT_TS, replayUrl: REQUESTED },
       });
       expect(err.data).not.toHaveProperty('deadEnd');
       expect(requested()).toHaveLength(1);
@@ -1215,6 +1220,115 @@ describe('fetchContent as archived, through the replay’s redirects (#87)', () 
       data: { status: 302, redirects: [], deadEnd: { kind: 'loop', url: a } },
     });
     expect(requested()).toEqual([a, b]);
+  });
+
+  it('carries the normalized replayUrl on an archived error after a Wayback redirect that changes the URL (#123)', async () => {
+    const start = at(TS, 'https://example.gov/');
+    const alias = `http://wayback.archive.org/web/${TS}/https://www.example.gov/`;
+    const canonical = at(TS, 'https://www.example.gov/');
+    serve({
+      [start]: nearest(alias),
+      [alias]: () =>
+        new Response('<p>Denied</p>', {
+          status: 403,
+          headers: { 'memento-datetime': httpDate(TS) },
+        }),
+    });
+
+    const err = await failure(fetchContent(start));
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: { status: 403, captureTimestamp: TS, replayUrl: canonical },
+    });
+  });
+
+  it('reads an archived 403 on asArchived with fetch and preserves FetchAborted and FetchSignalTimeout errorSource tags (#123)', async () => {
+    const targetUrl = raw(TS, 'https://example.gov/');
+    serve({
+      [targetUrl]: (req) =>
+        new Promise((_, reject) => {
+          req.signal.addEventListener('abort', () => reject(req.signal.reason));
+        }),
+    });
+
+    const caller = new AbortController();
+    const callerCtx = createMockContext({ errors: iaGetSnapshot.errors, signal: caller.signal });
+    const callerPending = buildService().fetchContent(
+      at(TS, 'https://example.gov/'),
+      callerCtx,
+      startCallDeadline(callerCtx.signal),
+      { asArchived: true },
+    );
+    caller.abort(new Error('client gone'));
+    const callerErr = (await failure(callerPending)) as McpError;
+    expect(callerErr).toMatchObject({
+      code: JsonRpcErrorCode.RequestCancelled,
+      data: { errorSource: 'FetchAborted' },
+    });
+
+    const signalTimeout = new AbortController();
+    const stCtx = createMockContext({ errors: iaGetSnapshot.errors, signal: signalTimeout.signal });
+    const stPending = buildService().fetchContent(
+      at(TS, 'https://example.gov/'),
+      stCtx,
+      startCallDeadline(stCtx.signal),
+      { asArchived: true },
+    );
+    signalTimeout.abort(new DOMException('caller budget elapsed', 'TimeoutError'));
+    const stErr = (await failure(stPending)) as McpError;
+    expect(stErr).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { errorSource: 'FetchSignalTimeout' },
+    });
+  });
+
+  it('keeps the per-request timeout armed across an archived 403 body stream and rejects mid-body stall with FetchTimeout (#123)', async () => {
+    vi.useFakeTimers();
+    const targetUrl = raw(TS, 'https://example.gov/');
+    serve({
+      [targetUrl]: (req) =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('<p>partial'));
+              req.signal.addEventListener('abort', () => controller.error(req.signal.reason));
+            },
+          }),
+          {
+            status: 403,
+            headers: { 'content-type': 'text/html', 'memento-datetime': httpDate(TS) },
+          },
+        ),
+    });
+
+    const pending = failure(fetchArchived(TS, 'https://example.gov/'));
+    await vi.runAllTimersAsync();
+    const err = (await pending) as McpError;
+    expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(err.cause).toMatchObject({ data: { errorSource: 'FetchTimeout' } });
+    expect(requested()).toEqual([targetUrl]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not route readRawText (asArchived: false non-HTML text capture) through the archived-error direct fetch (#123)', async () => {
+    const plain = at(TS, 'https://example.org/notes.txt');
+    const rawUrl = raw(TS, 'https://example.org/notes.txt');
+    serve({
+      [plain]: page('rewritten', 'text/plain'),
+      [rawUrl]: () =>
+        new Response('raw error', {
+          status: 404,
+          headers: { 'content-type': 'text/plain', 'memento-datetime': httpDate(TS) },
+        }),
+    });
+
+    const err = await failure(fetchContent(plain));
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { retryable: false },
+    });
+    expect(requested()).toEqual([plain, rawUrl]);
   });
 });
 

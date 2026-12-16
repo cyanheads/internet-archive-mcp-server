@@ -40,6 +40,45 @@ function listOf(items: readonly string[]): string {
 }
 
 /**
+ * The URL that pins `replayUrl`'s capture: its original URL, or the full outer `replayUrl`
+ * when that original is itself a Wayback capture URL (a capture of another capture).
+ */
+function captureTargetUrl(replayUrl: string, fallback: string): { url: string; outer: boolean } {
+  const original = captureOf(replayUrl)?.original ?? fallback;
+  return captureOf(original) !== undefined
+    ? { url: replayUrl, outer: true }
+    : { url: original, outer: false };
+}
+
+/**
+ * Recovery hint for an archived 4xx/5xx error page read without `as_archived`: prepends the
+ * timestamped `as_archived true` call when a 14-digit timestamp can be established, beside the
+ * history-mode `status_filter "200"` alternative.
+ */
+function archivedErrorRecovery(
+  captureTimestamp: string,
+  replayUrl: string | undefined,
+  fallbackUrl: string,
+  baseHint: string,
+): { recovery: { hint: string } } {
+  const target =
+    replayUrl === undefined
+      ? { url: fallbackUrl, outer: false }
+      : captureTargetUrl(replayUrl, fallbackUrl);
+  const memento14 = /^\d{14}$/.test(captureTimestamp) ? captureTimestamp : undefined;
+  const rawDigits = replayUrl === undefined ? undefined : captureOf(replayUrl)?.digits;
+  const url14 = rawDigits !== undefined && /^\d{14}$/.test(rawDigits) ? rawDigits : undefined;
+  // For an outer capture-of-capture URL, pass its own 14 digits so timestamp cannot mismatch url.
+  const ts = target.outer ? url14 : (memento14 ?? url14);
+  if (ts === undefined) return { recovery: { hint: baseHint } };
+  return {
+    recovery: {
+      hint: `To read the error page itself, call ia_get_snapshot with url "${target.url}", timestamp ${ts}, and as_archived true. ${baseHint}`,
+    },
+  };
+}
+
+/**
  * The archived redirects a replay followed, as the rest of a sentence about the first one's
  * capture: " at <timestamp> is an archived HTTP <status> redirect to <target>", each later one
  * joined as ", whose capture at …", with each target rendered by `name`.
@@ -133,7 +172,7 @@ const omittedTimestamps = createCounter(
 export const iaGetSnapshot = tool('ia_get_snapshot', {
   title: 'Get Wayback Machine Snapshot Content',
   description:
-    'Fetch the archived content of a URL at a specific Wayback Machine timestamp, or of the capture a Wayback capture URL such as a replay_url names. Resolves to the nearest available capture when the exact timestamp has no snapshot. Returns the capture as text — an HTML page as readable plain text in lines, its markup stripped and its table cells separated by tabs, another text type (plain text, JSON, XML, JavaScript) as stored — and the replay URL of the capture Wayback served, for browser access. With include_links, it also returns the links on the page as text and URL, so a linked page can be read next. With as_archived, it reads the capture as archived, from its id_ form, instead of following its redirects to another capture: a captured HTTP redirect comes back as itself, and redirect_target names where that redirect, or the meta refresh of an HTML capture, points. A capture of a PDF, image, or other non-text file fails as non_text_capture. Long text comes one page at a time: has_more says to continue and total_chars counts the text scanned so far, and char_offset reads further — pass it with the url and timestamp the notice names, so every page comes from the same capture; after an archived redirect that url differs from the one sent. To jump to a passage, pass find with a phrase: the page starts at its first match at or after char_offset, and match_offset reports where; the char_offset the next-page notice names, passed with the same find, searches on from the end of that page. Use ia_find_snapshots first to discover valid timestamps for a URL.',
+    "Fetch the archived content of a URL at a specific Wayback Machine timestamp, or of the capture a Wayback capture URL such as a replay_url names. Any 1–14 digit timestamp goes directly to the Wayback replay and resolves to the capture nearest it (near the end of the period for fewer than 14 digits) regardless of HTTP status, with no Availability/CDX fallback; omitting timestamp or passing a blank string (without a capture URL) looks up the latest 2xx capture via the Availability API, then CDX. Returns the capture as text — an HTML page as readable plain text in lines, its markup stripped and its table cells separated by tabs, another text type (plain text, JSON, XML, JavaScript) as stored — and the replay URL of the capture Wayback served, for browser access. With include_links, it also returns the links on the page as text and URL, so a linked page can be read next. With as_archived, it reads the capture as archived, from its id_ form, instead of following its redirects to another capture: a captured HTTP redirect comes back as itself, redirect_target names where that redirect, or the meta refresh of an HTML capture, points, and a captured 4xx or 5xx error page returns its text with resolved_status set to that status and a notice saying the site served an error page (Wayback's own errors without Memento-Datetime still fail). A capture of a PDF, image, or other non-text file fails as non_text_capture. Long text comes one page at a time: has_more says to continue and total_chars counts the text scanned so far, and char_offset reads further — pass it with the url and timestamp the notice names, so every page comes from the same capture; after an archived redirect that url differs from the one sent. To jump to a passage, pass find with a phrase: the page starts at its first match at or after char_offset, and match_offset reports where; the char_offset the next-page notice names, passed with the same find, searches on from the end of that page. Use ia_find_snapshots first to discover valid timestamps for a URL.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -148,7 +187,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .string()
       .optional()
       .describe(
-        'Target Wayback timestamp: 1–14 digits — YYYYMMDDHHMMSS or a prefix of it — or an ISO 8601 date or UTC date-time such as "2020-01-01" or "2020-01-01T12:00:00Z". A full 14 digits, such as resolved_timestamp or a timestamp from ia_find_snapshots, reads that capture, or the one Wayback redirects it to; a shorter value names a period and resolves to the capture nearest its end ("2015" can resolve to one from early January 2016). Omit timestamp or pass a blank string to use the timestamp of a Wayback capture URL passed as url, else the latest capture. A server that requires timestamp accepts a blank string. Example: "20200101120000" for noon on January 1, 2020.',
+        'Target Wayback timestamp: 1–14 digits — YYYYMMDDHHMMSS or a prefix of it — or an ISO 8601 date or UTC date-time such as "2020-01-01" or "2020-01-01T12:00:00Z". Any 1–14 digits go straight to the replay (web/<digits>/<url>, or web/<digits>id_/<url> with as_archived) with no Availability/CDX fallback: a full 14 digits reads that capture or the one Wayback redirects it to, and a shorter value names a period and resolves to the capture nearest its end regardless of HTTP status ("2015" can resolve to one from early January 2016; an archived error page fails as no_snapshot_available unless as_archived is true). Omit timestamp or pass a blank string to use the timestamp of a Wayback capture URL passed as url, else the latest 2xx capture via the Availability API (then CDX). A server that requires timestamp accepts a blank string. Example: "20200101120000" for noon on January 1, 2020.',
       ),
     char_offset: z
       .number()
@@ -178,13 +217,13 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .trim()
       .optional()
       .describe(
-        "A literal phrase of at most 500 characters to find in the capture's text; the page then starts at its first match at or after char_offset. Letters match regardless of case, one character to one (ß never matches ss); a whitespace run in the phrase matches any whitespace run in the text, line breaks and tabs included; every other character matches itself. It adds no request. Blank is omitted.",
+        "A literal phrase of at most 500 characters to find in the capture's text; the page then starts at its first match at or after char_offset. Letters match regardless of case, one character to one (ß never matches ss); a whitespace run in the phrase matches any whitespace run in the text, line breaks and tabs included; straight and curly single quotes and modifier apostrophe (' \u{2018} \u{2019} \u{201a} \u{201b} \u{02bc}), straight and curly double quotes (\" \u{201c} \u{201d} \u{201e} \u{201f}), and dashes and minus (- \u{2010} \u{2011} \u{2012} \u{2013} \u{2014} \u{2015} \u{2212}: hyphen-minus, hyphen, non-breaking hyphen, figure dash, en dash, em dash, horizontal bar, minus) match one another within each group, one character to one (returned text is unchanged); every other character (including primes, backtick, guillemets, fullwidth quotes, and accents) matches itself. It adds no request. Blank is omitted.",
       ),
     as_archived: z
       .boolean()
       .default(false)
       .describe(
-        "Read the capture as archived, from its id_ form (web.archive.org/web/<timestamp>id_/<url>), rather than following its replay's redirects to another capture. Wayback's own redirect to the nearest capture is still followed. A capture of the site's own HTTP redirect is returned as itself — resolved_status its status (such as 301), empty text, and redirect_target where it points — with no further request; an HTML capture's meta refresh sets redirect_target beside its text. Links, base URLs and meta refreshes in raw HTML keep any Wayback capture URLs the author wrote. replay_url is then the id_ URL, and another text type is read from that one response. A capture of a redirect to another form of the same URL, such as http:// to https://, is still answered with Wayback's redirect to a capture of the target, which resolved_timestamp names. Keep it set for the next page, as the next-page notice does, so every page comes from the same capture as archived.",
+        "Read the capture as archived, from its id_ form (web.archive.org/web/<timestamp>id_/<url>), rather than following its replay's redirects to another capture. Wayback's own redirect to the nearest capture is still followed. A capture of the site's own HTTP redirect is returned as itself — resolved_status its status (such as 301), empty text, and redirect_target where it points — with no further request; an HTML capture's meta refresh sets redirect_target beside its text. A capture whose archived status is 4xx or 5xx (carrying Memento-Datetime) returns its text immediately with resolved_status set to that status and a notice saying the site served an error page; paging, find, include_links, and meta-refresh redirect_target work as usual, while a non-text error body still fails as non_text_capture and a Wayback error without Memento-Datetime (such as an excluded-site 403) still fails. Links, base URLs and meta refreshes in raw HTML keep any Wayback capture URLs the author wrote. replay_url is then the id_ URL, and another text type is read from that one response. A capture of a redirect to another form of the same URL, such as http:// to https://, is still answered with Wayback's redirect to a capture of the target, which resolved_timestamp names. Keep it set for the next page, as the next-page notice does, so every page comes from the same capture as archived.",
       ),
   }),
 
@@ -228,12 +267,12 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     resolved_timestamp: z
       .string()
       .describe(
-        'Timestamp (YYYYMMDDHHMMSS) of the capture the text came from, read from replay_url.',
+        'Timestamp (YYYYMMDDHHMMSS) of the capture the text came from, read from replay_url (or a valid Memento-Datetime when the replay answered directly on a shorter timestamp), falling back to the requested timestamp digits when neither supplies 14 digits.',
       ),
     resolved_status: z
       .string()
       .describe(
-        'HTTP status Wayback replayed the capture the text came from with — the same capture as resolved_timestamp and replay_url.',
+        'HTTP status Wayback replayed the capture the text came from with — including 3xx redirects and 4xx/5xx archived error pages when as_archived is true — the same capture as resolved_timestamp and replay_url.',
       ),
     redirect_target: z
       .string()
@@ -275,7 +314,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .string()
       .optional()
       .describe(
-        'Names the timestamp, HTTP status and target of each archived redirect followed. The text comes from the capture served for the final target. Also reports an over-limit max_chars or a scan stopped before EOF. When has_more is true, gives the url, timestamp, char_offset and any enabled include_links or as_archived for the next page. Without find, a positive offset at or past the end names the final length or says the text is empty. A find miss names the url, timestamp, starting offset and as_archived when enabled.',
+        'With as_archived, states when the site served a 4xx or 5xx error page and the returned text is that error page (not emitted for 3xx redirects). Names the timestamp, HTTP status and target of each archived redirect followed. The text comes from the capture served for the final target. Also reports an over-limit max_chars or a scan stopped before EOF. When has_more is true, gives the url, timestamp, char_offset and any enabled include_links or as_archived for the next page. Without find, a positive offset at or past the end names the final length or says the text is empty. A find miss names the url, timestamp, starting offset and as_archived when enabled.',
       ),
   },
 
@@ -299,7 +338,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     {
       reason: 'wildcard_url',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'url (for a Wayback capture URL, the URL it archives) ends in "*" or starts with "*.", wildcard syntax only ia_find_snapshots history mode reads, and the timestamp (timestamp, else the capture URL\'s own) is blank or shorter than 14 digits, so the closest-capture lookup would run; checked before any request. A full 14-digit timestamp reads url literally instead.',
+      when: 'url (for a Wayback capture URL, the URL it archives) ends in "*" or starts with "*.", wildcard syntax only ia_find_snapshots history mode reads, and the timestamp (timestamp, else the capture URL\'s own) is blank or shorter than 14 digits; checked before any request. A full 14-digit timestamp reads url literally instead.',
       recovery:
         'List the URLs the wildcard matches with ia_find_snapshots in history mode and collapse "urlkey" (one row per URL), then pass a row\'s original_url as url; a URL that itself ends in "*" reads literally with a full 14-digit timestamp, such as the row\'s.',
       severity: 'warning',
@@ -307,7 +346,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     {
       reason: 'no_snapshot_available',
       code: JsonRpcErrorCode.NotFound,
-      when: `No capture exists near the requested timestamp for this URL, the capture there is an archived error page — the HTTP 4xx or 5xx the site itself returned when it was captured — or the Wayback Machine refused the replay request with an HTTP 4xx, as it does for a site excluded from the archive; or the replay's redirects reach no readable capture — the target of an archived redirect (a capture of the site's own 3xx) was never archived, is an archived error page, or was refused, or the redirects loop, run past ${MAX_REPLAY_REDIRECTS}, or reach a 3xx with no Location or a Location that is not an http(s) Wayback Machine URL — answered after one attempt; or the closest-capture lookup answered HTTP 403, 410, or 451, the Wayback Machine declining to serve the URL at all.`,
+      when: `No capture exists near the requested timestamp for this URL; without as_archived, the capture there is an archived error page — the HTTP 4xx or 5xx the site itself returned when it was captured (with as_archived true, archived 4xx/5xx pages return their text with a notice, while Wayback's own errors without Memento-Datetime still fail); the Wayback Machine refused the replay request with an HTTP 4xx, as it does for a site excluded from the archive; the replay's redirects reach no readable capture — the target of an archived redirect (a capture of the site's own 3xx) was never archived, is an archived error page, or was refused, or the redirects loop, run past ${MAX_REPLAY_REDIRECTS}, or reach a 3xx with no Location or a Location that is not an http(s) Wayback Machine URL — answered after one attempt; or, when timestamp is omitted or blank, the closest-capture lookup answered HTTP 403, 410, or 451, the Wayback Machine declining to serve the URL at all.`,
       recovery:
         'Use ia_find_snapshots in history mode to discover what snapshots actually exist for this URL; status_filter "200" lists only captures with readable content.',
       severity: 'warning',
@@ -323,7 +362,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     {
       reason: 'content_fetch_failed',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The archived page could not be fetched — the Wayback Machine answered HTTP 429, or 408, 425, or 5xx after retries, did not answer within the request timeout, or could not be reached, or refused the unmodified (id_) form of a text capture it had replayed, or that form's redirects reached no readable capture — or its nearest capture could not be looked up: the closest-capture lookup found no capture or answered HTTP 429, or 408, 425, or 5xx after retries, an unreadable response, or an error in place of a capture, and its CDX fallback failed or had no time left; or the lookup refused the request with another 4xx, did not answer within the request timeout, or could not be reached; or the lookup and the fetch together did not finish within the call's 55 s deadline (the request timeout when that is longer). Also returned when a scan times out before reaching the page or completing a search, temporary storage fails, or a required HTML attribute exceeds 4,194,304 characters.",
+      when: "The archived page could not be fetched — the Wayback Machine answered HTTP 429, or 408, 425, or 5xx after retries, did not answer within the request timeout, or could not be reached, or refused the unmodified (id_) form of a text capture it had replayed, or that form's redirects reached no readable capture — or, when timestamp was omitted or blank, its latest 2xx capture could not be looked up: the closest-capture lookup found no capture or answered HTTP 429, or 408, 425, or 5xx after retries, an unreadable response, or an error in place of a capture, and its CDX fallback failed or had no time left; or the lookup refused the request with another 4xx, did not answer within the request timeout, or could not be reached; or the lookup and the fetch together did not finish within the call's 55 s deadline (the request timeout when that is longer). Also returned when a scan times out before reaching the page or completing a search, temporary storage fails, or a required HTML attribute exceeds 4,194,304 characters.",
       recovery: 'The Wayback Machine is temporarily unavailable; retry in a few seconds.',
     },
   ],
@@ -362,14 +401,9 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     // The matcher's own test, not the schema's String#trim (which keeps U+0085): only White_Space is blank.
     const phrase = input.find === undefined ? undefined : compilePhrase(input.find);
 
-    // When the caller passes a full 14-digit timestamp (returned by ia_find_snapshots),
-    // the Wayback Availability API can spuriously return {} for that exact timestamp —
-    // especially when the original URL redirects. Skip the lookup and build the replay
-    // URL directly; Wayback redirects it to the nearest capture when the timestamp is not
-    // itself one. Imprecise timestamps resolve through the closest-capture lookup.
+    // Only a full 14-digit timestamp reads wildcard syntax literally; blank and 1–13 digit
+    // timestamps keep the wildcard_url guard even though 1–13 digits now go straight to replay.
     const exact = timestamp?.length === 14 ? timestamp : undefined;
-    // The lookup reads wildcard syntax as CDX does and answers with any URL it matches; the
-    // replay reads it literally, so only the lookup path refuses it.
     const matchType = cdxMatchType(url);
     if (!exact && matchType !== 'exact') {
       throw ctx.fail(
@@ -388,9 +422,10 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     // messages name the timestamp asked for, or the capture a blank one resolved to.
     let fetching: string | undefined;
     try {
-      const resolved = exact
-        ? { snapshotUrl: svc.buildReplayUrl(exact, url), timestamp: exact }
-        : await svc.findClosest(url, timestamp, ctx, deadline);
+      const resolved =
+        timestamp !== undefined
+          ? { snapshotUrl: svc.buildReplayUrl(timestamp, url), timestamp }
+          : await svc.findLatestAvailable(url, ctx, deadline);
       fetching = timestamp ?? resolved.timestamp;
       const ceiling = getServerConfig().maxSnapshotChars;
       const maxChars = Math.min(input.max_chars ?? ceiling, ceiling);
@@ -416,6 +451,12 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
         !missed && (nextOffset < totalChars || content.truncatedAtBytes !== undefined);
 
       const notices: string[] = [];
+      const statusCode = Number(content.status);
+      if (input.as_archived && statusCode >= 400 && statusCode <= 599) {
+        notices.push(
+          `The site served an HTTP ${statusCode} error page when this capture was taken; the text is that error page, not the page itself.`,
+        );
+      }
       if (content.redirects) {
         notices.push(
           `The capture${redirectChain(content.redirects, code)}, and the text comes from the capture Wayback served for that URL (replay_url).`,
@@ -440,8 +481,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
        * Wayback can change the original URL even without an archived HTTP redirect.
        * For a capture of another capture, retain the outer URL to pin its timestamp.
        */
-      const lookedUp = captureOf(content.replayUrl)?.original ?? url;
-      const sameCapture = code(captureOf(lookedUp) ? content.replayUrl : lookedUp);
+      const sameCapture = code(captureTargetUrl(content.replayUrl, url).url);
       // The options a call names so that it reads this capture the same way again.
       const sameRead = [
         ...(input.include_links ? ['include_links true'] : []),
@@ -469,7 +509,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       if (missed) {
         const read = input.as_archived ? ', read with as_archived true,' : '';
         notices.push(
-          `No match for find in the capture of ${sameCapture} at ${resolvedTimestamp} (resolved_timestamp)${read} from char_offset ${input.char_offset} to the end of its text.`,
+          `No match for find in the capture of ${sameCapture} at ${resolvedTimestamp} (resolved_timestamp)${read} from char_offset ${input.char_offset} to the end of its text. Straight and curly quotes and dash variants match each other; other punctuation must match exactly.`,
         );
       }
       // One string: a later ctx.enrich.notice() call replaces an earlier one.
@@ -506,15 +546,25 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
         const { captureTimestamp, deadEnd, mediaType, redirects, replayUrl, status } =
           err.data ?? {};
         if (deadEnd !== undefined) {
+          const end = deadEnd as RedirectDeadEnd;
+          const chain = redirects as ArchivedRedirect[];
+          const baseRecovery = ctx.recoveryFor('no_snapshot_available');
+          const recovery =
+            !input.as_archived &&
+            end.kind === 'archived_error' &&
+            end.status >= 400 &&
+            end.status <= 599
+              ? archivedErrorRecovery(
+                  end.captureTimestamp,
+                  end.replayUrl,
+                  chain.at(-1)?.target ?? url,
+                  baseRecovery.recovery?.hint ?? '',
+                )
+              : baseRecovery;
           throw ctx.fail(
             'no_snapshot_available',
-            deadEndMessage(
-              url,
-              fetching,
-              redirects as ArchivedRedirect[],
-              deadEnd as RedirectDeadEnd,
-            ),
-            ctx.recoveryFor('no_snapshot_available'),
+            deadEndMessage(url, fetching, chain, end),
+            recovery,
             { cause: err },
           );
         }
@@ -538,6 +588,20 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
             { cause: err },
           );
         }
+        const baseRecovery = ctx.recoveryFor('no_snapshot_available');
+        const recovery =
+          !input.as_archived &&
+          typeof captureTimestamp === 'string' &&
+          typeof status === 'number' &&
+          status >= 400 &&
+          status <= 599
+            ? archivedErrorRecovery(
+                captureTimestamp,
+                typeof replayUrl === 'string' ? replayUrl : undefined,
+                url,
+                baseRecovery.recovery?.hint ?? '',
+              )
+            : baseRecovery;
         throw ctx.fail(
           'no_snapshot_available',
           captureTimestamp !== undefined
@@ -545,7 +609,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
             : refusal && refusal !== 404
               ? `The Wayback Machine refused the replay request for ${url} at ${fetching} with HTTP ${refusal}.`
               : `No capture found at ${url} for timestamp ${fetching}.`,
-          ctx.recoveryFor('no_snapshot_available'),
+          recovery,
           { cause: err },
         );
       }

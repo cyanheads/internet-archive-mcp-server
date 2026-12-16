@@ -63,6 +63,7 @@ describe('iaItemResource', () => {
         ),
       ).toEqual({
         identifier: 'partial',
+        other_fields: [],
         file_count: 2,
         item_last_updated: '2026-09-30T18:06:43Z',
       });
@@ -209,6 +210,7 @@ describe('iaItemResource', () => {
       expect(result).toStrictEqual({
         identifier: 'recorded-live-1977',
         description: 'Recorded live, 1977.',
+        other_fields: [],
         file_count: 0,
       });
       expect(http.calls).toHaveLength(1);
@@ -329,6 +331,7 @@ describe('iaItemResource', () => {
         publisher: 'London : George Allen',
         contributor: 'New York Public Library',
         identifier_ark: 'ark:/13960/t7mp4z90b',
+        other_fields: [],
         file_count: 1,
       });
       expect(http.calls).toHaveLength(1);
@@ -367,7 +370,87 @@ describe('iaItemResource', () => {
     expect(iaItemResource.description).toMatch(
       /, and file count, without the file manifest, which ia_get_item lists\.$/,
     );
+    expect(iaItemResource.description).toContain('license, rights, possible_copyright_status,');
+    expect(iaItemResource.description).toContain('other_fields');
     expect(iaItemResource.description).not.toMatch(/agents|injectable/);
+  });
+
+  it('returns possible_copyright_status and sorted other_fields through the real service (#118)', async () => {
+    const { ArchiveMetadataService } = await vi.importActual<
+      typeof import('@/services/archive-metadata/archive-metadata-service.js')
+    >('@/services/archive-metadata/archive-metadata-service.js');
+    vi.mocked(getArchiveMetadataService).mockReturnValue(
+      new ArchiveMetadataService(
+        { mcpServerVersion: '0.0.0-test' } as AppConfig,
+        createInMemoryStorage(),
+      ),
+    );
+    const http = createFetchMock([
+      {
+        match: 'https://archive.org/metadata/with-extra',
+        respond: Response.json({
+          metadata: {
+            identifier: 'with-extra',
+            'possible-copyright-status': 'NOT_IN_COPYRIGHT',
+            sponsor: 'Acme',
+            color: 'B&W',
+          },
+          files: [],
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await iaItemResource.handler(
+        { identifier: 'with-extra' },
+        createMockContext({ errors: iaItemResource.errors }),
+      );
+      expect(result).toStrictEqual({
+        identifier: 'with-extra',
+        possible_copyright_status: 'NOT_IN_COPYRIGHT',
+        other_fields: ['color', 'sponsor'],
+        file_count: 0,
+      });
+    } finally {
+      http.restore();
+    }
+  });
+
+  it('returns neither reviews nor num_reviews for an item with reviews (#119)', async () => {
+    const { ArchiveMetadataService } = await vi.importActual<
+      typeof import('@/services/archive-metadata/archive-metadata-service.js')
+    >('@/services/archive-metadata/archive-metadata-service.js');
+    vi.mocked(getArchiveMetadataService).mockReturnValue(
+      new ArchiveMetadataService(
+        { mcpServerVersion: '0.0.0-test' } as AppConfig,
+        createInMemoryStorage(),
+      ),
+    );
+    const http = createFetchMock([
+      {
+        match: 'https://archive.org/metadata/with-reviews',
+        respond: Response.json({
+          metadata: { identifier: 'with-reviews', title: 'Reviewed' },
+          files: [],
+          reviews: [{ reviewer: 'a', reviewtitle: 't', stars: '5', reviewbody: 'b' }, null],
+        }),
+      },
+    ]);
+    http.install();
+    try {
+      const result = await iaItemResource.handler(
+        { identifier: 'with-reviews' },
+        createMockContext({ errors: iaItemResource.errors }),
+      );
+      expect(result).toStrictEqual({
+        identifier: 'with-reviews',
+        title: 'Reviewed',
+        other_fields: [],
+        file_count: 0,
+      });
+    } finally {
+      http.restore();
+    }
   });
 
   it('returns only identifier and file_count=0 for sparse metadata ({})', async () => {
@@ -499,6 +582,100 @@ describe('iaItemResource', () => {
           name: expect.stringContaining('Pride and Prejudice'),
         }),
       ]);
+    });
+  });
+
+  describe('case-insensitive identifier lookup (#117)', () => {
+    it('returns the stored identifier with no notice on a single different-case match', async () => {
+      const { ArchiveMetadataService } = await vi.importActual<
+        typeof import('@/services/archive-metadata/archive-metadata-service.js')
+      >('@/services/archive-metadata/archive-metadata-service.js');
+      const lookup = vi.fn().mockResolvedValue({
+        exactPresent: false,
+        matches: ['GratefulDead'],
+        truncated: false,
+      });
+      vi.mocked(getArchiveMetadataService).mockReturnValue(
+        new ArchiveMetadataService(
+          { mcpServerVersion: '0.0.0-test' } as AppConfig,
+          createInMemoryStorage(),
+          lookup,
+        ),
+      );
+      const http = createFetchMock([
+        { match: 'https://archive.org/metadata/gratefuldead', respond: Response.json({}) },
+        {
+          match: 'https://archive.org/metadata/GratefulDead',
+          respond: Response.json({
+            metadata: { identifier: 'GratefulDead', title: 'Grateful Dead' },
+            files: [],
+          }),
+        },
+      ]);
+      http.install();
+      try {
+        const result = await iaItemResource.handler(
+          { identifier: 'gratefuldead' },
+          createMockContext({ errors: iaItemResource.errors }),
+        );
+        expect(result).toStrictEqual({
+          identifier: 'GratefulDead',
+          title: 'Grateful Dead',
+          other_fields: [],
+          file_count: 0,
+        });
+        expect(lookup).toHaveBeenCalledTimes(1);
+        expect(http.calls).toHaveLength(2);
+      } finally {
+        http.restore();
+      }
+    });
+
+    it('keeps item_not_found and lists candidates in recovery.hint on multiple matches', async () => {
+      const { ArchiveMetadataService } = await vi.importActual<
+        typeof import('@/services/archive-metadata/archive-metadata-service.js')
+      >('@/services/archive-metadata/archive-metadata-service.js');
+      const lookup = vi.fn().mockResolvedValue({
+        exactPresent: false,
+        matches: ['FooBar', 'FOOBAR'],
+        truncated: false,
+      });
+      vi.mocked(getArchiveMetadataService).mockReturnValue(
+        new ArchiveMetadataService(
+          { mcpServerVersion: '0.0.0-test' } as AppConfig,
+          createInMemoryStorage(),
+          lookup,
+        ),
+      );
+      const http = createFetchMock([
+        { match: 'https://archive.org/metadata/foobar', respond: Response.json({}) },
+      ]);
+      http.install();
+      try {
+        await expect(
+          iaItemResource.handler(
+            { identifier: 'foobar' },
+            createMockContext({ errors: iaItemResource.errors }),
+          ),
+        ).rejects.toMatchObject({
+          message: 'Item "foobar" not found in the Internet Archive.',
+          data: {
+            reason: 'item_not_found',
+            identifier: 'foobar',
+            recovery: {
+              hint: 'Identifiers are case-sensitive; try one of the matching identifiers: "FooBar", "FOOBAR".',
+            },
+          },
+        });
+      } finally {
+        http.restore();
+      }
+    });
+
+    it('documents case-sensitive lookup on params.identifier without mentioning archive.org/', () => {
+      const desc = itemParams.shape.identifier.description ?? '';
+      expect(desc).toContain('case-sensitive');
+      expect(desc).not.toContain('archive.org/');
     });
   });
 });

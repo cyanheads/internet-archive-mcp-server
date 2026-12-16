@@ -11,9 +11,9 @@
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createFetchMock, createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const fetchWithTimeout = vi.fn();
 
@@ -494,6 +494,7 @@ describe('fetchContent character references (#8)', () => {
     ['&rsaquo;', '&rsaquo; Learn', '› Learn'],
     ['&mdash;', 'a&mdash;b', 'a—b'],
     ['&copy;', '&copy; 2012', '© 2012'],
+    ['&copy (without semicolon)', '&copy 2004', '© 2004'],
     ['&uuml;', 'M&uuml;nchen', 'München'],
     ['&lang; (WHATWG code point)', '&lang;x&rang;', '⟨x⟩'],
   ])('decodes %s', async (_name, html, want) => {
@@ -524,7 +525,6 @@ describe('fetchContent character references (#8)', () => {
     '&#x110000;',
     '&#99999999999999999999;',
     'AT&T',
-    '&copy 2004',
     '&;',
     '&#;',
     '&#x;',
@@ -1189,17 +1189,47 @@ describe('fetchContent as archived (#87)', () => {
 `;
   const utf8 = (text: string) => new TextEncoder().encode(text);
 
+  const http = createFetchMock();
+  let queued: Response[] = [];
+  let requested: string[] = [];
+
+  beforeAll(() => http.install());
+  afterAll(() => http.restore());
+  beforeEach(() => {
+    http.reset();
+    queued = [];
+    requested = [];
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        requested.push(request.url);
+        const next = queued.shift();
+        if (!next) throw new Error(`unmocked fetch: ${request.url}`);
+        return next;
+      },
+    });
+  });
+
   /** fetchContent of `snapshotUrl` with `options`, the upstream answering each request in turn with `responses`. */
   const fetchWith = (
     options: { asArchived?: boolean; links?: boolean } | undefined,
     snapshotUrl: string,
     ...responses: Response[]
   ) => {
-    for (const response of responses) fetchWithTimeout.mockResolvedValueOnce(response);
+    if (options?.asArchived) {
+      queued.push(...responses);
+    } else {
+      for (const response of responses) {
+        fetchWithTimeout.mockImplementationOnce(async (url: string) => {
+          requested.push(String(url));
+          return response;
+        });
+      }
+    }
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
     return buildService().fetchContent(snapshotUrl, ctx, startCallDeadline(ctx.signal), options);
   };
-  const requestedUrls = () => fetchWithTimeout.mock.calls.map((call) => String(call[0]));
+  const requestedUrls = () => requested;
 
   it('reads an HTML capture from its id_ form in one request, with the URL its meta refresh names', async () => {
     const result = await fetchWith(
@@ -1387,5 +1417,64 @@ describe('fetchContent as archived (#87)', () => {
     });
     expect(off).not.toHaveProperty('redirectTarget');
     expect(requestedUrls()).toEqual([REPLAY, REPLAY]);
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('uses fetch (not fetchWithTimeout) for asArchived and accepts 1–13 digit timestamps in rawReplayUrl (#111, #123)', async () => {
+    const shortReplay = 'https://web.archive.org/web/20200101/https://example.gov/';
+    const shortRaw = 'https://web.archive.org/web/20200101id_/https://example.gov/';
+    const result = await fetchWith(
+      { asArchived: true },
+      shortReplay,
+      served(utf8('<p>Access Denied</p>'), {
+        status: 403,
+        contentType: 'text/html',
+        headers: { 'memento-datetime': 'Wed, 01 Jan 2020 23:32:02 GMT' },
+      }),
+    );
+
+    expect(result).toEqual({
+      text: 'Access Denied',
+      replayUrl: shortRaw,
+      timestamp: '20200101233202',
+      status: '403',
+    });
+    expect(requestedUrls()).toEqual([shortRaw]);
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  });
+
+  it('keeps captureTimestamp strictly 14 digits when replay answers directly on a short URL without Memento-Datetime (#111)', async () => {
+    const shortReplay = 'https://web.archive.org/web/20200101/https://example.gov/';
+    const result = await fetchWith(undefined, shortReplay, served('<p>bot check</p>'));
+    expect(result.timestamp).toBeUndefined();
+  });
+
+  it('returns an archived 204-style null-body 403 and skips withBodyDeadline on 204 without throwing (#123)', async () => {
+    const empty204 = await fetchWith(
+      { asArchived: true },
+      REPLAY,
+      new Response(null, { status: 204 }),
+    );
+    expect(empty204).toEqual({
+      text: '',
+      replayUrl: RAW,
+      timestamp: '20250203014353',
+      status: '204',
+    });
+
+    const empty403 = await fetchWith(
+      { asArchived: true },
+      REPLAY,
+      new Response(null, {
+        status: 403,
+        headers: { 'memento-datetime': 'Mon, 03 Feb 2025 01:43:53 GMT' },
+      }),
+    );
+    expect(empty403).toEqual({
+      text: '',
+      replayUrl: RAW,
+      timestamp: '20250203014353',
+      status: '403',
+    });
   });
 });

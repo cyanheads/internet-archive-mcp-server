@@ -10,11 +10,20 @@ import {
   JsonRpcErrorCode,
   McpError,
   notFound,
+  requestCancelled,
   serviceUnavailable,
+  timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
-import { fetchWithTimeout, isRecord, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  fetchWithTimeout,
+  httpErrorFromResponse,
+  isRecord,
+  logger,
+  withExtra,
+  withRetry,
+} from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
 import type { CallDeadline } from '../call-deadline.js';
 import {
@@ -24,6 +33,7 @@ import {
   rateLimitError,
   statusOf,
   transportError,
+  transportFailure,
   unansweredRequestError,
   waitPhrase,
 } from '../upstream-errors.js';
@@ -55,7 +65,7 @@ export interface FetchHistoryParams {
 /**
  * A Wayback upstream, the declared reason its failures surface as, and what a caller can
  * check when it refuses a request with a 4xx no retry fixes. The replay fetch has neither:
- * `ia_get_snapshot`, its only caller, maps its failures onto its own reasons.
+ * `ia_get_snapshot` and `findClosest` map its failures onto their own reasons.
  */
 interface UpstreamApi {
   name: string;
@@ -102,6 +112,23 @@ const MEMENTO_DATETIME = 'memento-datetime';
  * replay of a capture that is itself an archived redirect, carrying the status the site sent.
  */
 const REDIRECT_STATUSES = new Set([300, 301, 302, 303, 307, 308]);
+
+/** 4xx statuses treated as transient rather than refusals (429 still waits rather than retrying). */
+const TRANSIENT_4XX = new Set([408, 425, 429]);
+
+/** Expected non-2xx statuses on a replay request, logged at debug rather than error. */
+const REPLAY_EXPECTED_STATUSES = [...NOT_SERVED, 404, ...REDIRECT_STATUSES];
+const REPLAY_EXPECTED_STATUS_SET = new Set(REPLAY_EXPECTED_STATUSES);
+
+/** Notice returned when closest mode falls back from the replay to the 2xx-preferring lookup. */
+const CLOSEST_LOOKUP_FALLBACK_NOTICE =
+  'The Wayback replay did not return a capture, so this lookup fell back to the Availability API (and CDX), which prefers 2xx captures; a nearer non-2xx capture may exist.';
+
+/** Statuses defined as carrying a null body (Fetch Standard); `new Response(stream, { status })` throws on Node for these. */
+const NULL_BODY_STATUS = new Set([204, 205, 304]);
+
+/** An absolute `http:`/`https:` URL inside runtime error text, up to the first quote, bracket, or space. */
+const EMBEDDED_URL = /https?:\/\/[^\s"'`<>]+/gi;
 
 /**
  * The most redirects one replay request follows; the next ends it without a capture. Observed
@@ -363,7 +390,7 @@ interface RequestLimits {
   timeoutMs: number;
 }
 
-/** A replay whose redirects ended on a 2xx: the response, the URL that served it, and the archived redirects passed. */
+/** A replay whose redirects ended on a served response (2xx, or 400–599 when `asArchived`): the response, the URL that served it, and the archived redirects passed. */
 interface ServedReplay {
   redirects: ArchivedRedirect[];
   replayUrl: string;
@@ -372,9 +399,11 @@ interface ServedReplay {
 
 /**
  * An as-archived replay that ended on an archived redirect, the capture itself: the URL that
- * served it, its status, and where its `Location` points (`locationTarget`).
+ * served it, its status, its 14-digit capture timestamp when `Memento-Datetime` named one, and
+ * where its `Location` points (`locationTarget`).
  */
 interface ArchivedRedirectReplay {
+  captureTimestamp?: string | undefined;
   replayUrl: string;
   status: number;
   target: string | undefined;
@@ -415,21 +444,21 @@ export class WaybackService {
 
   /**
    * Find the capture nearest `timestamp`, a 1–14 digit Wayback timestamp, or the latest
-   * capture when it is undefined. The Availability API answers first. When it answers
-   * without a usable capture, or answers with a failure — a 429, a 5xx, 408, or 425 after
-   * its retries, an HTML or unparseable body, or an `error` in place of a capture, which is
-   * not retried — CDX's closest query (`closest` + `sort=closest`, on a different host)
-   * answers instead; it also finds captures the Availability API sometimes misses. No answer
-   * at all (a timeout, a network error, or a redirect chain `fetchWithTimeout` refused to
-   * follow), a 4xx refusal, and a caller cancellation never fall back.
+   * capture when it is undefined, regardless of HTTP status. Probes the Wayback replay first
+   * with `HEAD` to `web/<digits>/<url>` (or `web/2/<url>` when omitted) — one attempt, no
+   * retries, so a failing replay does not burn the call deadline ahead of the fallback —
+   * following Wayback's own redirects without `Memento-Datetime` (up to `MAX_REPLAY_REDIRECTS`,
+   * `WAYBACK_HOSTS` only) to the first answer carrying `Memento-Datetime`. If the replay
+   * answers 405 or 501 without `Memento-Datetime` on `HEAD`, retries that hop (and later ones)
+   * with `GET`, cancelling any body unread.
    *
-   * The Availability attempts and backoffs run under what remains of the call's `deadline`,
-   * and the fallback's single attempt gets `CDX_FALLBACK_CEILING_MS`, the request timeout, or
-   * what remains, whichever is least. Throws `no_snapshot_available`, carrying the calling
-   * tool's recovery hint, when the sources that answered have no capture or either answers
-   * 403, 410, or 451. A lookup that cannot answer is never a miss: `availability_unavailable`
-   * when the Availability API failed and its fallback did not answer either, or the deadline
-   * ran out on it; `cdx_unavailable` when only the fallback after an empty answer failed.
+   * A replay 404, 403/410/451 (keeping `NOT_SERVED_HINT`), other 4xx without `Memento-Datetime`,
+   * or a redirect dead end without `Memento-Datetime` fails as `no_snapshot_available` without
+   * falling back. When the replay answers 408, 425, 429, or 5xx without `Memento-Datetime`, a
+   * 2xx without `Memento-Datetime`, times out, or cannot be reached, falls back to the
+   * Availability API and then CDX (`findAvailable`) within the remaining call deadline,
+   * attaching `CLOSEST_LOOKUP_FALLBACK_NOTICE` on success. Caller cancellation and
+   * caller-side deadlines always propagate untouched.
    */
   async findClosest(
     url: string,
@@ -438,6 +467,50 @@ export class WaybackService {
     deadline: CallDeadline,
   ): Promise<ClosestSnapshot> {
     const lookup: ClosestLookup = { url, timestamp, deadline };
+    const replayDeadlineError = (cause: unknown): McpError =>
+      serviceUnavailable(
+        `The closest-capture lookup for ${url}${near(timestamp)} did not finish within the ${deadline.budgetSeconds} s call deadline: the Wayback replay did not return a capture in time, leaving no time for the Availability API fallback.`,
+        {
+          reason: AVAILABILITY_API.reason,
+          recovery: { hint: `Retry later, or ${nearbyCaptures(timestamp)}.` },
+        },
+        { cause },
+      );
+    try {
+      const probed = await this.probeReplay(lookup, ctx);
+      if (probed) return probed;
+    } catch (err) {
+      if (deadline.isExpiry(err)) throw replayDeadlineError(err);
+      if (!shouldFallbackFromReplay(err, ctx)) throw err;
+    }
+    try {
+      deadline.assertTimeLeft();
+    } catch (err) {
+      throw replayDeadlineError(err);
+    }
+    const fallback = await this.findAvailable(lookup, ctx);
+    return { ...fallback, notice: CLOSEST_LOOKUP_FALLBACK_NOTICE };
+  }
+
+  /**
+   * Find the latest 2xx-preferring capture of `url` through the Availability API, then CDX,
+   * without probing the replay first. Used by `ia_get_snapshot` when `timestamp` is omitted or
+   * blank, because a URL's very latest capture can be an error page.
+   */
+  findLatestAvailable(url: string, ctx: Context, deadline: CallDeadline): Promise<ClosestSnapshot> {
+    return this.findAvailable({ url, timestamp: undefined, deadline }, ctx);
+  }
+
+  /**
+   * Resolve `lookup` through the Availability API, falling back to CDX (`queryCdxClosest`,
+   * preferring a 200 within `CDX_CLOSEST_WINDOW`) when Availability answers without a usable
+   * capture, or answers with a failure — a 429, a 5xx, 408, or 425 after its retries, an HTML
+   * or unparseable body, or an `error` in place of a capture, which is not retried. No answer
+   * at all (a timeout, a network error, or a redirect chain `fetchWithTimeout` refused to
+   * follow), a 4xx refusal, and a caller cancellation never fall back.
+   */
+  private async findAvailable(lookup: ClosestLookup, ctx: Context): Promise<ClosestSnapshot> {
+    const { url, timestamp, deadline } = lookup;
     let answer: ClosestSnapshot | undefined;
     let failure: McpError | undefined;
     try {
@@ -454,6 +527,181 @@ export class WaybackService {
     if (closest) return closest;
 
     throw notFound(`No snapshot available for ${url}${near(timestamp)}.`, {
+      reason: 'no_snapshot_available',
+      url,
+      timestamp,
+      ...ctx.recoveryFor('no_snapshot_available'),
+    });
+  }
+
+  /**
+   * Probe the Wayback replay for the capture nearest `lookup.timestamp` (or `2` when omitted),
+   * following Wayback's own redirects without `Memento-Datetime` to the first answer carrying
+   * `Memento-Datetime`. Returns `undefined` when the replay gives a 2xx (or a fallback-eligible
+   * short-URL answer) without a usable 14-digit capture timestamp, signaling a fallback to
+   * `findAvailable`.
+   */
+  private async probeReplay(
+    { url, timestamp, deadline }: ClosestLookup,
+    ctx: Context,
+  ): Promise<ClosestSnapshot | undefined> {
+    const start = this.buildReplayUrl(timestamp ?? '2', url);
+    const requested = new Set<string>();
+    let current = withoutFragment(new URL(start));
+    let method: 'HEAD' | 'GET' = 'HEAD';
+    let followed = 0;
+    const snapshotAt = (
+      status: number,
+      fallbackTs: () => string | undefined,
+    ): ClosestSnapshot | undefined => {
+      const snapshotUrl = waybackUrl(current) ?? current;
+      const resolvedTs = captureTimestamp(snapshotUrl) ?? fallbackTs();
+      return resolvedTs === undefined
+        ? undefined
+        : { snapshotUrl, timestamp: resolvedTs, status: String(status) };
+    };
+    for (;;) {
+      requested.add(current);
+      deadline.assertTimeLeft();
+      let outcome: { response: Response } | { redirect: ReplayRedirect };
+      try {
+        outcome = {
+          response: await this.fetchUpstream(current, REPLAY, ctx, {
+            signal: ctx.signal,
+            timeoutMs: deadline.nextTimeoutMs(),
+            method,
+            acceptArchivedError: true,
+            discardBody: true,
+          }),
+        };
+      } catch (err) {
+        const redirect = redirectOf(err);
+        if (!redirect) {
+          const status =
+            err instanceof McpError && typeof err.data?.status === 'number'
+              ? err.data.status
+              : statusOf(err);
+          if (method === 'HEAD' && (status === 405 || status === 501)) {
+            method = 'GET';
+            continue;
+          }
+          if (err instanceof McpError && err.code === JsonRpcErrorCode.NotFound) {
+            const rawTs = err.data?.captureTimestamp;
+            if (typeof rawTs === 'string' && status !== undefined) {
+              const found = snapshotAt(status, () => valid14(rawTs));
+              if (found) return found;
+              throw this.closestNotFound(url, timestamp, 404, ctx, err);
+            }
+            if (status !== undefined) throw this.closestNotFound(url, timestamp, status, ctx, err);
+          }
+          throw err;
+        }
+        outcome = { redirect };
+      }
+
+      if ('response' in outcome) {
+        const { response } = outcome;
+        const datetime = response.headers.get(MEMENTO_DATETIME);
+        if (datetime === null) return;
+        const found = snapshotAt(response.status, () => validMementoTimestamp(datetime));
+        if (found) return found;
+        if (
+          response.status >= 400 &&
+          response.status < 500 &&
+          !TRANSIENT_4XX.has(response.status)
+        ) {
+          throw this.closestNotFound(url, timestamp, 404, ctx);
+        }
+        return;
+      }
+
+      const { status, location, captureTimestamp: rawCaptureTs } = outcome.redirect;
+      if (rawCaptureTs !== undefined) {
+        const found = snapshotAt(status, () => valid14(rawCaptureTs));
+        if (found) return found;
+        throw this.closestNotFound(url, timestamp, 404, ctx);
+      }
+      if (location === undefined) {
+        throw this.closestDeadEnd(
+          url,
+          timestamp,
+          `the Wayback Machine answered HTTP ${status} with no Location header`,
+          ctx,
+        );
+      }
+      const hop = resolveWaybackLocation(location, current);
+      if ('location' in hop) {
+        throw this.closestDeadEnd(
+          url,
+          timestamp,
+          `the Wayback Machine redirected to ${hop.location}, which is not an http(s) Wayback Machine URL, so it is not followed`,
+          ctx,
+        );
+      }
+      if (requested.has(hop.nextUrl)) {
+        throw this.closestDeadEnd(
+          url,
+          timestamp,
+          `the next redirect returns to ${hop.nextUrl}, which was already requested`,
+          ctx,
+        );
+      }
+      if (followed === MAX_REPLAY_REDIRECTS) {
+        throw this.closestDeadEnd(
+          url,
+          timestamp,
+          `the redirects continue past ${MAX_REPLAY_REDIRECTS}, the most this server follows`,
+          ctx,
+        );
+      }
+      followed++;
+      current = hop.nextUrl;
+    }
+  }
+
+  /** A non-fallback replay 4xx in closest mode, as `no_snapshot_available`. */
+  private closestNotFound(
+    url: string,
+    timestamp: string | undefined,
+    status: number,
+    ctx: Context,
+    cause?: unknown,
+  ): McpError {
+    const opts = cause === undefined ? undefined : { cause };
+    if (NOT_SERVED.has(status)) {
+      return notFound(
+        notServedMessage(url, status),
+        { reason: 'no_snapshot_available', status, recovery: { hint: NOT_SERVED_HINT } },
+        opts,
+      );
+    }
+    if (status === 404) {
+      return notFound(
+        `No snapshot available for ${url}${near(timestamp)}.`,
+        {
+          reason: 'no_snapshot_available',
+          url,
+          timestamp,
+          ...ctx.recoveryFor('no_snapshot_available'),
+        },
+        opts,
+      );
+    }
+    return notFound(
+      `The Wayback Machine refused the replay request for ${url}${near(timestamp)} with HTTP ${status}.`,
+      { reason: 'no_snapshot_available', status, ...ctx.recoveryFor('no_snapshot_available') },
+      opts,
+    );
+  }
+
+  /** A non-fallback replay redirect dead end in closest mode, as `no_snapshot_available`. */
+  private closestDeadEnd(
+    url: string,
+    timestamp: string | undefined,
+    clause: string,
+    ctx: Context,
+  ): McpError {
+    return notFound(`No snapshot available for ${url}${near(timestamp)}: ${clause}.`, {
       reason: 'no_snapshot_available',
       url,
       timestamp,
@@ -709,8 +957,11 @@ export class WaybackService {
    * that declares none is decoded as UTF-8 when it is valid, else as windows-1252.
    * `replayUrl` is the `id_` URL. Without the option no `redirectTarget` is read.
    *
-   * A non-2xx carrying `Memento-Datetime` is an archived error page, not a Wayback failure:
-   * it is not retried and throws `NotFound` with `status` and `captureTimestamp`. Any other
+   * With `options.asArchived`, a 4xx or 5xx carrying `Memento-Datetime` (including 408, 425,
+   * 429, and 5xx) is returned immediately with no retry and read like a 200 (still failing as
+   * `non_text_capture` for non-text media types). Without `options.asArchived`, a non-2xx
+   * carrying `Memento-Datetime` is an archived error page, not a Wayback failure: it is not
+   * retried and throws `NotFound` with `status`, `captureTimestamp`, and `replayUrl`. Any other
    * 4xx but a 404, 408, 425, or 429 is Wayback refusing the request — a 403 is its answer
    * for a site excluded from the archive — and throws `NotFound` with `status` alone,
    * after one request. Redirects that reach no readable capture throw `NotFound` with
@@ -738,11 +989,26 @@ export class WaybackService {
           text: '',
           ...(target !== undefined && { redirectTarget: target }),
         };
-        return { replayUrl, status: String(status), redirects: [], body };
+        return {
+          replayUrl,
+          timestamp: captureTimestamp(replayUrl) ?? replay.captureTimestamp,
+          status: String(status),
+          redirects: [],
+          body,
+        };
       }
       const { response, replayUrl, redirects } = replay;
       const guessedCharset = response.headers.get('x-archive-guessed-charset');
-      const capture = { replayUrl, status: String(response.status), guessedCharset, redirects };
+      const timestamp =
+        captureTimestamp(replayUrl) ??
+        validMementoTimestamp(response.headers.get(MEMENTO_DATETIME));
+      const capture = {
+        replayUrl,
+        timestamp,
+        status: String(response.status),
+        guessedCharset,
+        redirects,
+      };
       const mediaType = mediaTypeOf(response.headers.get('content-type'));
       const kind = bodyKind(mediaType);
       if (kind === 'html' || (kind === 'text' && asArchived)) {
@@ -769,18 +1035,18 @@ export class WaybackService {
       }
       return capture;
     });
-    const body =
+    const read =
       'body' in served
-        ? served.body
+        ? { body: served.body, timestamp: undefined }
         : await this.readRawText(served.replayUrl, served.guessedCharset, ctx, deadline, options);
 
     return {
-      ...body,
+      ...read.body,
       replayUrl: served.replayUrl,
-      timestamp: captureTimestamp(served.replayUrl),
+      timestamp: served.timestamp ?? read.timestamp,
       status: served.status,
       ...(served.redirects.length > 0 && { redirects: served.redirects }),
-      ...(links && { links: body.links ?? [] }),
+      ...(links && { links: read.body.links ?? [] }),
     };
   }
 
@@ -805,28 +1071,43 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
     options: ReplayOptions,
-  ): Promise<ReplayResult> {
+  ): Promise<{ body: ReplayResult; timestamp?: string | undefined }> {
     const rawUrl = rawReplayUrl(replayUrl);
     return this.retry(REPLAY, ctx, deadline, async (limits) => {
-      const { response } = await this.followReplay(rawUrl, ctx, deadline, limits).catch(
-        (err: unknown) => {
-          if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) throw err;
-          // A dead end's status is its chain's last answer, which a later hop may have given.
-          throw serviceUnavailable(
-            err.data?.deadEnd === undefined
-              ? `The Wayback Machine replayed this capture but answered its unmodified form, ${rawUrl}, with HTTP ${err.data?.status ?? statusOf(err)}.`
-              : `The Wayback Machine replayed this capture but the redirects of its unmodified form, ${rawUrl}, reached no readable capture.`,
-            {
-              retryable: false,
-              recovery: {
-                hint: `Wayback replayed this capture but refused its unmodified form, so a retry is unlikely to help; open ${replayUrl} to read the capture, or pick another one with ia_find_snapshots in history mode.`,
-              },
+      const { response, replayUrl: rawServedUrl } = await this.followReplay(
+        rawUrl,
+        ctx,
+        deadline,
+        limits,
+      ).catch((err: unknown) => {
+        if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) throw err;
+        // A dead end's status is its chain's last answer, which a later hop may have given.
+        throw serviceUnavailable(
+          err.data?.deadEnd === undefined
+            ? `The Wayback Machine replayed this capture but answered its unmodified form, ${rawUrl}, with HTTP ${err.data?.status ?? statusOf(err)}.`
+            : `The Wayback Machine replayed this capture but the redirects of its unmodified form, ${rawUrl}, reached no readable capture.`,
+          {
+            retryable: false,
+            recovery: {
+              hint: `Wayback replayed this capture but refused its unmodified form, so a retry is unlikely to help; open ${replayUrl} to read the capture, or pick another one with ia_find_snapshots in history mode.`,
             },
-            { cause: err },
-          );
-        },
+          },
+          { cause: err },
+        );
+      });
+      const body = await readReplay(
+        response,
+        false,
+        replayUrl,
+        guessedCharset,
+        options,
+        deadline,
+        ctx.signal,
       );
-      return readReplay(response, false, replayUrl, guessedCharset, options, deadline, ctx.signal);
+      const timestamp =
+        captureTimestamp(rawServedUrl) ??
+        validMementoTimestamp(response.headers.get(MEMENTO_DATETIME));
+      return { body, ...(timestamp !== undefined && { timestamp }) };
     });
   }
 
@@ -881,7 +1162,10 @@ export class WaybackService {
       requested.add(current);
       let redirect: ReplayRedirect;
       try {
-        const response = await this.fetchUpstream(current, REPLAY, ctx, limits);
+        const response = await this.fetchUpstream(current, REPLAY, ctx, {
+          ...limits,
+          ...(asArchived && { acceptArchivedError: true }),
+        });
         return { response, replayUrl: waybackUrl(current) ?? current, redirects };
       } catch (err) {
         const answer = redirectOf(err);
@@ -889,29 +1173,33 @@ export class WaybackService {
         redirect = answer;
       }
 
-      const { status, location, captureTimestamp } = redirect;
-      if (asArchived && captureTimestamp !== undefined) {
+      const { status, location, captureTimestamp: rawCaptureTs } = redirect;
+      if (asArchived && rawCaptureTs !== undefined) {
         const target = location === undefined ? undefined : locationTarget(location, current);
-        return { replayUrl: waybackUrl(current) ?? current, status, target };
+        return {
+          replayUrl: waybackUrl(current) ?? current,
+          status,
+          target,
+          captureTimestamp: valid14(rawCaptureTs),
+        };
       }
-      const archived = captureTimestamp === undefined ? {} : { captureTimestamp };
+      const archived = rawCaptureTs === undefined ? {} : { captureTimestamp: rawCaptureTs };
       if (location === undefined) {
         throw deadEnd(status, redirects, { kind: 'no_location', status, ...archived });
       }
-      const next = URL.parse(location, current);
-      if (!next || !HTTP_PROTOCOLS.has(next.protocol) || !WAYBACK_HOSTS.has(next.hostname)) {
-        const href = next?.href ?? location;
+      const hop = resolveWaybackLocation(location, current);
+      if ('location' in hop) {
         throw deadEnd(status, redirects, {
           kind: 'bad_location',
           status,
-          location: href,
+          location: hop.location,
           ...archived,
         });
       }
-      const nextUrl = withoutFragment(next);
-      if (captureTimestamp !== undefined) {
+      const { nextUrl } = hop;
+      if (rawCaptureTs !== undefined) {
         const target = captureOf(nextUrl)?.original ?? nextUrl;
-        redirects.push({ status, captureTimestamp, target });
+        redirects.push({ status, captureTimestamp: rawCaptureTs, target });
       }
       if (requested.has(nextUrl)) {
         throw deadEnd(status, redirects, { kind: 'loop', url: nextUrl });
@@ -1180,7 +1468,8 @@ export class WaybackService {
   }
 
   /**
-   * `fetchWithTimeout` with an upstream 5xx, 408, 425, or 429 rethrown as `api`'s declared
+   * `fetchWithTimeout` (or `fetchReplay` for closest-mode probes and `asArchived` replays) with
+   * an upstream 5xx, 408, 425, or 429 rethrown as `api`'s declared
    * reason. It runs inside the caller's retry closure. A 5xx, 408, or 425 keeps the fields
    * the retry loop reads (`retryAfter`, `retryable`) and is retried like a 5xx, so the error
    * surfacing after the last attempt carries the reason and its recovery hint.
@@ -1188,7 +1477,8 @@ export class WaybackService {
    * the upstream asked the client to slow down. A replay request is sent with
    * `redirect: 'manual'`, capturing `Memento-Datetime` and `Location` on a non-2xx: its 3xx
    * propagates untouched, for `followReplay` to follow, and a replay non-2xx carrying
-   * `Memento-Datetime` is an archived error page, thrown as `NotFound`. Any other replay 4xx
+   * `Memento-Datetime` is an archived error page — returned directly on 400–599 when
+   * `acceptArchivedError` is true, otherwise thrown as `NotFound`. Any other replay 4xx
    * except a 404 is `replayRefusal`; any other lookup 4xx is `lookupRefusal`, about the
    * looked-up `target` URL. Every other failure, timeouts and caller cancellation included,
    * propagates untouched. A `NOT_SERVED` status, a replay 404, and a replay redirect are
@@ -1198,27 +1488,51 @@ export class WaybackService {
     url: string,
     api: UpstreamApi,
     ctx: Context,
-    { timeoutMs, signal, target = url }: RequestLimits & { target?: string },
+    {
+      timeoutMs,
+      signal,
+      target = url,
+      method,
+      acceptArchivedError = false,
+      discardBody = false,
+    }: RequestLimits & {
+      acceptArchivedError?: boolean;
+      discardBody?: boolean;
+      method?: 'GET' | 'HEAD';
+      target?: string;
+    },
   ): Promise<Response> {
+    const direct = api === REPLAY && (method !== undefined || acceptArchivedError || discardBody);
     try {
-      return await fetchWithTimeout(url, timeoutMs, ctx, {
-        headers: this.headers,
-        signal,
-        ...(api === REPLAY
-          ? {
-              redirect: 'manual' as const,
-              expectedStatuses: [...NOT_SERVED, 404, ...REDIRECT_STATUSES],
-              errorHeaders: [MEMENTO_DATETIME, 'location'],
-            }
-          : { expectedStatuses: [...NOT_SERVED] }),
-      });
+      return direct
+        ? await this.fetchReplay(url, ctx, {
+            timeoutMs,
+            signal,
+            method: method ?? 'GET',
+            acceptArchivedError,
+            discardBody,
+          })
+        : await fetchWithTimeout(url, timeoutMs, ctx, {
+            headers: this.headers,
+            signal,
+            ...(api === REPLAY
+              ? {
+                  redirect: 'manual' as const,
+                  expectedStatuses: REPLAY_EXPECTED_STATUSES,
+                  errorHeaders: [MEMENTO_DATETIME, 'location'],
+                }
+              : { expectedStatuses: [...NOT_SERVED] }),
+          });
     } catch (err) {
       const status = statusOf(err);
       if (status === undefined || (api === REPLAY && REDIRECT_STATUSES.has(status))) throw err;
-      const archived = archivedCaptureError(err as McpError, status);
+      const archived =
+        api === REPLAY
+          ? archivedCaptureError(err as McpError, status, waybackUrl(url) ?? url)
+          : undefined;
       if (archived) throw archived;
       if (status === 429) throw rateLimitError(err, api.name, `The ${api.name}`, api.reason);
-      if (status < 500 && status !== 408 && status !== 425) {
+      if (status < 500 && !TRANSIENT_4XX.has(status)) {
         if (api !== REPLAY) throw lookupRefusal(err as McpError, status, api, target);
         throw status !== 404 ? replayRefusal(err as McpError, status) : err;
       }
@@ -1233,6 +1547,151 @@ export class WaybackService {
         },
         { cause: err },
       );
+    }
+  }
+
+  /**
+   * Direct `fetch` for replay calls that `fetchWithTimeout` cannot satisfy — closest-mode
+   * probes (which cancel bodies unread even on non-2xx) and `asArchived` replays (which return
+   * 400–599 responses carrying `Memento-Datetime` without throwing). Preserves `User-Agent`,
+   * `redirect: 'manual'`, an `AbortController` + `unref?.()` `setTimeout` composed with `signal`
+   * via `AbortSignal.any` (avoiding `AbortSignal.timeout()` for Bun stdio compatibility), a
+   * `ReadableStream` passthrough keeping the timeout armed across returned non-null bodies
+   * (skipping `204`, `205`, `304`), `fetchWithTimeout`'s exact `errorSource` tags, and
+   * `httpErrorFromResponse` classification with unread body cancellation on every rejected non-2xx.
+   */
+  private async fetchReplay(
+    url: string,
+    ctx: Context,
+    {
+      timeoutMs,
+      signal,
+      method,
+      acceptArchivedError,
+      discardBody,
+    }: RequestLimits & {
+      acceptArchivedError: boolean;
+      discardBody: boolean;
+      method: 'GET' | 'HEAD';
+    },
+  ): Promise<Response> {
+    const redacted = redactUrl(url);
+    const operation = `fetch ${method} ${redacted}`;
+    const controller = new AbortController();
+    const timeoutReason = new DOMException(
+      `${operation} timed out after ${timeoutMs}ms.`,
+      'TimeoutError',
+    );
+    const timeoutId = setTimeout(() => controller.abort(timeoutReason), timeoutMs);
+    const fetchSignal = AbortSignal.any([controller.signal, signal]);
+
+    const timeoutFailure = () => {
+      logger.info(
+        `${operation} timed out after ${timeoutMs}ms.`,
+        withExtra(ctx, { errorSource: 'FetchTimeout' }),
+      );
+      return timeout(`${operation} timed out.`, { errorSource: 'FetchTimeout' });
+    };
+    const abortedFailure = () => {
+      const reason: unknown = signal.reason;
+      if (
+        typeof reason === 'object' &&
+        reason !== null &&
+        readStringField(reason, 'name') === 'TimeoutError'
+      ) {
+        const reasonMessage = readStringField(reason, 'message')?.trim();
+        const message = reasonMessage
+          ? `${operation}: ${reasonMessage.replace(EMBEDDED_URL, redactUrl)}`
+          : `${operation} timed out.`;
+        logger.info(message, withExtra(ctx, { errorSource: 'FetchSignalTimeout' }));
+        return timeout(message, { errorSource: 'FetchSignalTimeout' });
+      }
+      logger.info(
+        `${operation} aborted by caller.`,
+        withExtra(ctx, { errorSource: 'FetchAborted' }),
+      );
+      return requestCancelled(`${operation} was aborted.`, { errorSource: 'FetchAborted' });
+    };
+    const networkFailure = (error: unknown) => {
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const errorMessage = rawMessage.replace(EMBEDDED_URL, redactUrl);
+      const cause =
+        error instanceof Error && !(error instanceof McpError)
+          ? withRedactedMessage(error, errorMessage)
+          : error;
+      const originalErrorName = error instanceof Error ? error.name : 'UnknownError';
+      logger.info(
+        `Network error during ${operation}: ${errorMessage}`,
+        withExtra(ctx, { originalErrorName, errorSource: 'FetchNetworkError' }),
+      );
+      if (error instanceof McpError) return error;
+      return serviceUnavailable(
+        `Network error during ${operation}: ${errorMessage}`,
+        { originalErrorName, errorSource: 'FetchNetworkErrorWrapper' },
+        cause instanceof Error ? { cause } : undefined,
+      );
+    };
+
+    let deadlineFollowsBody = false;
+    let responseFailure: McpError | undefined;
+    const classify = (error: unknown): McpError => {
+      if (fetchSignal.aborted) {
+        return fetchSignal.reason === timeoutReason ? timeoutFailure() : abortedFailure();
+      }
+      return networkFailure(error);
+    };
+    try {
+      const response = await fetch(url, {
+        method,
+        headers: this.headers,
+        redirect: 'manual',
+        signal: fetchSignal,
+      });
+      const { status } = response;
+      const isArchivedError =
+        acceptArchivedError &&
+        status >= 400 &&
+        status <= 599 &&
+        response.headers.has(MEMENTO_DATETIME);
+      if (!response.ok && !isArchivedError) {
+        await response.body?.cancel().catch(() => undefined);
+        if (fetchSignal.aborted && fetchSignal.reason !== timeoutReason) {
+          responseFailure = abortedFailure();
+          throw responseFailure;
+        }
+        const logMessage = `Fetch failed for ${redacted} with status ${status}.`;
+        const logPayload = withExtra(ctx, { statusCode: status, errorSource: 'FetchHttpError' });
+        if (REPLAY_EXPECTED_STATUS_SET.has(status)) logger.debug(logMessage, logPayload);
+        else logger.error(logMessage, logPayload);
+        responseFailure = await httpErrorFromResponse(response, {
+          service: REPLAY.name,
+          captureBody: false,
+          errorHeaders: [MEMENTO_DATETIME, 'location'],
+          data: { errorSource: 'FetchHttpError' },
+        });
+        throw responseFailure;
+      }
+      logger.debug(`Successfully fetched ${redacted}. Status: ${status}`, ctx);
+      if (discardBody) {
+        await response.body?.cancel().catch(() => undefined);
+        if (fetchSignal.aborted && fetchSignal.reason !== timeoutReason) {
+          responseFailure = abortedFailure();
+          throw responseFailure;
+        }
+        return response;
+      }
+      if (!response.body || NULL_BODY_STATUS.has(status)) return response;
+      deadlineFollowsBody = true;
+      timeoutId.unref?.();
+      return withBodyDeadline(response, response.body, {
+        settle: () => clearTimeout(timeoutId),
+        classify,
+      });
+    } catch (error) {
+      if (responseFailure && error === responseFailure) throw error;
+      throw classify(error);
+    } finally {
+      if (!deadlineFollowsBody) clearTimeout(timeoutId);
     }
   }
 
@@ -1284,6 +1743,116 @@ export class WaybackService {
 }
 
 /**
+ * Whether a closest-mode replay probe failure falls back to the Availability API / CDX lookup:
+ * 408, 425, 429, or 5xx without `Memento-Datetime`, or a request timeout or network error. Never
+ * a caller cancellation, a caller-side deadline (`FetchSignalTimeout`), a call-deadline expiry
+ * (handled before calling this helper), or a `NotFound` answer (404, 403/410/451, other 4xx, dead end).
+ */
+function shouldFallbackFromReplay(err: unknown, ctx: Context): boolean {
+  if (ctx.signal.aborted) return false;
+  if (transportFailure(err) !== undefined) return true;
+  if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.ServiceUnavailable) return false;
+  const status = err.data?.status;
+  return typeof status === 'number' && (status >= 500 || TRANSIENT_4XX.has(status));
+}
+
+/**
+ * Resolve a replay redirect's `Location` against `current`. Returns `{ nextUrl }` (fragment
+ * dropped) only when it is an http(s) URL on a `WAYBACK_HOSTS` host; otherwise `{ location }`
+ * for the dead-end message.
+ */
+function resolveWaybackLocation(
+  location: string,
+  current: string,
+): { nextUrl: string } | { location: string } {
+  const next = URL.parse(location, current);
+  if (!next || !HTTP_PROTOCOLS.has(next.protocol) || !WAYBACK_HOSTS.has(next.hostname)) {
+    return { location: next?.href ?? location };
+  }
+  return { nextUrl: withoutFragment(next) };
+}
+
+/** Names a URL by origin only for logs and error messages, matching `fetchWithTimeout`. */
+function redactUrl(url: string): string {
+  const parsed = URL.parse(url);
+  if (!parsed) return '[unparseable URL]';
+  return `${parsed.origin}${parsed.pathname === '/' ? '' : '/…'}${parsed.search ? '?…' : ''}`;
+}
+
+/** Reads a string property safely from an untrusted abort reason whose getter may throw. */
+function readStringField(obj: object, key: string): string | undefined {
+  try {
+    const value = (obj as Record<string, unknown>)[key];
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    return;
+  }
+}
+
+/** Replaces `error.message` with `message`, preserving identity and `code` where writable. */
+function withRedactedMessage(error: Error, message: string): Error {
+  if (error.message === message) return error;
+  try {
+    error.message = message;
+  } catch {
+    // A read-only `message` throws; the stand-in below takes over.
+  }
+  if (error.message === message) return error;
+  const standIn = new Error(
+    message,
+    error.cause === undefined ? undefined : { cause: error.cause },
+  );
+  standIn.name = error.name;
+  const { code } = error as { code?: unknown };
+  return typeof code === 'string' ? Object.assign(standIn, { code }) : standIn;
+}
+
+/**
+ * Re-wraps a returned `Response` so the per-request timeout stays armed across body reading
+ * and disarms only when the body closes, errors, or is cancelled, mirroring `fetchWithTimeout`.
+ */
+function withBodyDeadline(
+  response: Response,
+  body: ReadableStream<Uint8Array>,
+  deadline: { settle: () => void; classify: (error: unknown) => McpError },
+): Response {
+  const source = body.getReader();
+  let cancelled = false;
+  const monitored = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await source.read();
+        if (cancelled) return;
+        if (done) {
+          deadline.settle();
+          controller.close();
+          return;
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        if (cancelled) return;
+        deadline.settle();
+        controller.error(deadline.classify(error));
+      }
+    },
+    cancel(reason) {
+      cancelled = true;
+      deadline.settle();
+      return source.cancel(reason);
+    },
+  });
+  const wrapped = new Response(monitored, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+  Object.defineProperty(wrapped, 'url', { value: response.url, configurable: true });
+  Object.defineProperty(wrapped, 'redirected', { value: response.redirected, configurable: true });
+  Object.defineProperty(wrapped, 'type', { value: response.type, configurable: true });
+  return wrapped;
+}
+
+/**
  * The failed Availability answer the CDX closest query stands in for: a 429, a 5xx, 408, or
  * 425 after its retries, or an HTML page or unparseable body — including one the call
  * deadline overtook before the retry loop could report it. Before `transportError` maps
@@ -1300,7 +1869,7 @@ function failedAnswer(
   const answer = deadline.isExpiry(err) ? (err as McpError).cause : err;
   if (!(answer instanceof McpError) || answer.data?.reason !== AVAILABILITY_API.reason) return;
   const status = answer.data?.status;
-  const refusal = typeof status === 'number' && status < 500 && ![408, 425, 429].includes(status);
+  const refusal = typeof status === 'number' && status < 500 && !TRANSIENT_4XX.has(status);
   return refusal ? undefined : answer;
 }
 
@@ -1337,26 +1906,42 @@ function declaredReason(api: UpstreamApi, ctx: Context): Record<string, unknown>
 /**
  * A replay non-2xx carrying `Memento-Datetime` — Wayback replaying the error page the site
  * returned when it was captured — as a `NotFound` the retry loop does not retry, naming the
- * archived status and the capture's 14-digit timestamp. Undefined for any other failure.
+ * archived status, the capture's 14-digit timestamp, and its normalized `replayUrl`. Undefined
+ * for any other failure.
  */
-function archivedCaptureError(err: McpError, status: number): McpError | undefined {
+function archivedCaptureError(
+  err: McpError,
+  status: number,
+  replayUrl: string,
+): McpError | undefined {
   const headers = err.data?.headers as Record<string, string> | undefined;
   const datetime = headers?.[MEMENTO_DATETIME];
   if (typeof datetime !== 'string') return;
   const timestamp = mementoTimestamp(datetime);
   return notFound(
     `The capture at ${timestamp} is an archived HTTP ${status} page.`,
-    { status, captureTimestamp: timestamp },
+    { status, captureTimestamp: timestamp, replayUrl },
     { cause: err },
   );
 }
 
+/** `value` when it is strictly 14 ASCII digits, else undefined. */
+function valid14(value: string): string | undefined {
+  return /^\d{14}$/.test(value) ? value : undefined;
+}
+
+/** The 14-digit UTC timestamp of `datetime` when it parses as a valid HTTP date with a 4-digit year, else undefined. */
+function validMementoTimestamp(datetime: string | null): string | undefined {
+  if (datetime === null) return;
+  const captured = Date.parse(datetime);
+  if (Number.isNaN(captured)) return;
+  const iso = new Date(captured).toISOString();
+  return /^\d{4}-/.test(iso) ? iso.replace(/\D/g, '').slice(0, 14) : undefined;
+}
+
 /** The 14-digit timestamp a `Memento-Datetime` names, or the header as sent when it is not an HTTP date. */
 function mementoTimestamp(datetime: string): string {
-  const captured = Date.parse(datetime);
-  return Number.isNaN(captured)
-    ? datetime
-    : new Date(captured).toISOString().replace(/\D/g, '').slice(0, 14);
+  return validMementoTimestamp(datetime) ?? datetime;
 }
 
 /** The redirect a replay failure is, when `fetchUpstream` passed on a 3xx; undefined for any other failure. */
@@ -1397,11 +1982,16 @@ function deadEnd(
  */
 function targetFailure(err: unknown, redirects: ArchivedRedirect[]): unknown {
   if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) return err;
-  const { status, captureTimestamp } = err.data ?? {};
+  const { status, captureTimestamp, replayUrl } = err.data ?? {};
   if (typeof status !== 'number') return err;
   const end: RedirectDeadEnd =
     typeof captureTimestamp === 'string'
-      ? { kind: 'archived_error', status, captureTimestamp }
+      ? {
+          kind: 'archived_error',
+          status,
+          captureTimestamp,
+          ...(typeof replayUrl === 'string' && { replayUrl }),
+        }
       : status === 404
         ? { kind: 'not_archived' }
         : { kind: 'refused', status };
@@ -1471,8 +2061,11 @@ function waybackUrl(url: string): string | undefined {
   return `${WAYBACK_ORIGIN}${url.slice(slash)}`;
 }
 
-/** A replay URL's `web/<timestamp><modifier>/` prefix, capturing the 14-digit timestamp. */
+/** A replay URL's `web/<timestamp><modifier>/` prefix, capturing strictly 14 digits. */
 const REPLAY_PREFIX = /^https:\/\/web\.archive\.org\/web\/(\d{14})(?:[a-z]{2}_)?\//;
+
+/** A replay URL's `web/<timestamp><modifier>/` prefix for `rawReplayUrl`, accepting 1–14 digits. */
+const RAW_REPLAY_PREFIX = /^https:\/\/web\.archive\.org\/web\/(\d{1,14})(?:[a-z]{2}_)?\//;
 
 /** The 14-digit capture timestamp in a Wayback replay URL. */
 function captureTimestamp(replayUrl: string): string | undefined {
@@ -1481,11 +2074,11 @@ function captureTimestamp(replayUrl: string): string | undefined {
 
 /**
  * The `id_` form of a replay URL, which serves the capture's body as archived, without the
- * URL rewriting the replay applies. Every replay URL the service fetches carries a
- * 14-digit timestamp, so one without is a bug.
+ * URL rewriting the replay applies. Accepts 1–14 digit Wayback timestamps while
+ * `captureTimestamp` stays strictly 14 digits.
  */
 function rawReplayUrl(replayUrl: string): string {
-  const prefix = REPLAY_PREFIX.exec(replayUrl);
+  const prefix = RAW_REPLAY_PREFIX.exec(replayUrl);
   if (!prefix) throw new Error(`Not a Wayback replay URL with a capture timestamp: ${replayUrl}`);
   return `${WAYBACK_FETCH_BASE}/${prefix[1]}id_/${replayUrl.slice(prefix[0].length)}`;
 }

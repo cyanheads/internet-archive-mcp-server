@@ -1,0 +1,225 @@
+/**
+ * @fileoverview Full-Text Search (ia-pub-fts-api) payload parsing, error extraction,
+ * derived DjVuTXT filename mapping, and linear-time paired highlight marker stripping.
+ * @module services/archive-search/full-text
+ */
+
+import { type Context, z } from '@cyanheads/mcp-ts-core';
+import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { isRecord } from '@cyanheads/mcp-ts-core/utils';
+import { stringOrList } from '../string-or-list.js';
+import { isHtmlPage } from '../upstream-errors.js';
+import type { FullTextHit, FullTextSearchResult } from './types.js';
+
+/** Endpoint serving the Internet Archive full-text index (`ia search --fts`). */
+export const FULL_TEXT_ENDPOINT = 'https://be-api.us.archive.org/ia-pub-fts-api';
+
+/** How error messages name the full-text search upstream. */
+export const FTS_UPSTREAM = 'Full-Text Search';
+
+/** Prefix selecting Lucene query syntax on `ia-pub-fts-api`. */
+export const FTS_LUCENE_PREFIX = '!L ';
+
+/** Bytes of an HTTP 400/non-2xx body captured server-side so `user_message.text` parses cleanly. */
+export const FTS_ERROR_BODY_LIMIT = 4_096;
+
+/** Indexed OCR derivative suffixes whose companion `<file_basename>_djvu.txt` can be derived. */
+const OCR_FILENAME_SUFFIXES = ['_hocr_searchtext.txt.gz', '_abbyy.gz'] as const;
+
+const OPEN_BRACE = 0x7b;
+const CLOSE_BRACE = 0x7d;
+const MARKER_LEN = 3;
+const NONBLANK = /\S/;
+
+/** `search_unavailable` with the tool's declared recovery hint, as error `data` fields. */
+export function ftsOutage(ctx: Context): Record<string, unknown> {
+  return { reason: 'search_unavailable', ...ctx.recoveryFor('search_unavailable') };
+}
+
+/**
+ * Remove paired `{{{` / `}}}` highlight markers in strict O(n) time and space using an explicit
+ * stack (no regex), mirroring BookReader's paired-only marker stripping. Unmatched markers and
+ * raw OCR characters stay verbatim.
+ */
+export function stripHighlightMarkers(text: string): string {
+  const firstOpen = text.indexOf('{{{');
+  if (firstOpen === -1) return text;
+  const positions: number[] = [];
+  const removed: boolean[] = [];
+  const open: number[] = [];
+  let hasPair = false;
+  const limit = text.length - MARKER_LEN;
+  for (let i = firstOpen; i <= limit; ) {
+    const code = text.charCodeAt(i);
+    if (
+      code === OPEN_BRACE &&
+      text.charCodeAt(i + 1) === OPEN_BRACE &&
+      text.charCodeAt(i + 2) === OPEN_BRACE
+    ) {
+      open.push(positions.length);
+      positions.push(i);
+      removed.push(false);
+      i += MARKER_LEN;
+    } else if (
+      code === CLOSE_BRACE &&
+      text.charCodeAt(i + 1) === CLOSE_BRACE &&
+      text.charCodeAt(i + 2) === CLOSE_BRACE
+    ) {
+      const startSlot = open.pop();
+      if (startSlot !== undefined) {
+        removed[startSlot] = true;
+        positions.push(i);
+        removed.push(true);
+        hasPair = true;
+      }
+      i += MARKER_LEN;
+    } else {
+      i++;
+    }
+  }
+  if (!hasPair) return text;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let k = 0; k < positions.length; k++) {
+    const pos = positions[k];
+    if (!removed[k] || pos === undefined) continue;
+    parts.push(text.slice(cursor, pos));
+    cursor = pos + MARKER_LEN;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('');
+}
+
+/**
+ * Extract `user_message.text` from an HTTP 400 `ia-pub-fts-api` JSON body, collapsed to one line
+ * and capped at `maxChars`. Returns nothing when the body is not JSON or carries no nonblank text.
+ */
+export function readFtsUserMessage(body: unknown, maxChars: number): string | undefined {
+  if (typeof body !== 'string') return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.user_message)) return;
+  const { text } = parsed.user_message;
+  if (typeof text !== 'string') return;
+  const normalized = text.replace(/\s+/g, ' ').trim().slice(0, maxChars);
+  return normalized.length > 0 ? normalized : undefined;
+}
+
+/**
+ * Read an ES8 `fields` metadata value (which arrives as a string array even when single-valued):
+ * drop empty strings and non-strings inside arrays, validate through `stringOrList`, and unwrap
+ * one-element arrays.
+ */
+function metaField(value: unknown): string | string[] | undefined {
+  const raw = Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
+    : value;
+  const kept = stringOrList(raw);
+  return Array.isArray(kept) && kept.length === 1 ? kept[0] : kept;
+}
+
+/**
+ * Derive `<file_basename>_djvu.txt` without a manifest lookup when `file_basename` is a nonblank
+ * bare string (preserving `/`, spaces, and punctuation verbatim) and `filename` (string or first
+ * array element) ends in a recognized OCR derivative suffix.
+ */
+function deriveDjvuFile(fileBasename: unknown, filename: unknown): string | undefined {
+  if (typeof fileBasename !== 'string' || !NONBLANK.test(fileBasename)) return;
+  const rawFilename = Array.isArray(filename) ? filename[0] : filename;
+  if (typeof rawFilename !== 'string') return;
+  if (!OCR_FILENAME_SUFFIXES.some((suffix) => rawFilename.endsWith(suffix))) return;
+  return `${fileBasename}_djvu.txt`;
+}
+
+function readSnippets(highlight: unknown): string[] {
+  if (!isRecord(highlight) || !Array.isArray(highlight.text)) return [];
+  return highlight.text
+    .filter((entry): entry is string => typeof entry === 'string')
+    .map(stripHighlightMarkers);
+}
+
+const fullTextEnvelope = z.object({
+  timed_out: z.boolean().optional(),
+  hits: z.object({
+    total: z.int().nonnegative(),
+    max_score: z.number().nullable().optional(),
+    hits: z.array(
+      z.looseObject({
+        fields: z.looseObject({
+          identifier: z.tuple([z.string().regex(NONBLANK)], z.unknown()),
+        }),
+        highlight: z.unknown().optional(),
+      }),
+    ),
+  }),
+});
+
+/**
+ * Parse and validate an `ia-pub-fts-api` response body into normalized hits and total count.
+ * Rejects HTML pages, unparseable JSON, `timed_out: true`, missing/non-integer `hits.total`,
+ * non-array `hits.hits`, and any hit lacking a nonblank `fields.identifier[0]` as
+ * `search_unavailable`.
+ */
+export function parseFullTextResponse(text: string, ctx: Context): FullTextSearchResult {
+  if (isHtmlPage(text)) {
+    throw serviceUnavailable(
+      `${FTS_UPSTREAM} returned an HTML page instead of JSON.`,
+      ftsOutage(ctx),
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw serviceUnavailable(`${FTS_UPSTREAM} returned an unparseable response.`, ftsOutage(ctx));
+  }
+  if (isRecord(parsed) && parsed.timed_out === true) {
+    throw serviceUnavailable(
+      `${FTS_UPSTREAM} timed out before completing the query.`,
+      ftsOutage(ctx),
+    );
+  }
+  const checked = fullTextEnvelope.safeParse(parsed);
+  if (!checked.success) {
+    const path = checked.error.issues[0]?.path ?? [];
+    if (path[0] === 'hits' && path[1] === 'total') {
+      throw serviceUnavailable(
+        `${FTS_UPSTREAM} returned results without a valid total.`,
+        ftsOutage(ctx),
+      );
+    }
+    if (path.includes('identifier')) {
+      throw serviceUnavailable(
+        `${FTS_UPSTREAM} returned a hit without a valid identifier.`,
+        ftsOutage(ctx),
+      );
+    }
+    if (path[0] === 'hits' && path[1] === 'hits') {
+      throw serviceUnavailable(
+        `${FTS_UPSTREAM} returned results whose hits are not a list of valid records.`,
+        ftsOutage(ctx),
+      );
+    }
+    throw serviceUnavailable(`${FTS_UPSTREAM} returned a malformed response.`, ftsOutage(ctx));
+  }
+  const { total, hits: rawHits } = checked.data.hits;
+  const hits: FullTextHit[] = rawHits.map(({ fields, highlight }) => {
+    const title = metaField(fields.meta_title);
+    const creator = metaField(fields.meta_creator);
+    const date = metaField(fields.meta_date);
+    const file = deriveDjvuFile(fields.file_basename, fields.filename);
+    return {
+      identifier: fields.identifier[0],
+      ...(title !== undefined ? { title } : {}),
+      ...(creator !== undefined ? { creator } : {}),
+      ...(date !== undefined ? { date } : {}),
+      ...(file !== undefined ? { file } : {}),
+      snippets: readSnippets(highlight),
+    };
+  });
+  return { hits, totalMatches: total };
+}

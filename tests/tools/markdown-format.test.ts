@@ -7,6 +7,7 @@ import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshot
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
+import { iaSearchFullText } from '@/mcp-server/tools/definitions/ia-search-full-text.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
 
@@ -73,6 +74,7 @@ describe('upstream Markdown syntax', () => {
       identifier: 'a',
       title: '*title*\n# data',
       rights: '<b>data</b>',
+      other_fields: [],
       file_count: 0,
       files: [],
     };
@@ -100,6 +102,7 @@ describe('upstream Markdown syntax', () => {
       publisher: '<i>Press</i>',
       volume: '*2*',
       description: ['# heading', '- item'],
+      other_fields: [],
       file_count: 0,
       files: [],
     };
@@ -115,6 +118,7 @@ describe('upstream Markdown syntax', () => {
       identifier: 'a',
       licenseurl: ['https://example.org/*a*', 'CC0 <1.0>'],
       rights: ['<b>one</b>', '[two](x)'],
+      other_fields: [],
       file_count: 0,
       files: [],
     };
@@ -134,12 +138,58 @@ describe('upstream Markdown syntax', () => {
       download_url: 'https://archive.org/download/a/a_b.mp3',
     };
     const block = firstTextBlock(
-      iaGetItem.format!({ identifier: 'a', file_count: 1, files: [file] }),
+      iaGetItem.format!({ identifier: 'a', other_fields: [], file_count: 1, files: [file] }),
     );
     expect(block.text).toContain(
       '\n- **a_b.mp3**: [https://archive.org/download/a/a_b.mp3](<https://archive.org/download/a/a_b.mp3>)\n  - **Title:** \\*Live\\* \\[set\\](x) \\<i>1\\</i>\\\n\\> quote\\\n1\\. not a list\n  - **Track:** \\`1\\`\n  - **Length:** \\| 06:21 \\|',
     );
     expect(file.title).toBe('*Live* [set](x) <i>1</i>\n> quote\n1. not a list');
+  });
+
+  it('escapes other_metadata keys and values and preserves list boundaries without altering structured values', () => {
+    const other_metadata = Object.create(null) as Record<string, string | string[]>;
+    other_metadata['*key*'] = '<i>val</i>\n- item';
+    other_metadata['a\n# b'] = ['*one*', '[two](x)'];
+    const item = {
+      identifier: 'a',
+      other_fields: ['*key*', 'a\n# b'],
+      other_metadata,
+      file_count: 0,
+      files: [],
+    };
+    const block = firstTextBlock(iaGetItem.format!(item));
+    expect(block.text).toBe(
+      '# a\n**Identifier:** a\n\n**Other Fields:**\n\n- \\*key\\*\n- a\\\n\\# b\n\n**\\*key\\*:** \\<i>val\\</i>\\\n\\- item\n**a\\\n\\# b:**\n\n- \\*one\\*\n- \\[two\\](x)\n\n**Files (0):**',
+    );
+    expect(other_metadata['*key*']).toBe('<i>val</i>\n- item');
+  });
+
+  it('escapes review fields outside ATX headings without altering structured values, and renders empty reviews', () => {
+    const reviews = [
+      {
+        title: '*Best* #1\nsecond',
+        reviewer: '_user_ [link](x)',
+        stars: 4,
+        date: '2004-04-09 <raw>',
+        body: 'Line 1\n<a href="https://example.org">x</a>\n> quote\n- item',
+      },
+      {},
+    ];
+    const block = firstTextBlock(
+      iaGetItem.format!({
+        identifier: 'a',
+        other_fields: [],
+        file_count: 0,
+        files: [],
+        num_reviews: 5,
+        reviews,
+      }),
+    );
+    expect(block.text).toBe(
+      '# a\n**Identifier:** a\n\n**Files (0):**\n\n**Reviews (showing 2 of 5):**\n\n**Title:** \\*Best\\* #1\\\nsecond\n**Reviewer:** \\_user\\_ \\[link\\](x)\n**Stars:** 4/5\n**Date:** 2004-04-09 \\<raw>\n**Body:** Line 1\\\n\\<a href="https://example.org">x\\</a>\\\n\\> quote\\\n\\- item\n\n(empty review)',
+    );
+    expect(block.text.split('\n').some((line) => /^#+\s/.test(line) && line !== '# a')).toBe(false);
+    expect(reviews[0]?.body).toBe('Line 1\n<a href="https://example.org">x</a>\n> quote\n- item');
   });
 
   it('renders capture URLs as links and escapes opaque resume keys', () => {
@@ -154,5 +204,36 @@ describe('upstream Markdown syntax', () => {
       { type: 'text', text: expect.stringContaining('**Resume Key:** \\*opaque\\*') },
     ]);
     expect(result.resume_key).toBe('*opaque*');
+  });
+
+  it('escapes full-text hit fields and snippets outside headings and tables without altering structured values', () => {
+    const result = {
+      total_matches: 12,
+      next_offset: 2,
+      hits: [
+        {
+          identifier: 'a_id',
+          title: '*Title*\n# not a heading',
+          creator: ['_Alice_', '[Bob](x)'],
+          date: '1920 <raw>',
+          file: 'dir/*vol* [1]_djvu.txt',
+          snippets: ['*star* _u_ | col | <tag>\n> quote\n# h1\n1. item', 'back\\slash'],
+        },
+        {
+          identifier: 'b',
+          title: ['*One*', '<i>Two</i>'],
+          snippets: [],
+        },
+      ],
+    };
+    const block = firstTextBlock(iaSearchFullText.format!(result));
+    expect(block.text).toBe(
+      '**Total Matches:** 12 (2 shown)\n**Next Offset:** 2\n\n\\*Title\\*\\\n\\# not a heading\n**Identifier:** a_id\n**Creator:**\n\n- \\_Alice\\_\n- \\[Bob\\](x)\n\n**Date:** 1920 \\<raw>\n**File:** dir/\\*vol\\* \\[1\\]\\_djvu.txt\n\n**Snippets:**\n\n- \\*star\\* \\_u\\_ \\| col \\| \\<tag>\\\n\\> quote\\\n\\# h1\\\n1\\. item\n- back\\slash\n\n## b\n**Title:**\n\n- \\*One\\*\n- \\<i>Two\\</i>\n\n**Identifier:** b\n',
+    );
+    expect(block.text.split('\n').some((line) => /^#+\s/.test(line) && line !== '## b')).toBe(
+      false,
+    );
+    expect(result.hits[0]?.snippets[0]).toBe('*star* _u_ | col | <tag>\n> quote\n# h1\n1. item');
+    expect(result.hits[0]?.title).toBe('*Title*\n# not a heading');
   });
 });

@@ -10,6 +10,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { LEGACY_NAMED_CHARACTER_REFERENCES } from '@/services/html-entities.js';
 import {
   descriptionToText,
   HtmlPage,
@@ -27,6 +28,12 @@ describe('streamed markup', () => {
     ['<tr><td><p>One</p></td><td><br>Two<br>Three</td>', 'One\tTwo\nThree'],
     [`&#${'0'.repeat(80)}65; &#x${'0'.repeat(80)}42;`, 'A B'],
     [`&#${'0'.repeat(80)}0;`, `&#${'0'.repeat(80)}0;`],
+    [`&#${'0'.repeat(80)}65 `, 'A'],
+    [`&#x${'0'.repeat(80)}42 `, 'B'],
+    [`&#${'0'.repeat(80)}0 `, `&#${'0'.repeat(80)}0`],
+    ['&notin; &notit; &noti; &notin &copy1 &amp ', '∉ ¬it; ¬i; ¬in ©1 &'],
+    ['&#183 &#xb7 &nbspEmail', '· · Email'],
+    [`&not${'a'.repeat(50)} &copy`, `¬${'a'.repeat(50)} ©`],
   ])('keeps text independent of every split in %s', (html, expected) => {
     for (let width = 1; width <= html.length; width++) {
       let text = '';
@@ -86,6 +93,212 @@ describe('htmlToText', () => {
     }
     expect(misread).toEqual([]);
   });
+});
+
+describe('htmlToText semicolon-free character references (#115)', () => {
+  const LATIN_1_NAMES =
+    'nbsp iexcl cent pound curren yen brvbar sect uml copy ordf laquo not shy reg macr ' +
+    'deg plusmn sup2 sup3 acute micro para middot cedil sup1 ordm raquo frac14 frac12 frac34 iquest ' +
+    'Agrave Aacute Acirc Atilde Auml Aring AElig Ccedil Egrave Eacute Ecirc Euml Igrave Iacute Icirc Iuml ' +
+    'ETH Ntilde Ograve Oacute Ocirc Otilde Ouml times Oslash Ugrave Uacute Ucirc Uuml Yacute THORN szlig ' +
+    'agrave aacute acirc atilde auml aring aelig ccedil egrave eacute ecirc euml igrave iacute icirc iuml ' +
+    'eth ntilde ograve oacute ocirc otilde ouml divide oslash ugrave uacute ucirc uuml yacute thorn yuml';
+  const EXPECTED_LEGACY: readonly (readonly [string, string])[] = [
+    ...LATIN_1_NAMES.split(' ').map((name, i) => [name, String.fromCodePoint(0xa0 + i)] as const),
+    ['amp', '&'],
+    ['lt', '<'],
+    ['gt', '>'],
+    ['quot', '"'],
+    ['AMP', '&'],
+    ['LT', '<'],
+    ['GT', '>'],
+    ['QUOT', '"'],
+    ['COPY', '©'],
+    ['REG', '®'],
+  ];
+
+  it('exports the exact 106 legacy named references without apos', () => {
+    expect(LEGACY_NAMED_CHARACTER_REFERENCES.size).toBe(106);
+    expect(LEGACY_NAMED_CHARACTER_REFERENCES.has('apos')).toBe(false);
+    expect([...LEGACY_NAMED_CHARACTER_REFERENCES.entries()]).toEqual(EXPECTED_LEGACY);
+  });
+
+  it('decodes all 106 legacy named references without a semicolon inside <pre>', () => {
+    expect(EXPECTED_LEGACY).toHaveLength(106);
+    for (const [name, expected] of EXPECTED_LEGACY) {
+      expect(htmlToText(`<pre>x&${name}y</pre>`), `x&${name}y`).toBe(`x${expected}y`);
+      expect(htmlToText(`<pre>&${name} x</pre>`), `&${name} x`).toBe(`${expected} x`);
+      // PageLines drops trailing whitespace with no text after it, so lone &nbsp matches &nbsp;.
+      expect(htmlToText(`<pre>&${name}</pre>`), `&${name}`).toBe(name === 'nbsp' ? '' : expected);
+    }
+    expect(htmlToText('<pre>&nbsp;</pre>')).toBe('');
+  });
+
+  it.each([
+    ['longest match with semicolon', '&notin;', '∉'],
+    ['unknown suffixed with semicolon falls back to legacy prefix', '&notit;', '¬it;'],
+    ['partial notin with semicolon', '&noti;', '¬i;'],
+    ['notin without semicolon', '&notin', '¬in'],
+    ['not with and without semicolon', '&not; &not', '¬ ¬'],
+    ['legacy name followed by digit', '&copy1', '©1'],
+    ['legacy name followed by digit and semicolon', '&copy1;', '©1;'],
+    ['legacy name ending in digit followed by digit', '&frac145', '¼5'],
+    ['longest semicolon-only name with semicolon', '&thetasym;', 'ϑ'],
+    ['longest semicolon-only name without semicolon', '&thetasym', '&thetasym'],
+    ['over-long name with semicolon stays verbatim', '&thetasym1;', '&thetasym1;'],
+    ['amp followed by space', 'a &amp b', 'a & b'],
+    ['nbsp followed by letters collapses in flow text', 'New User |&nbspEmail', 'New User | Email'],
+    [
+      'nbsp followed by letters stays NBSP in pre',
+      '<pre>a&nbspb&#160c</pre>',
+      'a\u{00a0}b\u{00a0}c',
+    ],
+    ['single pass with semicolon', '&amp;lt;', '&lt;'],
+    ['single pass without semicolon before lt;', '&amplt;', '&lt;'],
+    ['single pass chained &ampamp', '&ampamp', '&amp'],
+    ['adjacent legacy &amp&amp', '&amp&amp', '&&'],
+    ['decimal without semicolon', '&#65 &#183 &#183', 'A · ·'],
+    ['zero-padded decimal with and without semicolon', '&#000065; &#000065 ', 'A A'],
+    ['hex without semicolon', '&#x41 &#X41 &#xb7', 'A A ·'],
+    ['hex stops at non-hex letter', '&#x1f600g', '\u{1f600}g'],
+    ['Windows-1252 C1 without semicolon', '&#128 &#150 &#151 &#x80 ', '€ – — €'],
+    ['numeric zero stays verbatim', '&#0 &#00000 &#0;', '&#0 &#00000 &#0;'],
+    ['surrogates stay verbatim', '&#55296 &#xD800 &#xDFFF', '&#55296 &#xD800 &#xDFFF'],
+    [
+      'out-of-range and overflow stay verbatim',
+      '&#1114112 &#x110000 &#99999999999999999999',
+      '&#1114112 &#x110000 &#99999999999999999999',
+    ],
+    ['empty numeric openers stay verbatim', '&# &#x &#X &#; &#x; &123', '&# &#x &#X &#; &#x; &123'],
+    ['empty numeric opener directly before valid ref', '&#&amp &#x&amp &#0&amp', '&#& &#x& &#0&'],
+    [
+      'non-legacy names without semicolon stay verbatim',
+      '&hellip &alpha &apos &apos1;',
+      '&hellip &alpha &apos &apos1;',
+    ],
+    ['non-legacy names with semicolon decode', '&hellip; &apos;', "… '"],
+    ['case sensitivity without semicolon', '&NBSP &Copy &AMP &COPY &REG', '&NBSP &Copy & © ®'],
+    [
+      'prototype names without semicolon stay verbatim',
+      '&constructor &__proto__ &toString',
+      '&constructor &__proto__ &toString',
+    ],
+    ['title element decodes page text', '<title>A &amp B</title>', 'A & B'],
+    ['textarea element decodes page text', '<textarea>C &#183 D</textarea>', 'C · D'],
+  ])('handles %s', (_label, html, expected) => {
+    expect(htmlToText(html)).toBe(expected);
+  });
+
+  it('matches unsplit output at every 2-chunk and edge 3-chunk boundary', () => {
+    const cases: readonly (readonly [string, string])[] = [
+      ['&amp ', '&'],
+      ['&notin;', '∉'],
+      ['&notit;', '¬it;'],
+      ['&noti;', '¬i;'],
+      ['&notin', '¬in'],
+      ['&nbspEmail', 'Email'],
+      ['x&nbspEmail', 'x Email'],
+      ['&#183 ', '·'],
+      ['&#xb7 ', '·'],
+      [`&#${'0'.repeat(80)}65 `, 'A'],
+      [`&#${'0'.repeat(80)} `, `&#${'0'.repeat(80)}`],
+      [`&#x${'0'.repeat(80)}41g`, 'Ag'],
+      [`&#${'0'.repeat(80)}65&copy`, 'A©'],
+    ];
+    for (const [html, expected] of cases) {
+      for (let cut = 0; cut <= html.length; cut++) {
+        let out = '';
+        const page = new HtmlPage((run) => {
+          out += run;
+        });
+        page.push(html.slice(0, cut));
+        page.push(html.slice(cut));
+        page.finish(true);
+        expect(out, `cut ${cut} of ${html}`).toBe(expected);
+      }
+    }
+    const edgeChunks: readonly (readonly [readonly string[], string])[] = [
+      [[`&#${'0'.repeat(38)}`, '0', '65 '], 'A'],
+      [[`&#${'0'.repeat(58)}`, `${'0'.repeat(22)}65`, '<p>x'], 'A\nx'],
+      [[`&#${'0'.repeat(58)}`, `${'0'.repeat(22)}65`], 'A'],
+    ];
+    for (const [chunks, expected] of edgeChunks) {
+      let out = '';
+      const page = new HtmlPage((run) => {
+        out += run;
+      });
+      for (const chunk of chunks) page.push(chunk);
+      page.finish(true);
+      expect(out).toBe(expected);
+    }
+  });
+
+  it('keeps attribute values strictly semicolon-required', () => {
+    const html =
+      '<base href="http://example.com/?a=1&copy=1">' +
+      '<meta http-equiv="refresh" content="0;url=http://example.com/?a=1&section=2">' +
+      '<a href="http://example.com/?copy=1&section=2&amp;ok=1&#183">Support &amp Services</a>' +
+      '<span style="display&#58none">visible</span>' +
+      '<span hidden="until&#45found">still-hidden</span>' +
+      '<template shadowrootmode="&#111pen">template-hidden</template>';
+    const result = htmlToTextAndAnchors(html);
+    expect(result.baseHref).toBe('http://example.com/?a=1&copy=1');
+    expect(result.refresh).toBe('http://example.com/?a=1&section=2');
+    expect(result.anchors).toEqual([
+      {
+        href: 'http://example.com/?copy=1&section=2&ok=1&#183',
+        offset: 0,
+        text: 'Support & Services',
+      },
+    ]);
+    expect(result.text).toBe('Support & Services visible');
+  });
+
+  it('decodes captured 1997 Adobe and 1998 Excite snippets while preserving href query params', () => {
+    const adobe = '<A HREF="supportservice/main.html">Support &amp Services</A>';
+    expect(htmlToTextAndAnchors(adobe)).toMatchObject({
+      text: 'Support & Services',
+      anchors: [{ href: 'supportservice/main.html', offset: 0, text: 'Support & Services' }],
+    });
+
+    const excite =
+      '<a href=http://my.excite.com/?new&forward=http://my.excite.com/change/content&page=pfp>New&nbsp;User</a>&nbsp;|&nbsp<a href=http://www.mailexcite.com>Email</a>' +
+      '<p><font face=geneva,arial size=-1><a href="/relocate/co=home_PAL_bottom;http://talk.excite.com/communities/excite/pal/">PAL Instant Paging</a>\n' +
+      '</font>&#183<font face=geneva,arial size=-1>\n' +
+      '<a href="/relocate/co=home_ed_bottom;http://www.excite.com/direct/">Excite Direct</a></font></p>';
+    const parsed = htmlToTextAndAnchors(excite);
+    expect(parsed.text).toBe('New User | Email\nPAL Instant Paging · Excite Direct');
+    expect(parsed.anchors[0]?.href).toBe(
+      'http://my.excite.com/?new&forward=http://my.excite.com/change/content&page=pfp',
+    );
+  });
+
+  const fill = (unit: string, n: number): string =>
+    unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+
+  it.each([
+    ['bare &', (n: number) => fill('&', n)],
+    ['bare &#', (n: number) => fill('&#', n)],
+    ['short &x', (n: number) => fill('&x', n)],
+    ['short &a', (n: number) => fill('&a', n)],
+    ['unterminated &amp', (n: number) => fill('&amp', n)],
+    ['unterminated &notin', (n: number) => fill('&notin', n)],
+    ['unterminated &#0', (n: number) => fill('&#0', n)],
+    ['one long zero-padded numeric ref', (n: number) => `&#${'0'.repeat(n - 5)}65 `],
+    ['one long named prefix with semicolon', (n: number) => `&not${'a'.repeat(n - 5)};`],
+    ['one long line ending in a break', (n: number) => `${fill('&amp x', n - 2)}\ny`],
+    ['breaks throughout with &amp', (n: number) => fill('&amp  \r\n', n)],
+    ['breaks throughout with &#183', (n: number) => fill('&#183  \r\n', n)],
+  ])(
+    'decodes %s in linear time',
+    async (_label, build) => {
+      await expectLinearDoubling((n) => {
+        const html = build(n);
+        return () => htmlToText(html);
+      }, 0.001);
+    },
+    0,
+  );
 });
 
 describe('htmlToText lines (#66)', () => {
@@ -2164,6 +2377,10 @@ describe('descriptionToText character references', () => {
     '&#x110000;',
     'AT&T',
     '&copy 2004',
+    '?a=1&section=2',
+    'Support &amp Services',
+    '&#183 Excite Direct',
+    '&#x41',
   ])('passes %s through verbatim', (text) => {
     expect(descriptionToText(text)).toBe(text);
   });

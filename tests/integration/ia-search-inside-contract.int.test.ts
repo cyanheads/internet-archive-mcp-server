@@ -8,12 +8,18 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createInMemoryStorage,
+  createMockContext,
   type FetchMockResponder,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { iaSearchInside } from '@/mcp-server/tools/definitions/ia-search-inside.tool.js';
 import { initArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
+import {
+  getArchiveSearchService,
+  initArchiveSearchService,
+} from '@/services/archive-search/archive-search-service.js';
 import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
 
 const identifier = 'seattlecitydirec00seat';
@@ -48,6 +54,10 @@ const run = (input: Record<string, unknown> = {}) =>
 type Result = Awaited<ReturnType<typeof run>>;
 const text = (result: Result) =>
   result.content.flatMap((b) => (b.type === 'text' ? [b.text] : [])).join('\n');
+const noticeOf = (result: Result) => {
+  const sc = result.structuredContent;
+  return sc && typeof sc === 'object' && 'notice' in sc ? sc.notice : undefined;
+};
 function failure(result: Result, reason: string) {
   const contract = iaSearchInside.errors?.find((e) => e.reason === reason);
   if (!contract) throw Error(`Missing contract for ${reason}`);
@@ -107,6 +117,56 @@ describe('BookReader search inside', () => {
     expect(text(result)).toContain('seattlecitydirec00seat_djvu.txt');
     expect(text(result)).toContain('Total Matches:** 5');
     expect(text(result).match(/Printed page/g)).toHaveLength(1);
+  });
+
+  it.each([
+    ['\u{201C}Pemberley House\u{201D}', '"Pemberley House"'],
+    ['\u{00AB}Pemberley House\u{00BB}', '"Pemberley House"'],
+    ['\u{FF02}Pemberley House\u{FF02}', '"Pemberley House"'],
+    ['"the \u{201C}great\u{201D} war"', '"the \u{201C}great\u{201D} war"'],
+    ['5\u{201D} disk', '5\u{201D} disk'],
+  ])(
+    'normalizes typographic double quotes in q (%j -> %j) without adding effective_query',
+    async (rawQuery, expectedQ) => {
+      const id = 'prideprejudice00aust';
+      const prideHost = 'ia600609.us.archive.org';
+      metadata(
+        Response.json({
+          server: prideHost,
+          dir: `/7/items/${id}`,
+          metadata: { identifier: id },
+          files: [{ name: `${id}_djvu.txt`, format: 'DjVuTXT' }],
+        }),
+        id,
+      );
+      search(
+        Response.json({
+          ia: id,
+          q: expectedQ,
+          indexed: true,
+          matches: [
+            match(136, 'lose the influence of the <IA_FTS_MATCH>Pemberley House</IA_FTS_MATCH>'),
+            match(333, 'instantly caught by <IA_FTS_MATCH>Pemberley House</IA_FTS_MATCH>'),
+            match(342, 'that one spot of <IA_FTS_MATCH>Pemberley House</IA_FTS_MATCH>'),
+          ],
+        }),
+        prideHost,
+      );
+
+      const result = await run({ identifier: id, query: rawQuery });
+
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(2);
+      expect(new URL(http.calls[1]!.request.url).searchParams.get('q')).toBe(expectedQ);
+      expect(result.structuredContent).toMatchObject({ total_matches: 3 });
+      expect(result.structuredContent).not.toHaveProperty('effective_query');
+    },
+  );
+
+  it('documents typographic double-quote normalization on query without claiming effective_query', () => {
+    const description = iaSearchInside.input.shape.query.description ?? '';
+    expect(description).toContain('typographic double quotes');
+    expect(description).not.toContain('effective_query');
   });
 
   it.each([
@@ -387,5 +447,427 @@ describe('BookReader search inside', () => {
     );
     expect(text(answer)).toContain('stop search');
     expect(http.calls).toHaveLength(2);
+  });
+
+  describe('multi-volume (#113) and multi-word (#121) notices', () => {
+    const straboId = 'Strabo08Geography17AndIndex';
+    const straboFiles = [
+      'Strabo 01 Geography 1-2_djvu.txt',
+      'Strabo 02 Geography 3-5_djvu.txt',
+      'Strabo 03 Geography 6-7_djvu.txt',
+      'Strabo 04 Geography 8-9_djvu.txt',
+      'Strabo 05 Geography 10-12_djvu.txt',
+      'Strabo 06 Geography 13-14_djvu.txt',
+      'Strabo 07 Geography 15-16_djvu.txt',
+      'Strabo 08 Geography 17 and index_djvu.txt',
+    ].map((name) => ({ name, format: 'DjVuTXT' }));
+    const straboItem = {
+      server,
+      dir: `/30/items/${straboId}`,
+      metadata: { identifier: straboId },
+      files: straboFiles,
+    };
+    const volumeNotice = (count: number, sourceFile: string) =>
+      `This item lists ${count} DjVuTXT files; only "${sourceFile}" was searched. Call ia_get_item with format "DjVuTXT" to list them, then pass another filename as file to search it.`;
+    const missNotice =
+      'No matches in this volume\u{2019}s index. Drop a word the volume may not contain, check the spelling, or check the OCR with ia_get_text.';
+    const unquotedNotice =
+      'Each match can hold just one of the words; use double quotes to search for the phrase.';
+
+    it.each([
+      ['omitted file', {}],
+      ['empty file', { file: '' }],
+      ['spaces file', { file: '   ' }],
+      ['tab/newline file', { file: '\t\n' }],
+      ['details URL', { identifier: `https://archive.org/details/${straboId}` }],
+      ['metadata URL', { identifier: `https://archive.org/metadata/${straboId}/ignored` }],
+      ['embed URL', { identifier: `https://archive.org/embed/${straboId}/ignored` }],
+      ['download URL without file', { identifier: `https://archive.org/download/${straboId}/` }],
+      ['stream URL without file', { identifier: `https://archive.org/stream/${straboId}` }],
+      ['storage URL without file', { identifier: `https://${server}/30/items/${straboId}` }],
+    ])(
+      'emits multi-volume notice on %s without leaking internal keys or adding requests',
+      async (_label, overrides) => {
+        metadata(Response.json(straboItem), straboId);
+        search(Response.json({ indexed: true, matches: [] }));
+
+        const result = await run({ identifier: straboId, query: 'Elephantine', ...overrides });
+        const expected = `${missNotice} ${volumeNotice(8, 'Strabo 01 Geography 1-2_djvu.txt')}`;
+
+        expect(http.calls).toHaveLength(2);
+        expect(noticeOf(result)).toBe(expected);
+        expect(noticeOf(result)).not.toContain('source_file');
+        expect(noticeOf(result)).not.toContain('Try fewer terms');
+        expect(text(result)).toContain(escapeMarkdownInline(expected));
+        expect(result.structuredContent).not.toHaveProperty('volumeCount');
+        expect(result.structuredContent).not.toHaveProperty('query');
+
+        // Verify the raw handler return object itself strips internal fields (before Zod output parsing).
+        const parsed = iaSearchInside.input.parse({
+          identifier: straboId,
+          query: 'Elephantine',
+          ...overrides,
+        });
+        const rawReturn = await iaSearchInside.handler(
+          parsed,
+          createMockContext({ errors: iaSearchInside.errors }),
+        );
+        expect(Object.keys(rawReturn).sort()).toEqual([
+          'identifier',
+          'matches',
+          'source_file',
+          'total_matches',
+        ]);
+      },
+    );
+
+    it.each([
+      ['explicit first file', straboId, { file: 'Strabo 01 Geography 1-2_djvu.txt' }],
+      ['explicit later file', straboId, { file: 'Strabo 08 Geography 17 and index_djvu.txt' }],
+      [
+        'download URL naming file',
+        `https://archive.org/download/${straboId}/Strabo%2002%20Geography%203-5_djvu.txt`,
+        {},
+      ],
+      [
+        'download URL naming file + blank file',
+        `https://archive.org/download/${straboId}/Strabo%2002%20Geography%203-5_djvu.txt`,
+        { file: '   ' },
+      ],
+      [
+        'stream URL naming file + blank file',
+        `https://archive.org/stream/${straboId}/Strabo%2002%20Geography%203-5_djvu.txt`,
+        { file: '' },
+      ],
+      [
+        'storage URL naming file',
+        `https://${server}/30/items/${straboId}/Strabo%2002%20Geography%203-5_djvu.txt`,
+        {},
+      ],
+      [
+        'storage URL naming file + blank file',
+        `https://${server}/30/items/${straboId}/Strabo%2002%20Geography%203-5_djvu.txt`,
+        { file: ' ' },
+      ],
+    ])('omits multi-volume notice for %s', async (_label, targetId, overrides) => {
+      metadata(Response.json(straboItem), straboId);
+      search(Response.json({ indexed: true, matches: [match(1, 'Elephantine')] }));
+
+      const result = await run({ identifier: targetId, query: 'Elephantine', ...overrides });
+      expect(http.calls).toHaveLength(2);
+      expect(noticeOf(result)).toBeUndefined();
+      expect(result.structuredContent).not.toHaveProperty('volumeCount');
+      expect(result.structuredContent).not.toHaveProperty('query');
+    });
+
+    it.each([
+      ['complete single DjVuTXT', [{ name: 'one_djvu.txt', format: 'DjVuTXT' }], 1, undefined],
+      [
+        'single readable DjVuTXT with malformed/unreadable siblings on incomplete manifest',
+        [
+          null,
+          'bad',
+          { format: 'DjVuTXT' },
+          { name: '', format: 'DjVuTXT' },
+          { name: `${String.fromCharCode(0xd800)}_djvu.txt`, format: 'DjVuTXT' },
+          { name: 'one_djvu.txt', format: 'DjVuTXT' },
+        ],
+        10,
+        undefined,
+      ],
+      [
+        'two readable DjVuTXT (mixed case) plus malformed sibling on incomplete manifest',
+        [
+          { name: 'one_djvu.txt', format: 'DjVuTXT' },
+          { format: 'DjVuTXT' },
+          { name: 'two_djvu.txt', format: 'djvutxt' },
+        ],
+        10,
+        2,
+      ],
+      [
+        'one public plus one private DjVuTXT (both are readable manifest entries)',
+        [
+          { name: 'one_djvu.txt', format: 'DjVuTXT' },
+          { name: 'two_djvu.txt', format: 'DjVuTXT', private: 'true' },
+        ],
+        2,
+        2,
+      ],
+      [
+        'one public plus one private DjVuTXT on incomplete manifest',
+        [
+          null,
+          { name: 'one_djvu.txt', format: 'DjVuTXT' },
+          { name: 'two_djvu.txt', format: 'DjVuTXT', private: 'true' },
+        ],
+        8,
+        2,
+      ],
+    ])(
+      'counts only readable manifest DjVuTXT entries: %s',
+      async (_label, files, filesCount, expectedCount) => {
+        metadata(Response.json({ ...item, files, files_count: filesCount }));
+        search(Response.json({ indexed: true, matches: [match(1, 'Abrahamsen')] }));
+
+        const result = await run({ query: 'Abrahamsen' });
+        if (expectedCount === undefined) {
+          expect(noticeOf(result)).toBeUndefined();
+        } else {
+          expect(noticeOf(result)).toBe(volumeNotice(expectedCount, 'one_djvu.txt'));
+        }
+      },
+    );
+
+    it('keeps Markdown metacharacters in source_file raw in structuredContent.notice and escaped in content[]', async () => {
+      const special = 'Vol *1* [a]_djvu.txt';
+      metadata(
+        Response.json({
+          ...item,
+          files: [
+            { name: special, format: 'DjVuTXT' },
+            { name: 'Vol 2_djvu.txt', format: 'DjVuTXT' },
+          ],
+        }),
+      );
+      search(Response.json({ indexed: true, matches: [match(1, 'Abrahamsen')] }));
+
+      const result = await run({ query: 'Abrahamsen' });
+      const expected = volumeNotice(2, special);
+      expect(noticeOf(result)).toBe(expected);
+      expect(text(result)).toContain(escapeMarkdownInline(expected));
+      expect(text(result)).not.toContain(special);
+    });
+
+    it.each([
+      ['space-separated', 'Pemberley House'],
+      ['tab-separated', 'Pemberley\tHouse'],
+      ['newline-separated', 'Pemberley\nHouse'],
+      ['padded multi-word', '  Pemberley   House  '],
+      ['unmatched typographic quote', '5\u{201D} disk'],
+    ])('emits unquoted multi-word notice on hit for %s query (%j)', async (_label, rawQuery) => {
+      metadata(Response.json(item));
+      search(Response.json({ indexed: true, matches: [match(1, 'hit')] }));
+
+      const result = await run({ query: rawQuery });
+      expect(http.calls).toHaveLength(2);
+      expect(noticeOf(result)).toBe(unquotedNotice);
+      expect(text(result)).toContain(escapeMarkdownInline(unquotedNotice));
+      expect(result.structuredContent).not.toHaveProperty('query');
+    });
+
+    it.each([
+      ['single token', 'Pemberley'],
+      ['padded single token', '  Pemberley  '],
+      ['tab/newline padded single token', '\tPemberley\n'],
+      ['straight-quoted phrase', '"Pemberley House"'],
+      ['mixed unquoted + quoted', 'Pemberley "House"'],
+      ['mixed quoted + unquoted', '"Pemberley" House'],
+      ['straight quotes around curly quotes', '"the \u{201C}great\u{201D} war"'],
+      ['curly double quotes', '\u{201C}Pemberley House\u{201D}'],
+      ['low-high curly double quotes', '\u{201E}Pemberley House\u{201C}'],
+      ['guillemets', '\u{00AB}Pemberley House\u{00BB}'],
+      ['reversed guillemets', '\u{00BB}Pemberley House\u{00AB}'],
+      ['fullwidth double quotes', '\u{FF02}Pemberley House\u{FF02}'],
+      ['mixed unquoted + curly quoted', 'Pemberley \u{201C}House\u{201D}'],
+      ['padded curly double quotes', '  \u{201C}Pemberley House\u{201D}  '],
+    ])('omits unquoted multi-word notice on hit for %s (%j)', async (_label, rawQuery) => {
+      metadata(Response.json(item));
+      search(Response.json({ indexed: true, matches: [match(1, 'hit')] }));
+
+      const result = await run({ query: rawQuery });
+      expect(http.calls).toHaveLength(2);
+      expect(noticeOf(result)).toBeUndefined();
+    });
+
+    it('orders clamp, outcome, unquoted multi-word, and multi-volume notices on a clamped multi-volume hit', async () => {
+      metadata(Response.json(straboItem), straboId);
+      search(
+        Response.json({
+          indexed: true,
+          matches: Array.from({ length: 2005 }, (_, i) => match(1, `hit ${i}`)),
+        }),
+      );
+
+      const result = await run({
+        identifier: straboId,
+        query: 'Pemberley House',
+        limit: 3000,
+      });
+      const expected = [
+        'limit 3000 is above the cap of 2,000 per call.',
+        'Pass offset 2000 for the next page.',
+        unquotedNotice,
+        volumeNotice(8, 'Strabo 01 Geography 1-2_djvu.txt'),
+      ].join(' ');
+      expect(noticeOf(result)).toBe(expected);
+      expect(text(result)).toContain(escapeMarkdownInline(expected));
+    });
+
+    it('omits unquoted multi-word notice and keeps volume notice last on miss and past-end empty pages', async () => {
+      metadata(Response.json(straboItem), straboId);
+      search(Response.json({ indexed: true, matches: [] }));
+      const miss = await run({ identifier: straboId, query: 'Pemberley zzzqqq' });
+      expect(noticeOf(miss)).toBe(
+        `${missNotice} ${volumeNotice(8, 'Strabo 01 Geography 1-2_djvu.txt')}`,
+      );
+      expect(noticeOf(miss)).not.toContain('double quotes');
+
+      http.reset();
+      metadata(Response.json(straboItem), straboId);
+      search(Response.json({ indexed: true, matches: [match(1), match(2), match(3)] }));
+      const pastEnd = await run({ identifier: straboId, query: 'Pemberley House', offset: 3 });
+      expect(noticeOf(pastEnd)).toBe(
+        `Offset 3 is past the last match. Use an offset below 3. ${volumeNotice(8, 'Strabo 01 Geography 1-2_djvu.txt')}`,
+      );
+      expect(noticeOf(pastEnd)).not.toContain('double quotes');
+
+      http.reset();
+      metadata(Response.json(item));
+      search(Response.json({ indexed: true, matches: [] }));
+      const singleMiss = await run({ query: 'Pemberley zzzqqq' });
+      expect(noticeOf(singleMiss)).toBe(missNotice);
+    });
+  });
+
+  describe('case-insensitive identifier lookup (#117)', () => {
+    const appConfig = { mcpServerVersion: '0.0.0-test' } as AppConfig;
+
+    beforeAll(() => {
+      initArchiveSearchService(appConfig, createInMemoryStorage());
+      const searchSvc = getArchiveSearchService();
+      initArchiveMetadataService(appConfig, createInMemoryStorage(), (value, ctx, deadline) =>
+        searchSvc.lookupIdentifiers(value, ctx, deadline),
+      );
+    });
+
+    afterAll(() => {
+      initArchiveMetadataService(appConfig, createInMemoryStorage());
+    });
+
+    const routeLookup = (numFound: number, ids: string[]) =>
+      http.route({
+        match: (r) => r.url.startsWith('https://archive.org/advancedsearch.php?'),
+        respond: () =>
+          Response.json({
+            response: { numFound, start: 0, docs: ids.map((id) => ({ identifier: id })) },
+          }),
+      });
+
+    it('resolves a single different-case match, uses stored identifier everywhere, and prepends correction notice first', async () => {
+      const stored = 'Strabo_08_Geo';
+      const requested = 'strabo_08_geo';
+      metadata(Response.json({}), requested);
+      routeLookup(1, [stored]);
+      metadata(
+        Response.json({
+          server,
+          dir: `/25/items/${stored}`,
+          metadata: { identifier: stored },
+          files: [
+            { name: 'Vol1_djvu.txt', format: 'DjVuTXT' },
+            { name: 'Vol2_djvu.txt', format: 'DjVuTXT' },
+          ],
+        }),
+        stored,
+      );
+      search(
+        Response.json({
+          indexed: true,
+          ia: stored,
+          matches: Array.from({ length: 2001 }, () => match(1, 'hit')),
+        }),
+      );
+
+      const result = await run({ identifier: requested, query: 'Pemberley House', limit: 3000 });
+      expect(http.calls).toHaveLength(4);
+      const brUrl = new URL(http.calls[3]!.request.url);
+      expect(brUrl.searchParams.get('item_id')).toBe(stored);
+      expect(brUrl.searchParams.get('path')).toBe(`/25/items/${stored}`);
+      expect(result.structuredContent).toMatchObject({
+        identifier: stored,
+        source_file: 'Vol1_djvu.txt',
+        total_matches: 2001,
+      });
+      expect(result.structuredContent).not.toHaveProperty('query');
+      expect(result.structuredContent).not.toHaveProperty('volumeCount');
+      const expected = [
+        `No item is named "${requested}"; identifiers are case-sensitive, so this searched "${stored}".`,
+        'limit 3000 is above the cap of 2,000 per call.',
+        'Pass offset 2000 for the next page.',
+        'Each match can hold just one of the words; use double quotes to search for the phrase.',
+        'This item lists 2 DjVuTXT files; only "Vol1_djvu.txt" was searched. Call ia_get_item with format "DjVuTXT" to list them, then pass another filename as file to search it.',
+      ].join(' ');
+      expect(noticeOf(result)).toBe(expected);
+      expect(text(result)).toContain(escapeMarkdownInline(expected));
+      expect(text(result)).toContain(
+        `https://archive.org/details/${stored}/Vol1/page/leaf1/mode/1up`,
+      );
+    });
+
+    it('skips lookup when is_dark is true', async () => {
+      metadata(Response.json({ is_dark: true }), 'darkitem');
+      const result = await run({ identifier: 'darkitem' });
+      expect(http.calls).toHaveLength(1);
+      failure(result, 'item_not_found');
+    });
+
+    it('keeps item_not_found with candidates in recovery.hint on multiple matches', async () => {
+      metadata(Response.json({}), 'foobar');
+      routeLookup(2, ['FooBar', 'FOOBAR']);
+      const result = await run({ identifier: 'foobar' });
+      expect(http.calls).toHaveLength(2);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message: 'Item "foobar" not found in the Internet Archive.',
+          data: {
+            reason: 'item_not_found',
+            identifier: 'foobar',
+            recovery: {
+              hint: 'Identifiers are case-sensitive; try one of the matching identifiers: "FooBar", "FOOBAR".',
+            },
+          },
+        },
+      });
+    });
+
+    it('preserves item_not_found on lookup failure and propagates caller cancellation', async () => {
+      metadata(Response.json({}), 'foobar');
+      http.route({
+        match: (r) => r.url.startsWith('https://archive.org/advancedsearch.php?'),
+        respond: () => new Response('down', { status: 503 }),
+      });
+      const failed = await run({ identifier: 'foobar' });
+      expect(http.calls).toHaveLength(2);
+      failure(failed, 'item_not_found');
+
+      http.reset();
+      metadata(Response.json({}), 'foobar');
+      const controller = new AbortController();
+      http.route({
+        match: (r) => r.url.startsWith('https://archive.org/advancedsearch.php?'),
+        respond: (req) =>
+          new Promise((_, reject) => {
+            req.signal.addEventListener('abort', () => reject(req.signal.reason));
+          }),
+      });
+      const pending = runToolContract(
+        iaSearchInside,
+        { identifier: 'foobar', query },
+        { context: { signal: controller.signal } },
+      );
+      await vi.waitFor(() => expect(http.calls).toHaveLength(2));
+      controller.abort();
+      const cancelled = await pending;
+      expect(cancelled.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+    });
+
+    it('documents case-sensitive lookup in identifier and enrichment.notice descriptions', () => {
+      expect(iaSearchInside.input.shape.identifier.description).toContain('case-sensitive');
+      expect(iaSearchInside.enrichment?.notice.description).toContain('letter case');
+    });
   });
 });

@@ -44,7 +44,7 @@ export const iaGetText = tool('ia_get_text', {
       .trim()
       .min(1, 'Must not be blank — provide an item identifier from ia_search_items.')
       .describe(
-        'Internet Archive item identifier, e.g. "prideprejudice00aust" (Pride and Prejudice), from ia_search_items results; or an archive.org item URL, such as https://archive.org/details/prideprejudice00aust or its download, stream, metadata, or embed form, read as the identifier it names. A download, stream, or storage-node URL naming a file reads that file when file is omitted.',
+        'Internet Archive item identifier, e.g. "prideprejudice00aust" (Pride and Prejudice), from ia_search_items results; or an archive.org item URL, such as https://archive.org/details/prideprejudice00aust or its download, stream, metadata, or embed form, read as the identifier it names. A download, stream, or storage-node URL naming a file reads that file when file is omitted. Identifiers are case-sensitive; when an item is not found, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (naming the stored identifier in notice), or lists candidates in the error recovery hint when several match.',
       ),
     max_chars: z
       .number()
@@ -81,7 +81,7 @@ export const iaGetText = tool('ia_get_text', {
       .trim()
       .optional()
       .describe(
-        "A literal phrase of at most 500 characters to find in the file read; the page then starts at its first match at or after char_offset or the continuation's position. Letters match regardless of case, one character to one (ß never matches ss); a whitespace run in the phrase matches any whitespace run in the text, line breaks included; every other character matches itself. OCR misreads and words hyphenated across line ends break a phrase, so prefer a short, distinctive one. Blank is omitted.",
+        "A literal phrase of at most 500 characters to find in the file read; the page then starts at its first match at or after char_offset or the continuation's position. Letters match regardless of case, one character to one (ß never matches ss); a whitespace run in the phrase matches any whitespace run in the text, line breaks included; straight and curly single quotes and modifier apostrophe (' \u{2018} \u{2019} \u{201a} \u{201b} \u{02bc}), straight and curly double quotes (\" \u{201c} \u{201d} \u{201e} \u{201f}), and dashes and minus (- \u{2010} \u{2011} \u{2012} \u{2013} \u{2014} \u{2015} \u{2212}: hyphen-minus, hyphen, non-breaking hyphen, figure dash, en dash, em dash, horizontal bar, minus) match one another within each group, one character to one (returned text is unchanged); every other character (including primes, backtick, guillemets, fullwidth quotes, and accents) matches itself. OCR misreads and words hyphenated across line ends break a phrase, so prefer a short, distinctive one. Blank is omitted.",
       ),
   }),
 
@@ -128,7 +128,7 @@ export const iaGetText = tool('ia_get_text', {
       .string()
       .optional()
       .describe(
-        "Explains a max_chars clamp; why efficient continuation is unavailable, with the char_offset to continue from; that a char_offset above 0, read without find, is at or past the end of source_file, giving the file's length in characters; that find matched nothing from char_offset to the end of source_file; or — when file was omitted — how many readable text files the item holds and how to list them.",
+        "Explains an identifier matched under a different letter case (naming both spellings); a max_chars clamp; why efficient continuation is unavailable, with the char_offset to continue from; that a char_offset above 0, read without find, is at or past the end of source_file, giving the file's length in characters; that find matched nothing from char_offset to the end of source_file; or — when file was omitted — how many readable text files the item holds and how to list them.",
       ),
   },
 
@@ -243,7 +243,7 @@ export const iaGetText = tool('ia_get_text', {
     });
 
     ctx.log.info('Text content retrieved', {
-      identifier: item.identifier,
+      identifier: result.identifier,
       sourceFile: result.sourceFile,
       sourceFileBytes: result.sourceFileBytes,
       sliceChars: result.text.length,
@@ -252,9 +252,14 @@ export const iaGetText = tool('ia_get_text', {
 
     // One string: a later ctx.enrich.notice() call replaces an earlier one.
     const notices: string[] = [];
+    if (result.identifier !== item.identifier) {
+      notices.push(
+        `No item is named "${item.identifier}"; identifiers are case-sensitive, so this read "${result.identifier}".`,
+      );
+    }
     if (find !== undefined && result.matchOffset === undefined) {
       notices.push(
-        `No match for find in "${result.sourceFile}" from char_offset ${result.charOffset.toLocaleString('en-US')} to its end. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`,
+        `No match for find in "${result.sourceFile}" from char_offset ${result.charOffset.toLocaleString('en-US')} to its end. Straight and curly quotes and dash variants match each other; other punctuation must match exactly. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`,
       );
     }
     // totalChars comes only with a page read to the end without find; the empty page at 0 of an empty file needs no notice.

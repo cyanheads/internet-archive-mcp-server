@@ -160,6 +160,7 @@ describe('a field of 150,000 values through format()', () => {
       iaGetItem.format!({
         identifier: 'x',
         subject: values,
+        other_fields: [],
         file_count: 0,
         files: [],
       }),

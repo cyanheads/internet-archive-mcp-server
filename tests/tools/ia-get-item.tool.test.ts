@@ -34,7 +34,10 @@ const structuredNames = (result: ToolResult): string[] =>
 const renderedNames = (result: ToolResult): string[] =>
   [...contentText(result).matchAll(/^- \*\*(.+?)\*\*/gm)].map((m) => m[1] as string);
 
-vi.mock('@/services/archive-metadata/archive-metadata-service.js', () => ({
+vi.mock('@/services/archive-metadata/archive-metadata-service.js', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('@/services/archive-metadata/archive-metadata-service.js')
+  >()),
   getArchiveMetadataService: vi.fn(),
 }));
 
@@ -62,6 +65,7 @@ const fullItem = {
     collection: ['gutenberg', 'opensource'],
     licenseurl: 'https://creativecommons.org/publicdomain/zero/1.0/',
     language: 'English',
+    other_fields: [],
   },
   files: [
     {
@@ -102,7 +106,7 @@ describe('iaGetItem', () => {
 
   it('handles sparse metadata — optional fields absent', async () => {
     mockService.getItem.mockResolvedValue({
-      metadata: { identifier: 'sparse-id' },
+      metadata: { identifier: 'sparse-id', other_fields: [] },
       files: [],
     });
 
@@ -157,6 +161,7 @@ describe('iaGetItem', () => {
       metadata: {
         identifier: 'array-desc-item',
         description: ['First description sentence.', 'Second description sentence.'],
+        other_fields: [],
       },
       files: [],
     });
@@ -176,6 +181,7 @@ describe('iaGetItem', () => {
       metadata: {
         identifier: 'string-desc-item',
         description: 'A single description.',
+        other_fields: [],
       },
       files: [],
     });
@@ -193,6 +199,7 @@ describe('iaGetItem', () => {
         identifier: 'multi-author',
         creator: ['Author A', 'Author B'],
         subject: ['subject1', 'subject2'],
+        other_fields: [],
       },
       files: [],
     });
@@ -251,6 +258,7 @@ describe('iaGetItem', () => {
         mediatype: 'texts',
         date: '1813',
         language: 'English',
+        other_fields: [],
         file_count: 1,
         files: [
           {
@@ -274,6 +282,7 @@ describe('iaGetItem', () => {
     it('falls back to identifier in title when title is absent', () => {
       const output = {
         identifier: 'no-title-id',
+        other_fields: [],
         file_count: 0,
         files: [],
       };
@@ -287,6 +296,7 @@ describe('iaGetItem', () => {
         identifier: 'test',
         subject: ['s1', 's2'],
         collection: ['c1', 'c2'],
+        other_fields: [],
         file_count: 0,
         files: [],
       };
@@ -299,7 +309,13 @@ describe('iaGetItem', () => {
     it('renders each value of a list description as its own item, keeping its line breaks', () => {
       const render = (description: string[]) =>
         (
-          iaGetItem.format!({ identifier: 'x', description, file_count: 0, files: [] })[0] as {
+          iaGetItem.format!({
+            identifier: 'x',
+            description,
+            other_fields: [],
+            file_count: 0,
+            files: [],
+          })[0] as {
             text: string;
           }
         ).text;
@@ -321,6 +337,7 @@ describe('iaGetItem', () => {
           identifier: 'x',
           description:
             '-from IMDB <a href="http://www.imdb.com/title/tt0092792/" rel="nofollow"></a>',
+          other_fields: [],
           file_count: 0,
           files: [],
         })[0] as { text: string }
@@ -332,7 +349,13 @@ describe('iaGetItem', () => {
 
     it('renders an image_count of 0, which structuredContent carries', () => {
       const text = (
-        iaGetItem.format!({ identifier: 'x', image_count: 0, file_count: 0, files: [] })[0] as {
+        iaGetItem.format!({
+          identifier: 'x',
+          image_count: 0,
+          other_fields: [],
+          file_count: 0,
+          files: [],
+        })[0] as {
           text: string;
         }
       ).text;
@@ -348,6 +371,7 @@ describe('iaGetItem', () => {
           date: '1894',
           collection: ['americana'],
           description: ['A novel.'],
+          other_fields: [],
           file_count: 0,
           files: [],
         })[0] as { text: string }
@@ -514,6 +538,7 @@ describe('iaGetItem', () => {
         metadata: {
           identifier: 'protestant-review_1938-01_15_1',
           language: ['German', 'English', 'French'],
+          other_fields: [],
         },
         files: [],
       });
@@ -535,7 +560,7 @@ describe('iaGetItem', () => {
 
     it('keeps a single language a plain string, not a one-element array', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'prideprejudice00aust', language: 'eng' },
+        metadata: { identifier: 'prideprejudice00aust', language: 'eng', other_fields: [] },
         files: [],
       });
 
@@ -547,7 +572,7 @@ describe('iaGetItem', () => {
     });
 
     it('accepts both shapes in the declared output schema', () => {
-      const base = { identifier: 'x', file_count: 0, files: [] };
+      const base = { identifier: 'x', other_fields: [] as string[], file_count: 0, files: [] };
       expect(iaGetItem.output.parse({ ...base, language: ['a', 'b'] }).language).toEqual([
         'a',
         'b',
@@ -563,6 +588,7 @@ describe('iaGetItem', () => {
           identifier: '00hamigoog',
           title: ['Afganistan ', 'Афганистанъ '],
           date: ['1908', '1909'],
+          other_fields: [],
         },
         files: [],
       });
@@ -584,6 +610,7 @@ describe('iaGetItem', () => {
           identifier: 'prideprejudice00aust',
           title: 'Pride and prejudice',
           date: '1894',
+          other_fields: [],
         },
         files: [],
       });
@@ -601,7 +628,13 @@ describe('iaGetItem', () => {
     it('keeps a title holding a line break out of the heading', () => {
       const render = (title: string[]) =>
         (
-          iaGetItem.format!({ identifier: 'x', title, file_count: 0, files: [] })[0] as {
+          iaGetItem.format!({
+            identifier: 'x',
+            title,
+            other_fields: [],
+            file_count: 0,
+            files: [],
+          })[0] as {
             text: string;
           }
         ).text;
@@ -612,7 +645,7 @@ describe('iaGetItem', () => {
     });
 
     it('accepts both shapes in the declared output schema', () => {
-      const base = { identifier: 'x', file_count: 0, files: [] };
+      const base = { identifier: 'x', other_fields: [] as string[], file_count: 0, files: [] };
       expect(
         iaGetItem.output.parse({ ...base, title: ['a', 'b'], date: ['1', '2'] }),
       ).toMatchObject({ title: ['a', 'b'], date: ['1', '2'] });
@@ -637,6 +670,7 @@ describe('iaGetItem', () => {
         volume: '2',
         access_restricted: true,
         image_count: 354,
+        other_fields: [],
       },
       files: [
         {
@@ -696,7 +730,7 @@ describe('iaGetItem', () => {
 
     it('omits every field the item lacks on both surfaces', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'sparse-id' },
+        metadata: { identifier: 'sparse-id', other_fields: [] },
         files: [{ name: 'a.pdf', downloadUrl: 'https://archive.org/download/sparse-id/a.pdf' }],
       });
 
@@ -722,6 +756,10 @@ describe('iaGetItem', () => {
         'taper',
         'transferer',
         'notes',
+        'possible_copyright_status',
+        'other_metadata',
+        'num_reviews',
+        'reviews',
       ]) {
         expect(sc).not.toHaveProperty(key);
       }
@@ -746,13 +784,16 @@ describe('iaGetItem', () => {
         'Taper',
         'Transferer',
         'Notes',
+        'Possible Copyright Status',
+        'Other Fields',
+        'Reviews',
       ]) {
         expect(text).not.toContain(label);
       }
     });
 
     it('accepts a single value or a list for publisher, isbn, oclc_id, and lccn', () => {
-      const base = { identifier: 'x', file_count: 0, files: [] };
+      const base = { identifier: 'x', other_fields: [] as string[], file_count: 0, files: [] };
       const lists = {
         publisher: ['a', 'b'],
         isbn: ['1', '2'],
@@ -778,7 +819,13 @@ describe('iaGetItem', () => {
     /** format() text for one output with no files. */
     const render = (fields: Record<string, unknown>) =>
       (
-        iaGetItem.format!({ identifier: 'x', file_count: 0, files: [], ...fields })[0] as {
+        iaGetItem.format!({
+          identifier: 'x',
+          other_fields: [],
+          file_count: 0,
+          files: [],
+          ...fields,
+        })[0] as {
           text: string;
         }
       ).text;
@@ -796,6 +843,7 @@ describe('iaGetItem', () => {
           volume: ['1931', '18'],
           openlibrary_edition: ['OL1M', 'OL2M'],
           openlibrary_work: ['OL1W', 'OL2W'],
+          other_fields: [],
         },
         files: [],
       });
@@ -866,7 +914,7 @@ describe('iaGetItem', () => {
     });
 
     it('accepts a single value or a list for each of the six fields', () => {
-      const base = { identifier: 'x', file_count: 0, files: [] };
+      const base = { identifier: 'x', other_fields: [] as string[], file_count: 0, files: [] };
       for (const key of WIDENED) {
         expect(iaGetItem.output.parse({ ...base, [key]: ['a', 'b'] })).toHaveProperty(key, [
           'a',
@@ -901,6 +949,7 @@ describe('iaGetItem', () => {
           source: 'Matrix (see notes)',
           publicdate: '2004-04-09 14:43:28',
           item_last_updated: '2026-09-30T18:06:43Z',
+          other_fields: [],
         },
         files: [
           {
@@ -947,6 +996,7 @@ describe('iaGetItem', () => {
           publicdate: '2007-07-26 11:49:20',
           addeddate: '2007-07-26 11:49:10',
           language: 'eng',
+          other_fields: [],
         },
         files: [],
       });
@@ -961,6 +1011,7 @@ describe('iaGetItem', () => {
         'publicdate',
         'addeddate',
         'language',
+        'other_fields',
         'file_count',
         'files',
       ]);
@@ -975,7 +1026,12 @@ describe('iaGetItem', () => {
 
     it('omits either date the record lacks, on both surfaces, and the call succeeds', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'openmind_ep431', date: '2020', addeddate: '2020-01-02' },
+        metadata: {
+          identifier: 'openmind_ep431',
+          date: '2020',
+          addeddate: '2020-01-02',
+          other_fields: [],
+        },
         files: [],
       });
 
@@ -990,7 +1046,11 @@ describe('iaGetItem', () => {
 
     it('lists each value of a list-valued publicdate', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'x', publicdate: ['2007-07-26 11:49:20', '2008-01-01 00:00:00'] },
+        metadata: {
+          identifier: 'x',
+          publicdate: ['2007-07-26 11:49:20', '2008-01-01 00:00:00'],
+          other_fields: [],
+        },
         files: [],
       });
 
@@ -1034,14 +1094,20 @@ describe('iaGetItem', () => {
     /** format() text for one output; files carry only their name and URL unless given more. */
     const render = (fields: Record<string, unknown>) =>
       (
-        iaGetItem.format!({ identifier: GD, file_count: 0, files: [], ...fields })[0] as {
+        iaGetItem.format!({
+          identifier: GD,
+          other_fields: [],
+          file_count: 0,
+          files: [],
+          ...fields,
+        })[0] as {
           text: string;
         }
       ).text;
 
     it('returns each file’s title, track, and length on both surfaces, a nested item per detail', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: GD, title: 'Grateful Dead Live at Barton Hall' },
+        metadata: { identifier: GD, title: 'Grateful Dead Live at Barton Hall', other_fields: [] },
         files: [
           {
             name: 'gd77-05-08eaton-d1t01.mp3',
@@ -1161,6 +1227,7 @@ describe('iaGetItem', () => {
           mediatype: 'audio',
           openlibrary_work: 'OL66554W',
           runtime: '13:06:44',
+          other_fields: [],
         },
         files: [],
       });
@@ -1176,6 +1243,7 @@ describe('iaGetItem', () => {
         'mediatype',
         'openlibrary_work',
         'runtime',
+        'other_fields',
         'file_count',
         'files',
       ]);
@@ -1187,7 +1255,12 @@ describe('iaGetItem', () => {
 
     it('lists each value of a list runtime, through output validation', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'x', runtime: ['00:03:09', '27 min 13 sec'], image_count: 2 },
+        metadata: {
+          identifier: 'x',
+          runtime: ['00:03:09', '27 min 13 sec'],
+          image_count: 2,
+          other_fields: [],
+        },
         files: [],
       });
 
@@ -1240,6 +1313,7 @@ describe('iaGetItem', () => {
       expect(() =>
         iaGetItem.output.parse({
           identifier: 'x',
+          other_fields: [],
           file_count: 1,
           files: [{ name: 'a', download_url: 'u', track: 1 }],
         }),
@@ -1271,7 +1345,13 @@ describe('iaGetItem', () => {
     /** format() text for one output with no files. */
     const render = (fields: Record<string, unknown>) =>
       (
-        iaGetItem.format!({ identifier: 'x', file_count: 0, files: [], ...fields })[0] as {
+        iaGetItem.format!({
+          identifier: 'x',
+          other_fields: [],
+          file_count: 0,
+          files: [],
+          ...fields,
+        })[0] as {
           text: string;
         }
       ).text;
@@ -1292,6 +1372,7 @@ describe('iaGetItem', () => {
           transferer: 'Jeff Stevenson',
           notes:
             "Notes:10 Feet From Stage=Great Instrement Pickup,\nVocals A Bit Lower Than Moore's Copy.\nProbably Lost 3-4 Sec's \nif Anyone Wants To  Matrix This Feel Free, I'd Love To Hear It!",
+          other_fields: [],
         },
         files: [],
       });
@@ -1313,6 +1394,7 @@ describe('iaGetItem', () => {
           'notes',
           "Notes:10 Feet From Stage=Great Instrement Pickup,\nVocals A Bit Lower Than Moore's Copy.\nProbably Lost 3-4 Sec's \nif Anyone Wants To  Matrix This Feel Free, I'd Love To Hear It!",
         ],
+        ['other_fields', []],
         ['file_count', 0],
         ['files', []],
       ]);
@@ -1336,6 +1418,7 @@ describe('iaGetItem', () => {
           transferer: 'Rob Eaton',
           notes,
           description: 'Set 1',
+          other_fields: [],
         },
         files: [],
       });
@@ -1362,6 +1445,7 @@ describe('iaGetItem', () => {
           openlibrary_edition: 'OL7173379M',
           openlibrary_work: 'OL66554W',
           image_count: 518,
+          other_fields: [],
         },
         files: [],
       });
@@ -1379,6 +1463,7 @@ describe('iaGetItem', () => {
         'openlibrary_edition',
         'openlibrary_work',
         'image_count',
+        'other_fields',
         'file_count',
         'files',
       ]);
@@ -1452,7 +1537,10 @@ describe('iaGetItem', () => {
           'Uploaded from Google Books digitization package via upload_books.py',
         ],
       };
-      mockService.getItem.mockResolvedValue({ metadata: { identifier: 'x', ...lists }, files: [] });
+      mockService.getItem.mockResolvedValue({
+        metadata: { identifier: 'x', other_fields: [], ...lists },
+        files: [],
+      });
 
       const result = await runToolContract(iaGetItem, { identifier: 'x' });
 
@@ -1467,7 +1555,7 @@ describe('iaGetItem', () => {
       const source = 'Mics <b>AKG</b> &gt; DAT  (2 runs)   x';
       const notes = 'Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.\n  Indented  line \n\nlast';
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'x', source, notes },
+        metadata: { identifier: 'x', source, notes, other_fields: [] },
         files: [],
       });
 
@@ -1485,7 +1573,7 @@ describe('iaGetItem', () => {
       const { properties } = z.toJSONSchema(iaGetItem.output) as {
         properties: Record<string, { anyOf?: { type: string; items?: { type: string } }[] }>;
       };
-      const base = { identifier: 'x', file_count: 0, files: [] };
+      const base = { identifier: 'x', other_fields: [] as string[], file_count: 0, files: [] };
       for (const key of KEYS) {
         expect(properties[key]?.anyOf?.map((s) => [s.type, s.items?.type])).toEqual([
           ['string', undefined],
@@ -1513,7 +1601,7 @@ describe('iaGetItem', () => {
   describe('file manifest paging and format filter', () => {
     it('qualifies a miss when no entry could be read', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'partial' },
+        metadata: { identifier: 'partial', other_fields: [] },
         declaredFileCount: 4,
         files: [],
       });
@@ -1546,7 +1634,10 @@ describe('iaGetItem', () => {
             : 'JPEG Thumb';
       return { name, format, downloadUrl: `https://archive.org/download/big/${name}` };
     });
-    const bigItem = { metadata: { identifier: 'big', title: 'Big item' }, files: bigManifest };
+    const bigItem = {
+      metadata: { identifier: 'big', title: 'Big item', other_fields: [] },
+      files: bigManifest,
+    };
     const names = (files: { name: string }[]) => files.map((f) => f.name);
 
     beforeEach(() => {
@@ -1658,7 +1749,7 @@ describe('iaGetItem', () => {
 
     it('does not report truncation when the cap is reached exactly with nothing left', async () => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'fifty' },
+        metadata: { identifier: 'fifty', other_fields: [] },
         files: bigManifest.slice(0, 50),
       });
 
@@ -1736,7 +1827,7 @@ describe('iaGetItem', () => {
 
     beforeEach(() => {
       mockService.getItem.mockResolvedValue({
-        metadata: { identifier: 'huge', title: 'Huge item' },
+        metadata: { identifier: 'huge', title: 'Huge item', other_fields: [] },
         files: hugeManifest,
       });
     });
@@ -1827,6 +1918,269 @@ describe('iaGetItem', () => {
       expect(result.isError).toBe(true);
       expect(contentText(result)).toContain('max_files: Too big');
       expect(mockService.getItem).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('unmapped metadata fields and possible_copyright_status (#118)', () => {
+    it('keeps the 3-argument getItem call when metadata_fields is omitted, empty, or blank', async () => {
+      mockService.getItem.mockResolvedValue(fullItem);
+      for (const metadata_fields of [undefined, [], [' ', '']]) {
+        mockService.getItem.mockClear();
+        const result = await runToolContract(iaGetItem, {
+          identifier: 'pg1342',
+          ...(metadata_fields !== undefined && { metadata_fields }),
+        });
+        expect(result.isError).toBeFalsy();
+        expect(mockService.getItem).toHaveBeenCalledTimes(1);
+        expect(mockService.getItem.mock.calls[0]).toHaveLength(3);
+      }
+    });
+
+    it('passes trimmed, deduplicated metadata_fields as the 4th argument and renders Other Fields / other_metadata', async () => {
+      const otherMetadata = Object.create(null) as Record<string, string | string[]>;
+      otherMetadata.sponsor = 'United Fruit Company';
+      mockService.getItem.mockResolvedValue({
+        metadata: {
+          identifier: 'AboutBan1935',
+          licenseurl: 'https://example.org/l',
+          rights: 'Public domain',
+          possible_copyright_status: 'NOT_IN_COPYRIGHT',
+          other_fields: ['color', 'sponsor'],
+        },
+        otherMetadata,
+        files: [],
+      });
+
+      const result = await runToolContract(iaGetItem, {
+        identifier: 'AboutBan1935',
+        metadata_fields: [' sponsor ', '', 'sponsor', 'oclc-id'],
+      });
+
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent as { notice?: string };
+      expect(mockService.getItem).toHaveBeenCalledWith(
+        'AboutBan1935',
+        expect.anything(),
+        expect.objectContaining({ budgetSeconds: 55 }),
+        ['sponsor', 'oclc-id'],
+      );
+      expect(contentText(result)).toContain(
+        '**Rights:** Public domain\n**Possible Copyright Status:** NOT_IN_COPYRIGHT',
+      );
+      expect(contentText(result)).toContain('**Other Fields:**\n\n- color\n- sponsor');
+      expect(contentText(result)).toContain('**sponsor:** United Fruit Company');
+      expect(sc.notice).toContain('oclc-id (as oclc_id)');
+      const direct = await iaGetItem.handler(
+        iaGetItem.input.parse({ identifier: 'AboutBan1935', metadata_fields: ['sponsor'] }),
+        createMockContext({ errors: iaGetItem.errors }),
+      );
+      expect(Object.getPrototypeOf(direct.other_metadata)).toBeNull();
+    });
+
+    it('omits Other Fields in format() when empty and renders a single other_fields entry inline', () => {
+      const empty = firstTextBlock(
+        iaGetItem.format!({ identifier: 'x', other_fields: [], file_count: 0, files: [] }),
+      ).text;
+      expect(empty).not.toContain('Other Fields');
+
+      const one = firstTextBlock(
+        iaGetItem.format!({ identifier: 'x', other_fields: ['sponsor'], file_count: 0, files: [] }),
+      ).text;
+      expect(one).toContain('**Other Fields:** sponsor');
+    });
+
+    it('names rights, possible_copyright_status, other_fields, and metadata_fields in its description and emits clean JSON Schema', () => {
+      expect(iaGetItem.description).toContain('license, rights, possible_copyright_status,');
+      expect(iaGetItem.description).toContain('other_fields');
+      expect(iaGetItem.description).toContain('metadata_fields');
+      const output = z.toJSONSchema(iaGetItem.output, { target: 'draft-2020-12' }) as {
+        properties: Record<string, Record<string, unknown>>;
+        required: string[];
+      };
+      expect(output.required).toContain('other_fields');
+      expect(output.required).not.toContain('other_metadata');
+      expect(output.required).not.toContain('possible_copyright_status');
+      expect(output.properties.other_metadata?.type).toBe('object');
+      expect(output.properties.other_metadata?.additionalProperties).toBeDefined();
+    });
+  });
+
+  describe('user reviews (#119)', () => {
+    it.each([
+      ['max_reviews -1', { max_reviews: -1 }, 'max_reviews', 'too_small'],
+      ['max_reviews 1.5', { max_reviews: 1.5 }, 'max_reviews', 'invalid_type'],
+      ['unsafe max_reviews', { max_reviews: 2 ** 53 }, 'max_reviews', 'too_big'],
+      ['review_offset -1', { review_offset: -1 }, 'review_offset', 'too_small'],
+      ['review_offset 0.5', { review_offset: 0.5 }, 'review_offset', 'invalid_type'],
+      ['unsafe review_offset', { review_offset: 2 ** 53 }, 'review_offset', 'too_big'],
+    ])('rejects %s before calling getItem', async (_label, input, field, issueCode) => {
+      const result = await runToolContract(iaGetItem, { identifier: 'pg1342', ...input });
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: { code: number; data: { issues: { code: string; path: string[] }[] } };
+      };
+      expect(error.code).toBe(-32602);
+      expect(error.data.issues).toEqual([
+        expect.objectContaining({ code: issueCode, path: [field] }),
+      ]);
+      expect(mockService.getItem).not.toHaveBeenCalled();
+    });
+
+    it('keeps max_reviews uncapped and unaffected by IA_CLAMP_LIMITS=false', async () => {
+      vi.stubEnv('IA_CLAMP_LIMITS', 'false');
+      vi.resetModules();
+      try {
+        const { getServerConfig } = await import('@/config/server-config.js');
+        expect(getServerConfig().clampLimits).toBe(false);
+        const { iaGetItem: freshTool } = await import(
+          '@/mcp-server/tools/definitions/ia-get-item.tool.js'
+        );
+        expect(() => freshTool.input.parse({ identifier: 'pg1342', max_files: 5_000 })).toThrow();
+        const parsed = freshTool.input.parse({
+          identifier: 'pg1342',
+          max_reviews: Number.MAX_SAFE_INTEGER,
+          review_offset: 0,
+        });
+        expect(parsed.max_reviews).toBe(Number.MAX_SAFE_INTEGER);
+        const schema = z.toJSONSchema(freshTool.input, { io: 'input' }) as {
+          properties: Record<string, { default?: number; minimum?: number; maximum?: number }>;
+        };
+        expect(schema.properties.max_reviews).toMatchObject({ default: 0, minimum: 0 });
+        expect(schema.properties.max_reviews?.maximum).not.toBe(3_000);
+        expect(schema.properties.review_offset).toMatchObject({ default: 0, minimum: 0 });
+      } finally {
+        vi.unstubAllEnvs();
+        vi.resetModules();
+      }
+    });
+
+    it('declares num_reviews and reviews in its schema and description', () => {
+      expect(iaGetItem.description).toContain('num_reviews');
+      expect(iaGetItem.description).toContain('max_reviews');
+      expect(iaGetItem.description).toContain('review_offset');
+      const output = z.toJSONSchema(iaGetItem.output, { target: 'draft-2020-12' }) as {
+        properties: {
+          num_reviews?: { type: string; minimum: number };
+          reviews?: {
+            type: string;
+            items?: {
+              properties: Record<string, { type: string; minimum?: number; maximum?: number }>;
+            };
+          };
+        };
+        required: string[];
+      };
+      expect(output.required).not.toContain('num_reviews');
+      expect(output.required).not.toContain('reviews');
+      expect(output.properties.num_reviews).toMatchObject({ type: 'integer', minimum: 1 });
+      expect(output.properties.reviews?.type).toBe('array');
+      expect(output.properties.reviews?.items?.properties.stars).toMatchObject({
+        type: 'integer',
+        minimum: 1,
+        maximum: 5,
+      });
+    });
+
+    it('renders num_reviews alone and reviews slices without colliding with file bullet lines', async () => {
+      mockService.getItem.mockResolvedValue({
+        ...fullItem,
+        reviews: [{ title: 't1', reviewer: 'r1', stars: 5, body: 'b1' }],
+      });
+      const summary = await runToolContract(iaGetItem, { identifier: 'pg1342' });
+      expect(contentText(summary)).toContain('**Reviews:** 1');
+      expect(renderedNames(summary)).toEqual(['pg1342.txt', 'pg1342_djvu.txt']);
+
+      const expanded = await runToolContract(iaGetItem, { identifier: 'pg1342', max_reviews: 1 });
+      expect(contentText(expanded)).toContain('**Reviews (1):**');
+      expect(renderedNames(expanded)).toEqual(['pg1342.txt', 'pg1342_djvu.txt']);
+    });
+  });
+
+  describe('case-insensitive identifier lookup (#117)', () => {
+    it('returns and logs stored identifier, prepends correction notice ahead of clamp/metadata/reviews, and escapes Markdown', async () => {
+      mockService.getItem.mockResolvedValue({
+        metadata: { identifier: '*Foo_Bar*', title: 'Title', other_fields: [] },
+        files: [
+          { name: 'a.txt', downloadUrl: 'https://archive.org/download/*Foo_Bar*/a.txt' },
+          { name: 'b.txt', downloadUrl: 'https://archive.org/download/*Foo_Bar*/b.txt' },
+        ],
+      });
+      const result = await runToolContract(iaGetItem, {
+        identifier: '*foo_bar*',
+        max_files: 1,
+        metadata_fields: ['title'],
+        review_offset: 1,
+      });
+      const sc = result.structuredContent as { identifier: string; notice?: string };
+      expect(sc.identifier).toBe('*Foo_Bar*');
+      const prefix =
+        'No item is named "*foo_bar*"; identifiers are case-sensitive, so this returned "*Foo_Bar*".';
+      expect(sc.notice?.startsWith(`${prefix} Showing files 1–1 of 2.`)).toBe(true);
+      expect(sc.notice).toContain('Regular field omitted from other_metadata');
+      expect(sc.notice).toContain('review_offset 1 is ignored when max_reviews is 0');
+      expect(contentText(result)).toContain(
+        'No item is named "\\*foo_bar\\*"; identifiers are case-sensitive, so this returned "\\*Foo_Bar\\*".',
+      );
+
+      const ctx = createMockContext({ errors: iaGetItem.errors });
+      const infoSpy = vi.spyOn(ctx.log, 'info');
+      await iaGetItem.handler(
+        iaGetItem.input.parse({ identifier: 'https://archive.org/details/*foo_bar*' }),
+        ctx,
+      );
+      expect(infoSpy).toHaveBeenCalledWith(
+        'Item retrieved',
+        expect.objectContaining({ identifier: '*Foo_Bar*' }),
+      );
+    });
+
+    it('resolves through real ArchiveMetadataService and lists multiple matches in recovery.hint', async () => {
+      const { ArchiveMetadataService } = await vi.importActual<
+        typeof import('@/services/archive-metadata/archive-metadata-service.js')
+      >('@/services/archive-metadata/archive-metadata-service.js');
+      const lookup = vi.fn().mockResolvedValueOnce({
+        exactPresent: false,
+        matches: ['FooBar', 'FOOBAR'],
+        truncated: false,
+      });
+      (getArchiveMetadataService as ReturnType<typeof vi.fn>).mockReturnValue(
+        new ArchiveMetadataService(
+          { mcpServerVersion: '0.0.0-test' } as AppConfig,
+          createInMemoryStorage(),
+          lookup,
+        ),
+      );
+      const http = createFetchMock([
+        { match: 'https://archive.org/metadata/foobar', respond: Response.json({}) },
+      ]);
+      http.install();
+      try {
+        const result = await runToolContract(iaGetItem, { identifier: 'foobar' });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            data: {
+              reason: 'item_not_found',
+              identifier: 'foobar',
+              recovery: {
+                hint: 'Identifiers are case-sensitive; try one of the matching identifiers: "FooBar", "FOOBAR".',
+              },
+            },
+          },
+        });
+        expect(contentText(result)).toContain('"FooBar", "FOOBAR"');
+
+        const bad = await runToolContract(iaGetItem, { identifier: 'https://example.com/x' });
+        expect(bad.isError).toBe(true);
+        expect(lookup).toHaveBeenCalledTimes(1);
+      } finally {
+        http.restore();
+      }
+    });
+
+    it('documents case-sensitive lookup in identifier and enrichment.notice descriptions', () => {
+      expect(iaGetItem.input.shape.identifier.description).toContain('case-sensitive');
+      expect(iaGetItem.enrichment?.notice.description).toContain('letter case');
     });
   });
 });

@@ -1,10 +1,32 @@
 /**
- * @fileoverview Domain types for the Archive Search (Advanced Search) service.
+ * @fileoverview Domain types for the Archive Search (Advanced Search and Full-Text Search) service.
  * @module services/archive-search/types
  */
 
+import type { Context } from '@cyanheads/mcp-ts-core';
+import type { CallDeadline } from '../call-deadline.js';
+
+/** Result of a single unretried case-insensitive `identifier:` lookup. */
+export interface IdentifierLookup {
+  /** True when the exact requested spelling appeared in the returned page. */
+  exactPresent: boolean;
+  /** Unique identifiers matching the requested spelling ignoring ASCII/Unicode `.toLowerCase()` case, in upstream order. */
+  matches: string[];
+  /** True when `numFound > docs.length`, so unreturned rows could hold the exact spelling or another match. */
+  truncated: boolean;
+}
+
+/** Single unretried case-insensitive `identifier:` lookup; returns `undefined` when skipped or failed. */
+export type IdentifierLookupFn = (
+  value: string,
+  ctx: Context,
+  deadline: CallDeadline,
+) => Promise<IdentifierLookup | undefined>;
+
 /** A single search result item from the Internet Archive. */
 export interface SearchResultItem {
+  /** Present when `access-restricted-item` is `"true"`, the only value the Archive sets. */
+  access_restricted?: true;
   /** Average of rated reviews only, 0 when no review has a rating. */
   avg_rating?: number;
   /** Collections the item belongs to, without `fav-` favorites lists. */
@@ -19,6 +41,8 @@ export interface SearchResultItem {
   downloads?: number;
   /** Internet Archive item identifier. */
   identifier: string;
+  /** Language(s) of the item when provided. */
+  language?: string | string[];
   /** Media type (texts, audio, movies, software, image, etc.). */
   mediatype?: string;
   /** All reviews, including unrated ones. */
@@ -27,6 +51,8 @@ export interface SearchResultItem {
   publicdate?: string | string[];
   /** Item title; a few records carry a list. */
   title?: string | string[];
+  /** Volume designation(s) when provided; a few records carry a list. */
+  volume?: string | string[];
 }
 
 /** Paginated search results. */
@@ -45,4 +71,28 @@ export interface SearchResult {
   rows: number;
   /** Total number of matching items across all pages. */
   totalFound: number;
+}
+
+/** A single indexed-file hit from the Internet Archive full-text search index. */
+export interface FullTextHit {
+  /** Creator or author name(s), unwrapped when single-valued. */
+  creator?: string | string[];
+  /** Publication date(s), unwrapped when single-valued. */
+  date?: string | string[];
+  /** Derived `<file_basename>_djvu.txt` filename when the indexed derivative is a recognized OCR file; not verified against the item manifest. */
+  file?: string;
+  /** Internet Archive item identifier. One multi-volume item can appear in multiple hits. */
+  identifier: string;
+  /** Highlight snippets with paired `{{{` / `}}}` markers removed; empty when absent. */
+  snippets: string[];
+  /** Item title(s), unwrapped when single-valued. */
+  title?: string | string[];
+}
+
+/** Paginated results from the Internet Archive full-text search index. */
+export interface FullTextSearchResult {
+  /** Indexed-file hits returned for this slice. */
+  hits: FullTextHit[];
+  /** Total matching indexed files reported by the index (may exceed the 10,000-hit paging window). */
+  totalMatches: number;
 }

@@ -72,6 +72,10 @@ export interface ArchiveItemMetadata {
   oclc_id?: string | string[];
   openlibrary_edition?: string | string[];
   openlibrary_work?: string | string[];
+  /** Own unmapped `metadata` keys holding a non-empty string or string list, sorted by UTF-16 code unit. */
+  other_fields: string[];
+  /** Possible copyright status statement(s), from the `possible-copyright-status` key. */
+  possible_copyright_status?: string | string[];
   /** When the item was made public: `YYYY-MM-DD HH:MM:SS` in UTC. */
   publicdate?: string | string[];
   publisher?: string | string[];
@@ -94,12 +98,35 @@ export interface ArchiveItemMetadata {
   volume?: string | string[];
 }
 
-/** Full item with metadata and file manifest. */
+/**
+ * A single user review on an Archive item. Each optional string is kept only when non-empty;
+ * `stars` is present only when upstream sent `"1"`–`"5"` (`"0"` is unrated).
+ */
+export interface ArchiveReview {
+  /** Full review text relayed as stored, any HTML and line breaks included. */
+  body?: string;
+  /** Review date as stored in `reviewdate` (`createdate` omitted). */
+  date?: string;
+  /** Reviewer name. */
+  reviewer?: string;
+  /** Integer star rating from 1 to 5. */
+  stars?: number;
+  /** Review title. */
+  title?: string;
+}
+
+/** Full item with metadata, file manifest, and readable reviews. */
 export interface ArchiveItem {
   /** Present only when the Archive reports more files than the list could identify. */
   declaredFileCount?: number;
+  /** Present only when `reviews` contains non-object entries that were skipped. */
+  declaredReviewCount?: number;
   files: ArchiveFile[];
   metadata: ArchiveItemMetadata;
+  /** Requested unmapped `metadata` fields (null-prototype object), omitted when none matched. */
+  otherMetadata?: Record<string, string | string[]>;
+  /** Readable user reviews in upstream order; omitted when none exist. */
+  reviews?: ArchiveReview[];
 }
 
 /** One page of text read from a text item. Offsets and lengths count UTF-16 code units. */
@@ -110,6 +137,8 @@ export interface TextContent {
   continuationNotice?: string;
   /** True when the file holds text past the end of this slice. */
   hasMore: boolean;
+  /** Resolved Internet Archive item identifier (stored spelling when case-corrected). */
+  identifier: string;
   /** With `find`, where its first match begins; the slice starts there. Absent on a miss and without `find`. */
   matchOffset?: number;
   /** Maximum characters returned in this slice. */

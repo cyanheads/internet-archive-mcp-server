@@ -20,11 +20,13 @@ type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
 const mockService = {
   search: vi.fn(),
+  lookupIdentifiers: vi.fn(),
 };
 
 beforeEach(() => {
   vi.clearAllMocks();
   (getArchiveSearchService as ReturnType<typeof vi.fn>).mockReturnValue(mockService);
+  mockService.lookupIdentifiers.mockResolvedValue(undefined);
 });
 
 /** Every text block of the assembled result — format() render plus the enrichment trailer. */
@@ -678,6 +680,95 @@ describe('iaSearchItems', () => {
       expect(block.text).toBe(
         '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## prideprejudice00aust\n**Identifier:** prideprejudice00aust\n**Date:** 1894-01-01T00:00:00Z\n**Public Date:** 2007-07-26T11:49:20Z\n**Views:** 5\n\n## two-public-dates\n**Identifier:** two-public-dates\n**Public Date:**\n\n- 2012-08-02T21:50:12Z\n- 2012-08-02T23:04:20Z\n',
       );
+    });
+
+    it('renders volume and language after publicdate and access_restricted after collection, escaping inline Markdown', () => {
+      const output = {
+        items: [
+          {
+            identifier: 'restricted-list',
+            publicdate: '2014-10-24T16:15:43Z',
+            volume: '*2*',
+            language: ['eng', '[grc](x)'],
+            downloads: 10,
+            collection: ['c1', 'c2'],
+            access_restricted: true as const,
+          },
+          {
+            identifier: 'restricted-single',
+            volume: ['1931', '18'],
+            language: 'eng',
+            collection: 'inlibrary',
+            access_restricted: true as const,
+          },
+          { identifier: 'plain' },
+        ],
+        total_found: 3,
+        page: 1,
+        rows: 50,
+      };
+      expect(() => iaSearchItems.output.parse(output)).not.toThrow();
+      expect(
+        iaSearchItems.output.safeParse({
+          ...output,
+          items: [{ identifier: 'bad', access_restricted: false }],
+        }).success,
+      ).toBe(false);
+      const block = firstTextBlock(iaSearchItems.format!(output));
+      expect(block.text).toBe(
+        '**3 total results** — Page 1 (3 shown, 50 per page)\n\n## restricted-list\n**Identifier:** restricted-list\n**Public Date:** 2014-10-24T16:15:43Z\n**Volume:** \\*2\\*\n**Language:**\n\n- eng\n- \\[grc\\](x)\n\n**Views:** 10\n**Collection:**\n\n- c1\n- c2\n\n**Access Restricted:** true\n\n## restricted-single\n**Identifier:** restricted-single\n**Volume:**\n\n- 1931\n- 18\n\n**Language:** eng\n**Collection:** inlibrary\n**Access Restricted:** true\n\n## plain\n**Identifier:** plain\n',
+      );
+    });
+  });
+
+  describe('case-insensitive collection lookup wiring (#117)', () => {
+    it('shares one CallDeadline instance across search, lookupIdentifiers, and rerun search', async () => {
+      mockService.search
+        .mockResolvedValueOnce(EMPTY_PAGE)
+        .mockResolvedValueOnce({ ...EMPTY_PAGE, totalFound: 3, items: [{ identifier: 'a' }] });
+      mockService.lookupIdentifiers.mockResolvedValueOnce({
+        exactPresent: false,
+        matches: ['GratefulDead'],
+        truncated: false,
+      });
+
+      const ctx = createMockContext({ errors: iaSearchItems.errors });
+      await iaSearchItems.handler(
+        iaSearchItems.input.parse({ query: '*', collection: 'gratefuldead' }),
+        ctx,
+      );
+
+      expect(mockService.search).toHaveBeenCalledTimes(2);
+      expect(mockService.lookupIdentifiers).toHaveBeenCalledTimes(1);
+      const firstDeadline = mockService.search.mock.calls[0]?.[2];
+      const lookupDeadline = mockService.lookupIdentifiers.mock.calls[0]?.[2];
+      const rerunDeadline = mockService.search.mock.calls[1]?.[2];
+      expect(lookupDeadline).toBe(firstDeadline);
+      expect(rerunDeadline).toBe(firstDeadline);
+      expect(mockService.lookupIdentifiers.mock.calls[0]?.[3]).toEqual({ collectionOnly: true });
+    });
+
+    it('absorbs a rejecting lookupIdentifiers unless caller cancelled', async () => {
+      mockService.search.mockResolvedValue(EMPTY_PAGE);
+      mockService.lookupIdentifiers.mockRejectedValueOnce(new Error('boom'));
+      const ok = await runToolContract(iaSearchItems, { query: '*', collection: 'gratefuldead' });
+      expect(ok.isError).toBeFalsy();
+      expect((ok.structuredContent as { notice?: string }).notice).toContain('Try broader');
+
+      const controller = new AbortController();
+      const cancelErr = requestCancelled('aborted');
+      mockService.lookupIdentifiers.mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(cancelErr);
+      });
+      const cancelled = await runToolContract(
+        iaSearchItems,
+        { query: '*', collection: 'gratefuldead' },
+        { context: { signal: controller.signal } },
+      );
+      expect(cancelled.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
     });
   });
 });

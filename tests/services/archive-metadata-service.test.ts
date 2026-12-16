@@ -34,8 +34,10 @@ import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
 import {
   ArchiveMetadataService,
+  MAPPED_METADATA_KEYS,
   type TextSelection,
 } from '@/services/archive-metadata/archive-metadata-service.js';
+import type { IdentifierLookupFn } from '@/services/archive-search/types.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
 import { expectLinearDoubling } from '../helpers/cpu-time.js';
 
@@ -332,6 +334,7 @@ describe('ArchiveMetadataService.getItem field mapping', () => {
       ['openlibrary_work', 'OL1W'],
       ['image_count', 7],
       ['access_restricted', true],
+      ['other_fields', []],
     ]);
   });
 });
@@ -364,6 +367,7 @@ describe('ArchiveMetadataService.getItem catalog and access fields', () => {
       openlibrary_edition: 'OL7173379M',
       openlibrary_work: 'OL66554W',
       image_count: 518,
+      other_fields: [],
     });
   });
 
@@ -481,7 +485,7 @@ describe('ArchiveMetadataService.getItem catalog and access fields', () => {
   it('omits every catalog and access field the record lacks', async () => {
     const item = await itemFor({ metadata: { title: 'Sparse' }, files: [{ name: 'a.pdf' }] });
 
-    expect(item.metadata).toEqual({ identifier: 'an-item', title: 'Sparse' });
+    expect(item.metadata).toEqual({ identifier: 'an-item', title: 'Sparse', other_fields: [] });
     expect(item.files[0]).not.toHaveProperty('private');
   });
 });
@@ -508,6 +512,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
     collection: 'collection',
     licenseurl: 'licenseurl',
     rights: 'rights',
+    'possible-copyright-status': 'possible_copyright_status',
     language: 'language',
     publisher: 'publisher',
     volume: 'volume',
@@ -552,6 +557,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       volume: ['1931', '18'],
       openlibrary_edition: ['OL1M', 'OL2M'],
       openlibrary_work: ['OL1W', 'OL2W'],
+      other_fields: [],
     });
   });
 
@@ -569,7 +575,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
   ])('leaves out a value that is %s', async (_label, value) => {
     const metadata = await metadataFor({ title: 'Kept', rights: value });
 
-    expect(metadata).toEqual({ identifier: 'an-item', title: 'Kept' });
+    expect(metadata).toEqual({ identifier: 'an-item', title: 'Kept', other_fields: [] });
   });
 
   it.each(Object.entries(RELAYED_KEYS))(
@@ -579,7 +585,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       const dropped = await metadataFor({ [key]: 42 });
 
       expect(kept).toHaveProperty(name, ['one', 'two']);
-      expect(dropped).toEqual({ identifier: 'an-item' });
+      expect(dropped).toEqual({ identifier: 'an-item', other_fields: [] });
     },
   );
 
@@ -599,6 +605,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       ['publicdate', '2007-07-26 11:49:20'],
       ['addeddate', '2007-07-26 11:49:10'],
       ['language', 'eng'],
+      ['other_fields', []],
     ]);
   });
 
@@ -614,13 +621,19 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       title: 'A Christmas Carol',
       publicdate: '2014-10-24 16:15:43',
       addeddate: '2006-12-06',
+      other_fields: [],
     });
   });
 
   it('omits publicdate and addeddate when the record lacks them', async () => {
     const metadata = await metadataFor({ title: 'openmind_ep431', date: '2020' });
 
-    expect(metadata).toEqual({ identifier: 'an-item', title: 'openmind_ep431', date: '2020' });
+    expect(metadata).toEqual({
+      identifier: 'an-item',
+      title: 'openmind_ep431',
+      date: '2020',
+      other_fields: [],
+    });
   });
 
   it('maps runtime as catalogued, after the Open Library IDs and before the image count', async () => {
@@ -639,6 +652,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       ['openlibrary_work', 'OL1W'],
       ['runtime', '13:06:44'],
       ['image_count', 12],
+      ['other_fields', []],
     ]);
   });
 
@@ -650,7 +664,11 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       ['00:03:09', '00:02:58'],
     ],
   ])('relays a runtime of %j as catalogued', async (runtime, expected) => {
-    expect(await metadataFor({ runtime })).toEqual({ identifier: 'an-item', runtime: expected });
+    expect(await metadataFor({ runtime })).toEqual({
+      identifier: 'an-item',
+      runtime: expected,
+      other_fields: [],
+    });
   });
 
   it('maps the provenance and citation fields as stored, in output order, whatever order the API sends', async () => {
@@ -687,12 +705,14 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       ['taper', 'Jeff Stevenson'],
       ['transferer', 'Jeff Stevenson'],
       ['notes', 'Notes:10 Feet From Stage=Great Instrement Pickup,'],
+      ['other_fields', []],
     ]);
   });
 
   it('reads the ARK from identifier-ark only, never from an identifier_ark key', async () => {
     expect(await metadataFor({ identifier_ark: 'ark:/13960/t1' })).toEqual({
       identifier: 'an-item',
+      other_fields: ['identifier_ark'],
     });
   });
 
@@ -758,6 +778,291 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
       { numRuns: 300 },
     );
   });
+});
+
+describe('ArchiveMetadataService.getItem unmapped metadata and possible_copyright_status (#118)', () => {
+  beforeEach(rejectUnstagedFetches);
+
+  it('lists sorted unmapped string-or-list keys in other_fields and excludes all 33 mapped keys, non-string-or-list values, and __proto__', async () => {
+    const rawJson = JSON.stringify({
+      metadata: {
+        identifier: 'an-item',
+        title: 'T',
+        creator: 'C',
+        description: 'D',
+        mediatype: 'movies',
+        date: '1935',
+        publicdate: '2002-01-01 00:00:00',
+        addeddate: '2002-01-01 00:00:00',
+        subject: 'S',
+        collection: 'Col',
+        licenseurl: 'https://example.org/l',
+        rights: 'R',
+        'possible-copyright-status': 'NOT_IN_COPYRIGHT',
+        language: 'eng',
+        publisher: 'P',
+        contributor: 'Contrib',
+        volume: '1',
+        isbn: '123',
+        'oclc-id': '456',
+        lccn: '789',
+        'identifier-ark': 'ark:/1/a',
+        openlibrary_edition: 'OL1M',
+        openlibrary_work: 'OL1W',
+        runtime: '10:00',
+        venue: 'V',
+        coverage: 'Cov',
+        source: 'Src',
+        lineage: 'Lin',
+        taper: 'Tap',
+        transferer: 'Tr',
+        notes: 'N',
+        imagecount: '10799',
+        'access-restricted-item': 'false',
+        sponsor: 'United Fruit Company',
+        Z_key: 'upper-sorts-before-lower',
+        a_key: ['one', 'two'],
+        empty_str: '',
+        empty_arr: [],
+        num: 42,
+        bool: true,
+        nil: null,
+        obj: { nested: 'x' },
+        mixed: ['ok', 1],
+      },
+      files: [],
+    }).replace('"sponsor":', '"__proto__":"polluted","sponsor":');
+    fetchWithTimeout.mockResolvedValueOnce({ text: async () => rawJson } as Response);
+
+    const item = await buildService().getItem('an-item', createMockContext(), deadline());
+
+    expect(MAPPED_METADATA_KEYS.size).toBe(33);
+    expect(item.metadata.possible_copyright_status).toBe('NOT_IN_COPYRIGHT');
+    expect(item.metadata).not.toHaveProperty('image_count');
+    expect(item.metadata).not.toHaveProperty('access_restricted');
+    expect(item.metadata.other_fields).toEqual(['Z_key', 'a_key', 'sponsor']);
+  });
+
+  it('relays possible-copyright-status as a string or list', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonBody({
+        metadata: { 'possible-copyright-status': ['NOT_IN_COPYRIGHT', 'NO_KNOWN_RESTRICTIONS'] },
+        files: [],
+      }),
+    );
+    const item = await buildService().getItem('an-item', createMockContext(), deadline());
+
+    expect(item.metadata.possible_copyright_status).toEqual([
+      'NOT_IN_COPYRIGHT',
+      'NO_KNOWN_RESTRICTIONS',
+    ]);
+    expect(item.metadata.other_fields).toEqual([]);
+  });
+
+  it.each([
+    ['absent', { files: [] }],
+    ['empty', { metadata: {}, files: [] }],
+    ['null', { metadata: null, files: [] }],
+    ['an array', { metadata: ['a', 'b'], files: [] }],
+    ['a string', { metadata: 'oops', files: [] }],
+  ])('returns other_fields: [] when metadata is %s', async (_label, body) => {
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody(body));
+    const item = await buildService().getItem('an-item', createMockContext(), deadline());
+
+    expect(item.metadata.other_fields).toEqual([]);
+    expect(item).not.toHaveProperty('otherMetadata');
+  });
+
+  it('returns null-prototype otherMetadata in first-seen order and handles prototype keys and literal identifier_ark', async () => {
+    const rawJson = JSON.stringify({
+      metadata: {
+        shotlist: 'Line 1\n<BR>',
+        sponsor: 'United Fruit Company',
+        identifier_ark: 'ark:/13960/literal',
+        constructor: 'own-ctor',
+        toString: 'own-str',
+        tags: ['a', 'b'],
+        licenseurl: 'https://example.org/l',
+      },
+      files: [],
+    }).replace('"shotlist":', '"__proto__":"blocked","shotlist":');
+    fetchWithTimeout.mockResolvedValueOnce({ text: async () => rawJson } as Response);
+
+    const item = await buildService().getItem('an-item', createMockContext(), deadline(), [
+      '  sponsor ',
+      '',
+      '   ',
+      'shotlist',
+      'sponsor',
+      'identifier_ark',
+      'constructor',
+      'toString',
+      'tags',
+      '__proto__',
+      'licenseurl',
+      'Shotlist',
+      'missing',
+    ]);
+
+    expect(item.metadata).not.toHaveProperty('identifier_ark');
+    expect(item.metadata.other_fields).toEqual([
+      'constructor',
+      'identifier_ark',
+      'shotlist',
+      'sponsor',
+      'tags',
+      'toString',
+    ]);
+    expect(item.otherMetadata).toBeDefined();
+    expect(Object.getPrototypeOf(item.otherMetadata)).toBeNull();
+    expect(Object.entries(item.otherMetadata!)).toEqual([
+      ['sponsor', 'United Fruit Company'],
+      ['shotlist', 'Line 1\n<BR>'],
+      ['identifier_ark', 'ark:/13960/literal'],
+      ['constructor', 'own-ctor'],
+      ['toString', 'own-str'],
+      ['tags', ['a', 'b']],
+    ]);
+    expect(Object.hasOwn(item.otherMetadata!, '__proto__')).toBe(false);
+  });
+
+  it('never leaks prototype properties for constructor or toString when absent, and omits otherMetadata when nothing matches', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({ metadata: { title: 'Only' }, files: [] }));
+
+    const item = await buildService().getItem('an-item', createMockContext(), deadline(), [
+      '__proto__',
+      'constructor',
+      'toString',
+      'title',
+      '   ',
+    ]);
+
+    expect(item).not.toHaveProperty('otherMetadata');
+    expect(Object.hasOwn(item, 'otherMetadata')).toBe(false);
+  });
+});
+
+describe('ArchiveMetadataService.getItem reviews (#119)', () => {
+  beforeEach(rejectUnstagedFetches);
+
+  it('parses top-level reviews in upstream order, strictly parses stars 1-5, drops empty/extra keys, and keeps reviews off metadata', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonBody({
+        metadata: { identifier: 'gd-sample', title: 'Show', reviews: 'unmapped-string' },
+        files: [],
+        reviews: [
+          {
+            review_id: '11345',
+            reviewer: 'listener_one',
+            reviewer_itemname: '@listener_one',
+            reviewtitle: 'great set',
+            stars: '5',
+            reviewdate: '2004-04-09 16:57:46',
+            createdate: '2004-04-09 16:57:00',
+            reviewbody: 'Line 1\n<b>Line 2</b>',
+            editedby: 'editor_one',
+          },
+          {
+            reviewer: 'listener_two',
+            stars: '0',
+            reviewdate: '2004-04-10 07:32:35',
+            reviewbody: 'Unrated & missing title.',
+          },
+          {
+            reviewer: '',
+            reviewtitle: '',
+            reviewdate: '',
+            reviewbody: '',
+            stars: '3',
+            review_id: '999',
+          },
+          { review_id: 'empty-obj', stars: '0' },
+        ],
+      }),
+    );
+
+    const item = await buildService().getItem('gd-sample', createMockContext(), deadline());
+
+    expect(item.metadata).not.toHaveProperty('reviews');
+    expect(item.metadata).not.toHaveProperty('num_reviews');
+    expect(item.metadata.other_fields).toEqual(['reviews']);
+    expect(item).not.toHaveProperty('declaredReviewCount');
+    expect(item.reviews).toEqual([
+      {
+        reviewer: 'listener_one',
+        title: 'great set',
+        stars: 5,
+        date: '2004-04-09 16:57:46',
+        body: 'Line 1\n<b>Line 2</b>',
+      },
+      {
+        reviewer: 'listener_two',
+        date: '2004-04-10 07:32:35',
+        body: 'Unrated & missing title.',
+      },
+      { stars: 3 },
+      {},
+    ]);
+  });
+
+  it.each([
+    ['1', 1],
+    ['2', 2],
+    ['3', 3],
+    ['4', 4],
+    ['5', 5],
+    ['0', undefined],
+    ['6', undefined],
+    ['-1', undefined],
+    ['4.5', undefined],
+    [' 5', undefined],
+    ['05', undefined],
+    [5, undefined],
+    [null, undefined],
+    [undefined, undefined],
+    [true, undefined],
+  ])('maps stars %j to %j', async (stars, expected) => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonBody({ metadata: {}, files: [], reviews: [{ stars }] }),
+    );
+    const item = await buildService().getItem('an-item', createMockContext(), deadline());
+    expect(item.reviews).toHaveLength(1);
+    if (expected === undefined) {
+      expect(item.reviews?.[0]).not.toHaveProperty('stars');
+    } else {
+      expect(item.reviews?.[0]?.stars).toBe(expected);
+    }
+  });
+
+  it('skips non-object review entries and sets declaredReviewCount', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonBody({
+        metadata: {},
+        files: [],
+        reviews: [null, { reviewtitle: 'kept' }, 'bad', 42, true, ['arr'], { reviewer: 'ok' }],
+      }),
+    );
+    const item = await buildService().getItem('an-item', createMockContext(), deadline());
+    expect(item.reviews).toEqual([{ title: 'kept' }, { reviewer: 'ok' }]);
+    expect(item.declaredReviewCount).toBe(7);
+
+    fetchWithTimeout.mockResolvedValueOnce(
+      jsonBody({ metadata: {}, files: [], reviews: [null, []] }),
+    );
+    const allBad = await buildService().getItem('an-item', createMockContext(), deadline());
+    expect(allBad).not.toHaveProperty('reviews');
+    expect(allBad.declaredReviewCount).toBe(2);
+  });
+
+  it.each([undefined, null, 'oops', {}, 5, []])(
+    'omits reviews and declaredReviewCount when top-level reviews is %j',
+    async (reviews) => {
+      fetchWithTimeout.mockResolvedValueOnce(jsonBody({ metadata: {}, files: [], reviews }));
+      const item = await buildService().getItem('an-item', createMockContext(), deadline());
+      expect(item).not.toHaveProperty('reviews');
+      expect(item).not.toHaveProperty('declaredReviewCount');
+    },
+  );
 });
 
 describe('ArchiveMetadataService.getItem file manifest', () => {
@@ -1067,6 +1372,7 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
         }
         const output = iaGetItem.output.parse({
           identifier: 'an-item',
+          other_fields: [],
           file_count: files.length,
           files: files.map(({ downloadUrl, ...f }) => ({ ...f, download_url: downloadUrl })),
         });
@@ -2267,6 +2573,7 @@ describe('ArchiveMetadataService.getTextContent find: hits and misses', () => {
     const miss = await readText(400, 29_476, { find: 'Pemberley' });
 
     expect(miss).toEqual({
+      identifier: 'a-volume',
       text: '',
       hasMore: false,
       charOffset: 29_476,
@@ -2285,6 +2592,7 @@ describe('ArchiveMetadataService.getTextContent find: hits and misses', () => {
       const hit = await readText(maxChars, 0, { find: 'Pemberley' });
 
       expect(hit).toEqual({
+        identifier: 'a-volume',
         text: 'PEMBERLEY',
         hasMore: false,
         charOffset: 3_000,
@@ -2311,6 +2619,7 @@ describe('ArchiveMetadataService.getTextContent find: hits and misses', () => {
 
     expect(plain.textFiles).toMatchObject({ count: 2 });
     expect(miss).toEqual({
+      identifier: 'a-volume',
       text: '',
       hasMore: false,
       charOffset: 120,
@@ -3103,5 +3412,444 @@ describe('ArchiveMetadataService.getTextContent reads the item file list (#73)',
     expect(page).toMatchObject({ sourceFile: 'kept_djvu.txt', text: 'kept', sourceFileBytes: 4 });
     expect(page).not.toHaveProperty('textFiles');
     expect(requested()[1]).toBe('https://archive.org/download/a-volume/kept_djvu.txt');
+  });
+});
+
+describe('ArchiveMetadataService case-insensitive identifier resolution (#117)', () => {
+  beforeEach(rejectUnstagedFetches);
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const makeService = (lookup?: IdentifierLookupFn) =>
+    new ArchiveMetadataService(
+      { mcpServerVersion: '0.0.0-test' } as AppConfig,
+      {} as StorageService,
+      lookup,
+    );
+
+  const requestedUrls = () => fetchWithTimeout.mock.calls.map(([url]) => url as string);
+
+  it('reruns getItem with stored spelling, shares the CallDeadline, and updates download URLs and debug log', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({})).mockResolvedValueOnce(
+      jsonBody({
+        metadata: { identifier: 'GratefulDead', title: 'GD' },
+        files: [{ name: 'info.txt', format: 'Text' }],
+      }),
+    );
+    const lookup = vi.fn<IdentifierLookupFn>().mockResolvedValueOnce({
+      exactPresent: false,
+      matches: ['GratefulDead'],
+      truncated: false,
+    });
+    const ctx = createMockContext({ errors: iaGetItem.errors });
+    const debugSpy = vi.spyOn(ctx.log, 'debug');
+    const dl = deadline();
+
+    const item = await makeService(lookup).getItem('gratefuldead', ctx, dl);
+
+    expect(item.metadata.identifier).toBe('GratefulDead');
+    expect(item.files[0]?.downloadUrl).toBe('https://archive.org/download/GratefulDead/info.txt');
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls[0]?.[0]).toBe('gratefuldead');
+    expect(lookup.mock.calls[0]?.[2]).toBe(dl);
+    expect(requestedUrls()).toEqual([
+      'https://archive.org/metadata/gratefuldead',
+      'https://archive.org/metadata/GratefulDead',
+    ]);
+    expect(debugSpy).toHaveBeenCalledWith(
+      'Item metadata fetched',
+      expect.objectContaining({ identifier: 'GratefulDead' }),
+    );
+  });
+
+  it('skips lookup on is_dark: true and namesNoItem inputs', async () => {
+    const lookup = vi.fn<IdentifierLookupFn>();
+    const svc = makeService(lookup);
+    const ctx = createMockContext({ errors: iaGetItem.errors });
+
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({ is_dark: true }));
+    await expect(svc.getItem('darkid', ctx, deadline())).rejects.toMatchObject({
+      message: 'Item "darkid" is dark (restricted) in the Internet Archive.',
+      data: { reason: 'item_not_found' },
+    });
+    expect(lookup).not.toHaveBeenCalled();
+
+    for (const bad of ['.', '..', 'a/..']) {
+      await expect(svc.getItem(bad, ctx, deadline())).rejects.toMatchObject({
+        data: { reason: 'item_not_found' },
+      });
+    }
+    expect(lookup).not.toHaveBeenCalled();
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['undefined (failed/skipped)', undefined],
+    ['exactPresent alone', { exactPresent: true, matches: ['gratefuldead'], truncated: false }],
+    [
+      'exactPresent alongside variant',
+      { exactPresent: true, matches: ['GratefulDead', 'gratefuldead'], truncated: false },
+    ],
+    ['zero matches', { exactPresent: false, matches: [], truncated: false }],
+    ['1 match truncated', { exactPresent: false, matches: ['GratefulDead'], truncated: true }],
+    ['0 matches truncated', { exactPresent: false, matches: [], truncated: true }],
+  ])(
+    'preserves original item_not_found on getItem when lookup returns %s',
+    async (_label, outcome) => {
+      fetchWithTimeout.mockResolvedValueOnce(jsonBody({}));
+      const lookup = vi.fn<IdentifierLookupFn>().mockResolvedValueOnce(outcome);
+      const ctx = createMockContext({ errors: iaGetItem.errors });
+
+      await expect(
+        makeService(lookup).getItem('gratefuldead', ctx, deadline()),
+      ).rejects.toMatchObject({
+        message: 'Item "gratefuldead" not found in the Internet Archive.',
+        data: { reason: 'item_not_found', identifier: 'gratefuldead' },
+      });
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('preserves original item_not_found when lookup rejects or rerun fails (503, {}, is_dark)', async () => {
+    const ctx = createMockContext({ errors: iaGetItem.errors });
+
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({}));
+    const rejecting = vi.fn<IdentifierLookupFn>().mockRejectedValueOnce(new Error('search down'));
+    await expect(
+      makeService(rejecting).getItem('gratefuldead', ctx, deadline()),
+    ).rejects.toMatchObject({
+      message: 'Item "gratefuldead" not found in the Internet Archive.',
+      data: { reason: 'item_not_found', identifier: 'gratefuldead' },
+    });
+
+    for (const second of [
+      () =>
+        fetchWithTimeout.mockRejectedValueOnce(
+          statusError(JsonRpcErrorCode.ServiceUnavailable, 503),
+        ),
+      () => fetchWithTimeout.mockResolvedValueOnce(jsonBody({})),
+      () => fetchWithTimeout.mockResolvedValueOnce(jsonBody({ is_dark: true })),
+    ]) {
+      fetchWithTimeout.mockReset();
+      rejectUnstagedFetches();
+      fetchWithTimeout.mockResolvedValueOnce(jsonBody({}));
+      second();
+      const lookup = vi.fn<IdentifierLookupFn>().mockResolvedValueOnce({
+        exactPresent: false,
+        matches: ['GratefulDead'],
+        truncated: false,
+      });
+      await expect(
+        makeService(lookup).getItem('gratefuldead', ctx, deadline()),
+      ).rejects.toMatchObject({
+        message: 'Item "gratefuldead" not found in the Internet Archive.',
+        data: { reason: 'item_not_found', identifier: 'gratefuldead' },
+      });
+    }
+  });
+
+  it('rethrows caller cancellation during lookup and during rerun', async () => {
+    for (const phase of ['lookup', 'rerun'] as const) {
+      fetchWithTimeout.mockReset();
+      rejectUnstagedFetches();
+      const controller = new AbortController();
+      const ctx = createMockContext({ errors: iaGetItem.errors, signal: controller.signal });
+      const abortErr = new Error(`aborted-${phase}`);
+      fetchWithTimeout.mockResolvedValueOnce(jsonBody({}));
+      const lookup = vi.fn<IdentifierLookupFn>().mockImplementationOnce(() => {
+        if (phase === 'lookup') {
+          controller.abort(abortErr);
+          return Promise.reject(abortErr);
+        }
+        return Promise.resolve({
+          exactPresent: false,
+          matches: ['GratefulDead'],
+          truncated: false,
+        });
+      });
+      if (phase === 'rerun') {
+        fetchWithTimeout.mockImplementationOnce(() => {
+          controller.abort(abortErr);
+          return Promise.reject(abortErr);
+        });
+      }
+      await expect(makeService(lookup).getItem('gratefuldead', ctx, deadline())).rejects.toBe(
+        abortErr,
+      );
+    }
+  });
+
+  it('lists candidates in recovery.hint on multiple matches for getItem and getTextContent', async () => {
+    const lookup = vi.fn<IdentifierLookupFn>().mockResolvedValue({
+      exactPresent: false,
+      matches: ['FooBar', 'FOOBAR'],
+      truncated: false,
+    });
+    const svc = makeService(lookup);
+    const hint =
+      'Identifiers are case-sensitive; try one of the matching identifiers: "FooBar", "FOOBAR".';
+
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({}));
+    await expect(
+      svc.getItem('foobar', createMockContext({ errors: iaGetItem.errors }), deadline()),
+    ).rejects.toMatchObject({
+      message: 'Item "foobar" not found in the Internet Archive.',
+      data: { reason: 'item_not_found', identifier: 'foobar', recovery: { hint } },
+    });
+
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({ error: 'Item not found' }));
+    await expect(
+      svc.getTextContent(
+        'foobar',
+        10,
+        0,
+        createMockContext({ errors: iaGetText.errors }),
+        deadline(),
+      ),
+    ).rejects.toMatchObject({
+      message: 'Item "foobar" not found in the Internet Archive, or it is dark (restricted).',
+      data: { reason: 'item_not_found', identifier: 'foobar', recovery: { hint } },
+    });
+  });
+
+  it('uses stored identifier in getTextContent errors (no_text_file, invalid_file, download_forbidden)', async () => {
+    const lookup = vi.fn<IdentifierLookupFn>().mockResolvedValue({
+      exactPresent: false,
+      matches: ['GratefulDead'],
+      truncated: false,
+    });
+    const svc = makeService(lookup);
+    const ctx = createMockContext({ errors: iaGetText.errors });
+
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({})).mockResolvedValueOnce(filesBody([]));
+    await expect(svc.getTextContent('gratefuldead', 10, 0, ctx, deadline())).rejects.toMatchObject({
+      data: { reason: 'no_text_file', identifier: 'GratefulDead' },
+    });
+
+    fetchWithTimeout
+      .mockResolvedValueOnce(jsonBody({}))
+      .mockResolvedValueOnce(filesBody([{ name: 'a.txt', format: 'Text' }]));
+    await expect(
+      svc.getTextContent('gratefuldead', 10, 0, ctx, deadline(), { file: 'missing.txt' }),
+    ).rejects.toMatchObject({
+      data: { reason: 'invalid_file', identifier: 'GratefulDead' },
+    });
+
+    fetchWithTimeout
+      .mockResolvedValueOnce(jsonBody({}))
+      .mockResolvedValueOnce(filesBody([{ name: 'a.txt', format: 'Text' }]))
+      .mockRejectedValueOnce(statusError(JsonRpcErrorCode.Forbidden, 403));
+    await expect(svc.getTextContent('gratefuldead', 10, 0, ctx, deadline())).rejects.toMatchObject({
+      data: { reason: 'download_forbidden', identifier: 'GratefulDead' },
+    });
+  });
+
+  it('stores requestedIdentifier only when corrected, resumes continuations with either spelling without lookup, preserves it across pages, rejects a third spelling, and preserves char_offset on expiry', async () => {
+    vi.useFakeTimers();
+    const bytes = encoder.encode('abcdefgh');
+    const ctx = createMockContext({ errors: iaGetText.errors });
+    const lookup = vi.fn<IdentifierLookupFn>().mockResolvedValue({
+      exactPresent: false,
+      matches: ['GratefulDead'],
+      truncated: false,
+    });
+    const svc = makeService(lookup);
+
+    fetchWithTimeout.mockImplementation(
+      async (url: string, _timeout: number, _ctx: unknown, init: RequestInit) => {
+        if (url === 'https://archive.org/metadata/gratefuldead/files') return jsonBody({});
+        if (url === 'https://archive.org/metadata/GratefulDead/files') {
+          return filesBody([{ name: 'book.txt', format: 'Text', size: String(bytes.length) }]);
+        }
+        if (url === 'https://archive.org/download/GratefulDead/book.txt') {
+          const range = new Headers(init.headers).get('range');
+          const start = range ? Number(range.slice(6, -1)) : 0;
+          const slice = bytes.subarray(start);
+          return new Response(slice, {
+            status: range ? 206 : 200,
+            headers: {
+              etag: '"v1"',
+              'content-length': String(slice.length),
+              ...(range && {
+                'content-range': `bytes ${start}-${bytes.length - 1}/${bytes.length}`,
+              }),
+            },
+          });
+        }
+        throw new Error(`unexpected URL: ${url}`);
+      },
+    );
+
+    const p1 = await svc.getTextContent('gratefuldead', 2, 0, ctx, deadline());
+    expect(p1).toMatchObject({ identifier: 'GratefulDead', text: 'ab', hasMore: true });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    const saved1 = await ctx.state.get(`ia-text/${p1.nextContinuation}`);
+    expect(saved1).toMatchObject({
+      identifier: 'GratefulDead',
+      requestedIdentifier: 'gratefuldead',
+    });
+
+    // Third spelling rejected with char_offset 0.
+    await expect(
+      svc.getTextContent('GRATEFULDEAD', 2, 0, ctx, deadline(), {
+        continuation: p1.nextContinuation,
+      }),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_continuation', char_offset: 0 } });
+
+    // Resume with requested spelling: no extra lookup, reads stored /files, preserves requestedIdentifier.
+    const p2 = await svc.getTextContent('gratefuldead', 2, 0, ctx, deadline(), {
+      continuation: p1.nextContinuation,
+    });
+    expect(p2).toMatchObject({ identifier: 'GratefulDead', text: 'cd', hasMore: true });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    const saved2 = await ctx.state.get(`ia-text/${p2.nextContinuation}`);
+    expect(saved2).toMatchObject({
+      identifier: 'GratefulDead',
+      requestedIdentifier: 'gratefuldead',
+    });
+
+    // Resume with stored spelling: no extra lookup, preserves requestedIdentifier.
+    const p3 = await svc.getTextContent('GratefulDead', 2, 0, ctx, deadline(), {
+      continuation: p2.nextContinuation,
+    });
+    expect(p3).toMatchObject({ identifier: 'GratefulDead', text: 'ef', hasMore: true });
+    expect(lookup).toHaveBeenCalledTimes(1);
+    const saved3 = await ctx.state.get(`ia-text/${p3.nextContinuation}`);
+    expect(saved3).toMatchObject({
+      identifier: 'GratefulDead',
+      requestedIdentifier: 'gratefuldead',
+    });
+
+    // Exact-spelling initial read omits requestedIdentifier.
+    const exact = await svc.getTextContent('GratefulDead', 2, 0, ctx, deadline());
+    const savedExact = (await ctx.state.get(`ia-text/${exact.nextContinuation}`)) as Record<
+      string,
+      unknown
+    >;
+    expect(savedExact.identifier).toBe('GratefulDead');
+    expect(savedExact).not.toHaveProperty('requestedIdentifier');
+
+    // Expire p3 cursor: both spellings preserve char_offset 6; third spelling gets 0.
+    // Bypass TTL eviction by setting expiresAt in the past directly.
+    const key3 = `ia-text/${p3.nextContinuation}`;
+    await ctx.state.set(key3, {
+      ...(saved3 as Record<string, unknown>),
+      expiresAt: Date.now() - 1,
+    });
+    for (const [id, expectedOffset] of [
+      ['gratefuldead', 6],
+      ['GratefulDead', 6],
+      ['GRATEFULDEAD', 0],
+    ] as const) {
+      await expect(
+        svc.getTextContent(id, 2, 0, ctx, deadline(), { continuation: p3.nextContinuation }),
+      ).rejects.toMatchObject({
+        data: { reason: 'invalid_continuation', char_offset: expectedOffset },
+      });
+    }
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not call lookupIdentifiers on a continuation whose stored /files disappears, and preserves requestedIdentifier on find_incomplete', async () => {
+    vi.useFakeTimers();
+    const ctx = createMockContext({ errors: iaGetText.errors });
+    const lookup = vi.fn<IdentifierLookupFn>().mockResolvedValue({
+      exactPresent: false,
+      matches: ['GratefulDead'],
+      truncated: false,
+    });
+    const svc = makeService(lookup);
+    const bodyText = `${'x'.repeat(2_048)}needle`;
+    let reachStall!: () => void;
+    const stalled = new Promise<void>((resolve) => {
+      reachStall = resolve;
+    });
+    const baseImpl = (text: string) => {
+      const bytes = encoder.encode(text);
+      let firstDownload = true;
+      return async (url: string, _timeout: number, _ctx: unknown, init: RequestInit) => {
+        if (url === 'https://archive.org/metadata/gratefuldead/files') return jsonBody({});
+        if (url === 'https://archive.org/metadata/GratefulDead/files') {
+          return filesBody([{ name: 'book.txt', format: 'Text', size: String(bytes.length) }]);
+        }
+        const range = new Headers(init.headers).get('range');
+        const start = range ? Number(range.slice(6, -1)) : 0;
+        const slice = bytes.subarray(start);
+        if (firstDownload) {
+          firstDownload = false;
+          let sent = false;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (!sent) {
+                sent = true;
+                controller.enqueue(slice.subarray(0, 1_024));
+                return;
+              }
+              reachStall();
+              return new Promise<void>(() => {});
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { etag: '"f1"', 'content-length': String(slice.length) },
+          });
+        }
+        return new Response(slice, {
+          status: 206,
+          headers: {
+            etag: '"f1"',
+            'content-length': String(slice.length),
+            'content-range': `bytes ${start}-${bytes.length - 1}/${bytes.length}`,
+          },
+        });
+      };
+    };
+    fetchWithTimeout.mockImplementation(baseImpl(bodyText));
+
+    let settled = false;
+    const pending = svc.getTextContent('gratefuldead', 50, 0, ctx, deadline(), { find: 'needle' });
+    const caught = pending.catch((err: unknown) => {
+      settled = true;
+      return err;
+    });
+    await Promise.race([stalled, caught]);
+    if (!settled) await vi.advanceTimersByTimeAsync(29_000);
+    const err = (await caught) as McpError;
+    expect(err.data?.reason).toBe('find_incomplete');
+    const token = err.data?.next_continuation as string;
+    expect(token).toEqual(expect.any(String));
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    // Resume with requested spelling works without extra lookup.
+    const resumedReq = await svc.getTextContent('gratefuldead', 50, 0, ctx, deadline(), {
+      find: 'needle',
+      continuation: token,
+    });
+    expect(resumedReq).toMatchObject({ identifier: 'GratefulDead', text: 'needle' });
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    // Resume with stored spelling works without extra lookup.
+    const resumedStored = await svc.getTextContent('GratefulDead', 50, 0, ctx, deadline(), {
+      find: 'needle',
+      continuation: token,
+    });
+    expect(resumedStored).toMatchObject({ identifier: 'GratefulDead', text: 'needle' });
+    expect(lookup).toHaveBeenCalledTimes(1);
+
+    // Third spelling rejected.
+    await expect(
+      svc.getTextContent('GRATEFULDEAD', 50, 0, ctx, deadline(), {
+        find: 'needle',
+        continuation: token,
+      }),
+    ).rejects.toMatchObject({ data: { reason: 'invalid_continuation', char_offset: 0 } });
+
+    // Missing /files on continuation does not trigger lookup.
+    fetchWithTimeout.mockResolvedValueOnce(jsonBody({ error: 'gone' }));
+    await expect(
+      svc.getTextContent('gratefuldead', 50, 0, ctx, deadline(), { continuation: token }),
+    ).rejects.toMatchObject({ data: { reason: 'item_not_found', identifier: 'GratefulDead' } });
+    expect(lookup).toHaveBeenCalledTimes(1);
   });
 });

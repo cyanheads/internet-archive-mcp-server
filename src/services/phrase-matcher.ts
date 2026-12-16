@@ -2,9 +2,11 @@
  * @fileoverview Literal phrase matching for `find` on `ia_get_text` and `ia_get_snapshot`. Letters
  * compare under Unicode simple case folding, one code point to one, so every offset stays an
  * offset in the text searched; a White_Space run in the phrase matches any run of one or more
- * White_Space characters in the text; every other character matches itself. Text streams through
- * a Knuth–Morris–Pratt matcher over those tokens, whose time is linear in the text for any phrase
- * and whose state is proportional to the phrase. No regular expression is built from the phrase.
+ * White_Space characters in the text; 16 BMP quote and dash variants fold to their ASCII `'`, `"`,
+ * or `-` counterpart (one UTF-16 code unit to one); every other character matches itself. Text
+ * streams through a Knuth–Morris–Pratt matcher over those tokens, whose time is linear in the text
+ * for any phrase and whose state is proportional to the phrase. No regular expression is built from
+ * the phrase.
  * @module services/phrase-matcher
  */
 
@@ -64,11 +66,46 @@ function buildFoldTable(): Map<number, number> {
 }
 
 /**
- * `cp` under simple case folding: the least code point the `iu` regex flags treat as the same
- * letter (`ſ`, `s`, and `S` are all `S`; `ß` and `ẞ` are `ß`; `İ` and `ı` stay themselves).
+ * Fold the 16 supported BMP quote and dash variants to ASCII `'`, `"`, or `-`, returning `undefined`
+ * for every other code point. Each is uncased, non-`White_Space`, and one UTF-16 code unit, so
+ * offsets stay unchanged and `foldCodePoint`'s `< 0x80` fast path stays untouched.
+ */
+function foldPunctuation(cp: number): number | undefined {
+  switch (cp) {
+    case 0x02bc:
+    case 0x2018:
+    case 0x2019:
+    case 0x201a:
+    case 0x201b:
+      return 0x0027;
+    case 0x201c:
+    case 0x201d:
+    case 0x201e:
+    case 0x201f:
+      return 0x0022;
+    case 0x2010:
+    case 0x2011:
+    case 0x2012:
+    case 0x2013:
+    case 0x2014:
+    case 0x2015:
+    case 0x2212:
+      return 0x002d;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * `cp` under simple case folding and quote/dash folding: the least code point the `iu` regex flags
+ * treat as the same letter (`ſ`, `s`, and `S` are all `S`; `ß` and `ẞ` are `ß`; `İ` and `ı` stay
+ * themselves), plus the 16 BMP quote and dash variants folded to ASCII `'` (`U+0027`), `"`
+ * (`U+0022`), or `-` (`U+002D`).
  */
 export function foldCodePoint(cp: number): number {
   if (cp < 0x80) return cp >= 0x61 && cp <= 0x7a ? cp - 0x20 : cp;
+  const punctuation = foldPunctuation(cp);
+  if (punctuation !== undefined) return punctuation;
   foldTable ??= buildFoldTable();
   return foldTable.get(cp) ?? cp;
 }

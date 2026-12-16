@@ -70,6 +70,35 @@ describe('iaFindSnapshots', () => {
       },
     );
 
+    it('surfaces the service fallback notice alone and joins it with ignored-field notices (#111)', async () => {
+      const fallback =
+        'The Wayback replay did not return a capture, so this lookup fell back to the Availability API (and CDX), which prefers 2xx captures; a nearer non-2xx capture may exist.';
+      mockService.findClosest.mockResolvedValue({
+        snapshotUrl: 'https://web.archive.org/web/20150601000000/https://example.com',
+        timestamp: '20150601000000',
+        status: '200',
+        notice: fallback,
+      });
+
+      const alone = await runToolContract(iaFindSnapshots, {
+        url: 'example.com',
+        mode: 'closest',
+        timestamp: '20150601',
+      });
+      expect(alone.structuredContent).toMatchObject({ notice: fallback });
+      expect(contentText(alone)).toContain(fallback);
+
+      const joined = await runToolContract(iaFindSnapshots, {
+        url: 'example.com',
+        mode: 'closest',
+        timestamp: '20150601',
+        from: '2014',
+      });
+      const expected = `Closest mode ignores from. Use history mode to apply it. ${fallback}`;
+      expect(joined.structuredContent).toMatchObject({ notice: expected });
+      expect(contentText(joined)).toContain(expected);
+    });
+
     it('returns a single snapshot for a valid closest lookup', async () => {
       mockService.findClosest.mockResolvedValue({
         snapshotUrl: 'https://web.archive.org/web/20200101120000/https://example.com',

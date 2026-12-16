@@ -17,7 +17,10 @@ vi.mock('@/services/wayback/wayback-service.js', async (importOriginal) => ({
 vi.mock('@/services/archive-search/archive-search-service.js', () => ({
   getArchiveSearchService: vi.fn(),
 }));
-vi.mock('@/services/archive-metadata/archive-metadata-service.js', () => ({
+vi.mock('@/services/archive-metadata/archive-metadata-service.js', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('@/services/archive-metadata/archive-metadata-service.js')
+  >()),
   getArchiveMetadataService: vi.fn(),
 }));
 
@@ -26,6 +29,7 @@ import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshot
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
+import { iaSearchFullText } from '@/mcp-server/tools/definitions/ia-search-full-text.tool.js';
 import { iaSearchInside } from '@/mcp-server/tools/definitions/ia-search-inside.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import * as toolDefinitions from '@/mcp-server/tools/definitions/index.js';
@@ -37,6 +41,7 @@ const mockWayback = {
 };
 const mockSearch = {
   search: vi.fn(),
+  searchFullText: vi.fn(),
 };
 const mockMetadata = {
   getItem: vi.fn(),
@@ -54,12 +59,13 @@ beforeEach(() => {
 describe('tool annotations', () => {
   const tools = Object.values(toolDefinitions);
 
-  it('covers all six ia_* tools', () => {
+  it('covers all seven ia_* tools', () => {
     expect(tools.map((t) => t.name).sort()).toEqual([
       'ia_find_snapshots',
       'ia_get_item',
       'ia_get_snapshot',
       'ia_get_text',
+      'ia_search_full_text',
       'ia_search_inside',
       'ia_search_items',
     ]);
@@ -76,6 +82,7 @@ describe('tool annotations', () => {
 describe('required string inputs', () => {
   it.each([
     ['ia_search_items', 'query', iaSearchItems.input],
+    ['ia_search_full_text', 'query', iaSearchFullText.input],
     ['ia_get_item', 'identifier', iaGetItem.input],
     ['ia_get_text', 'identifier', iaGetText.input],
     ['ia_search_inside', 'identifier', iaSearchInside.input],
@@ -183,9 +190,38 @@ describe('definition smoke test', () => {
     expect(result.items[0]?.identifier).toBe('pg1342');
   });
 
+  it('executes ia_search_full_text', async () => {
+    mockSearch.searchFullText.mockResolvedValue({
+      hits: [
+        {
+          identifier: 'seattlecitydirec00seat',
+          title: 'Seattle city directory ..',
+          file: 'seattlecitydirec00seat_djvu.txt',
+          snippets: ['422 Smith Tower'],
+        },
+      ],
+      totalMatches: 9,
+    });
+
+    const ctx = createMockContext({ errors: iaSearchFullText.errors });
+    const result = await iaSearchFullText.handler(
+      iaSearchFullText.input.parse({ query: '"smith tower"' }),
+      ctx,
+    );
+
+    expect(result.total_matches).toBe(9);
+    expect(result.next_offset).toBe(1);
+    expect(result.hits[0]?.identifier).toBe('seattlecitydirec00seat');
+  });
+
   it('executes ia_get_item', async () => {
     mockMetadata.getItem.mockResolvedValue({
-      metadata: { identifier: 'pg1342', title: 'Pride and Prejudice', mediatype: 'texts' },
+      metadata: {
+        identifier: 'pg1342',
+        title: 'Pride and Prejudice',
+        mediatype: 'texts',
+        other_fields: [],
+      },
       files: [
         {
           name: 'pg1342_djvu.xml',
@@ -210,6 +246,8 @@ describe('definition smoke test', () => {
   it('executes ia_search_inside', async () => {
     const identifier = 'seattlecitydirec00seat';
     mockMetadata.searchInside.mockResolvedValue({
+      identifier,
+      query: 'zxvqzzrt98765432',
       source_file: `${identifier}_djvu.txt`,
       matches: [],
       total_matches: 0,
@@ -224,6 +262,7 @@ describe('definition smoke test', () => {
 
   it('executes ia_get_text', async () => {
     mockMetadata.getTextContent.mockResolvedValue({
+      identifier: 'pg1342',
       text: 'It is a truth universally acknowledged',
       hasMore: true,
       sourceFileBytes: 704_139,
@@ -241,7 +280,12 @@ describe('definition smoke test', () => {
 
   it('executes the ia://item/{identifier} resource', async () => {
     mockMetadata.getItem.mockResolvedValue({
-      metadata: { identifier: 'pg1342', title: 'Pride and Prejudice', mediatype: 'texts' },
+      metadata: {
+        identifier: 'pg1342',
+        title: 'Pride and Prejudice',
+        mediatype: 'texts',
+        other_fields: [],
+      },
       files: [
         {
           name: 'pg1342.txt',

@@ -84,7 +84,31 @@ describe('foldCodePoint', () => {
     }
   });
 
-  it('partitions the cased code points exactly as the iu flags do, and folds every other code point to itself', () => {
+  it('partitions the cased code points exactly as the iu flags do, folds the 16 quote and dash variants to ASCII, and folds every other code point to itself', () => {
+    const punctuationFolds = new Map<number, number>([
+      [0x2018, 0x0027],
+      [0x2019, 0x0027],
+      [0x201a, 0x0027],
+      [0x201b, 0x0027],
+      [0x02bc, 0x0027],
+      [0x201c, 0x0022],
+      [0x201d, 0x0022],
+      [0x201e, 0x0022],
+      [0x201f, 0x0022],
+      [0x2010, 0x002d],
+      [0x2011, 0x002d],
+      [0x2012, 0x002d],
+      [0x2013, 0x002d],
+      [0x2014, 0x002d],
+      [0x2015, 0x002d],
+      [0x2212, 0x002d],
+    ]);
+    expect(punctuationFolds.size).toBe(16);
+    for (const cp of punctuationFolds.keys()) {
+      expect(cp).toBeLessThanOrEqual(0xffff);
+      expect(isWhiteSpace(cp)).toBe(false);
+    }
+
     const cased: number[] = [];
     for (const cp of allCodePoints()) {
       const c = String.fromCodePoint(cp);
@@ -106,9 +130,18 @@ describe('foldCodePoint', () => {
     const anyCased = new RegExp(`[${cased.map((cp) => `\\u{${cp.toString(16)}}`).join('')}]`, 'iu');
     const casedSet = new Set(cased);
     for (const cp of allCodePoints()) {
-      if (casedSet.has(cp)) continue;
-      if (anyCased.test(String.fromCodePoint(cp)) || foldCodePoint(cp) !== cp) {
+      if (casedSet.has(cp)) {
+        if (punctuationFolds.has(cp)) throw new Error(`U+${cp.toString(16)} is cased`);
+        continue;
+      }
+      if (anyCased.test(String.fromCodePoint(cp))) {
         throw new Error(`U+${cp.toString(16)} shares a case class`);
+      }
+      const expected = punctuationFolds.get(cp) ?? cp;
+      if (foldCodePoint(cp) !== expected) {
+        throw new Error(
+          `U+${cp.toString(16)} folded to U+${foldCodePoint(cp).toString(16)}, expected U+${expected.toString(16)}`,
+        );
       }
     }
   });
@@ -234,6 +267,80 @@ describe('PhraseMatcher matching rules', () => {
       starts.push(matcher.length > 0 ? matcher.offsetOf(0) : -1);
     });
     expect(starts).toEqual([0, 0, 0, 1, 1]);
+  });
+
+  it('matches every quote and dash variant with every other member of its group and keeps groups disjoint (#122)', () => {
+    const groups = [
+      ["'", '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{02bc}'],
+      ['"', '\u{201c}', '\u{201d}', '\u{201e}', '\u{201f}'],
+      ['-', '\u{2010}', '\u{2011}', '\u{2012}', '\u{2013}', '\u{2014}', '\u{2015}', '\u{2212}'],
+    ];
+    for (const [gi, groupA] of groups.entries()) {
+      for (const a of groupA) {
+        expect(compilePhrase(a)?.length).toBe(1);
+        for (const [gj, groupB] of groups.entries()) {
+          for (const b of groupB) {
+            const want = gi === gj ? 1 : undefined;
+            expect(findPhrase(`x${b}y`, phraseOf(a), 0)).toBe(want);
+            expect(firstMatch(`x${b}y`, a)).toBe(want);
+          }
+        }
+      }
+    }
+    expect(findPhrase('Here\u{2019}s how you know', phraseOf("Here's how"), 0)).toBe(0);
+    expect(findPhrase('\u{201c}Hello\u{201d}', phraseOf('"Hello"'), 0)).toBe(0);
+    expect(findPhrase('2020\u{2013}2025', phraseOf('2020-2025'), 0)).toBe(0);
+    expect(findPhrase('2020-2025', phraseOf('2020\u{2014}2025'), 0)).toBe(0);
+  });
+
+  it('preserves UTF-16 and UTF-8 byte offsets and leaves matched text unchanged when ASCII matches 3-byte punctuation (#122)', () => {
+    const text = 'Say \u{201c}Here\u{2019}s 1\u{2013}2\u{201d}!';
+    const phrase = phraseOf('"Here\'s 1-2"');
+    const matcher = new PhraseMatcher(phrase);
+    const encoder = new TextEncoder();
+    let offset = 0;
+    let byte = 0;
+    let done = false;
+    for (const ch of text) {
+      done = matcher.push(ch.codePointAt(0) as number, offset, byte);
+      if (done) break;
+      offset += ch.length;
+      byte += encoder.encode(ch).length;
+    }
+    expect(done).toBe(true);
+    expect(matcher.offsetOf(0)).toBe(4);
+    expect(matcher.byteOf(0)).toBe(4);
+    // Token 1 is 'H' right after the 3-byte left double quote at byte 4.
+    expect(matcher.offsetOf(1)).toBe(5);
+    expect(matcher.byteOf(1)).toBe(7);
+    // Token 5 is the 3-byte right single quote at UTF-16 offset 9, byte 11; token 6 is 's' at UTF-16 10, byte 14.
+    expect(matcher.offsetOf(5)).toBe(9);
+    expect(matcher.byteOf(5)).toBe(11);
+    expect(matcher.offsetOf(6)).toBe(10);
+    expect(matcher.byteOf(6)).toBe(14);
+    expect(text.slice(matcher.offsetOf(0), matcher.offsetOf(0) + phrase.length)).toBe(
+      '\u{201c}Here\u{2019}s 1\u{2013}2\u{201d}',
+    );
+  });
+
+  it.each([
+    ["'", '\u{2032}'],
+    ['"', '\u{2033}'],
+    ["'", '`'],
+    ['"', '\u{00ab}'],
+    ['"', '\u{00bb}'],
+    ["'", '\u{2039}'],
+    ["'", '\u{203a}'],
+    ['"', '\u{ff02}'],
+    ["'", '\u{ff07}'],
+    ['...', '\u{2026}'],
+    ['\u{2026}', '...'],
+    ['a--b', 'a\u{2014}b'],
+    ['a\u{2014}b', 'a--b'],
+    ['e', 'é'],
+    ['"Hello"', '\u{00ab}Hello\u{00bb}'],
+  ])('keeps %j distinct from %j (#122)', (find, text) => {
+    expect(findPhrase(text, phraseOf(find), 0)).toBeUndefined();
   });
 });
 

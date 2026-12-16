@@ -24,6 +24,107 @@ describe('ia_search_inside', () => {
     expect(input).toEqual({ identifier: 'book', query: 'needle', offset: 0, limit: 20 });
     const volume = bookVolume(input, raw, { files: [first, second], incomplete: false }, ctx);
     expect(volume.file).toBe('one_djvu.txt');
+    expect(volume).toHaveProperty('volumeCount', 2);
+  });
+
+  it('reports volumeCount only when file is omitted and multiple DjVuTXT entries exist (case-insensitive)', () => {
+    const mixed = [
+      { ...first, format: 'DjVuTXT' },
+      { ...second, format: 'djvutxt' },
+      { ...file('three'), format: 'DJVUTXT' },
+      {
+        name: 'notes.txt',
+        format: 'Text',
+        downloadUrl: 'https://archive.org/download/book/notes.txt',
+      },
+      {
+        name: 'book.pdf',
+        format: 'Text PDF',
+        downloadUrl: 'https://archive.org/download/book/book.pdf',
+      },
+      { name: 'book_meta.txt', downloadUrl: 'https://archive.org/download/book/book_meta.txt' },
+    ];
+    expect(bookVolume(input, raw, { files: mixed, incomplete: false }, ctx)).toHaveProperty(
+      'volumeCount',
+      3,
+    );
+    expect(bookVolume(input, raw, { files: mixed, incomplete: true }, ctx)).toHaveProperty(
+      'volumeCount',
+      3,
+    );
+    expect(bookVolume(input, raw, { files: [first], incomplete: false }, ctx)).not.toHaveProperty(
+      'volumeCount',
+    );
+    expect(bookVolume(input, raw, { files: [first], incomplete: true }, ctx)).not.toHaveProperty(
+      'volumeCount',
+    );
+    expect(
+      bookVolume(
+        { ...input, file: first.name },
+        raw,
+        { files: [first, second], incomplete: false },
+        ctx,
+      ),
+    ).not.toHaveProperty('volumeCount');
+    expect(
+      bookVolume(
+        { ...input, file: second.name },
+        raw,
+        { files: [first, second], incomplete: false },
+        ctx,
+      ),
+    ).not.toHaveProperty('volumeCount');
+  });
+
+  it('forwards normalized query and optional volumeCount through insidePage', () => {
+    const multi = bookVolume(
+      { ...input, query: '\u{201C}Pemberley House\u{201D}' },
+      raw,
+      { files: [first, second], incomplete: false },
+      ctx,
+    );
+    const multiPage = insidePage({ indexed: true, matches: [] }, multi, input, ctx);
+    expect(multiPage).toMatchObject({ query: '"Pemberley House"', volumeCount: 2 });
+
+    const single = bookVolume(input, raw, { files: [first], incomplete: false }, ctx);
+    const singlePage = insidePage({ indexed: true, matches: [] }, single, input, ctx);
+    expect(singlePage).toMatchObject({ query: 'needle' });
+    expect(singlePage).not.toHaveProperty('volumeCount');
+  });
+
+  it('documents single-volume scope, multi-word semantics, and notices on tool metadata', () => {
+    const toolDesc = iaSearchInside.description ?? '';
+    const fileDesc = iaSearchInside.input.shape.file.description ?? '';
+    const queryDesc = iaSearchInside.input.shape.query.description ?? '';
+    const noticeDesc = iaSearchInside.enrichment?.notice.description ?? '';
+
+    expect(toolDesc).toMatch(/each call.*one volume/i);
+    expect(fileDesc).toMatch(/each call.*one volume/i);
+    expect(noticeDesc).toMatch(/one call.*one volume/i);
+    expect(noticeDesc).toContain('DjVuTXT');
+    expect(noticeDesc).toMatch(/phrase/i);
+
+    expect(queryDesc).toContain('"Pemberley House"');
+    expect(queryDesc).toMatch(/volume-level AND/i);
+    expect(queryDesc).toMatch(/passage-level OR/i);
+    expect(queryDesc).toMatch(/AND.*literally.*"and"/);
+    expect(queryDesc).toContain('typographic double quotes');
+    expect(queryDesc).not.toContain('effective_query');
+  });
+
+  it.each([
+    ['\u{201C}Pemberley House\u{201D}', '"Pemberley House"'],
+    ['"the \u{201C}great\u{201D} war"', '"the \u{201C}great\u{201D} war"'],
+    ['5\u{201D} disk', '5\u{201D} disk'],
+  ])('sets normalized q and exposes query on bookVolume (%j -> %j)', (rawQuery, expected) => {
+    const volume = bookVolume(
+      { ...input, query: rawQuery },
+      raw,
+      { files: [first], incomplete: false },
+      ctx,
+    );
+    expect(volume.url.searchParams.get('q')).toBe(expected);
+    expect(volume.query).toBe(expected);
   });
 
   it.each([

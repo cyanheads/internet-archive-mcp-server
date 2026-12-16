@@ -5,6 +5,7 @@
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { invalidParams, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { normalizeQuotes } from '../normalize-quotes.js';
 import { incompleteManifest } from './manifest.js';
 import type { ArchiveFile } from './types.js';
 
@@ -113,14 +114,23 @@ export function bookVolume(
   ) {
     throw unavailable(ctx, 'The Archive record lacks a valid storage host or item directory.');
   }
+  const normalizedQuery = normalizeQuotes(query);
   const url = new URL(`https://${server}${ENDPOINT}`);
-  url.search = new URLSearchParams({ item_id: identifier, doc, path: dir, q: query }).toString();
+  url.search = new URLSearchParams({
+    item_id: identifier,
+    doc,
+    path: dir,
+    q: normalizedQuery,
+  }).toString();
   const volume = doc === identifier ? '' : `/${encodeURIComponent(doc)}`;
   return {
     url,
+    query: normalizedQuery,
     file: selected.name,
     reader: `https://archive.org/details/${encodeURIComponent(identifier)}${volume}/page/leaf`,
     labels: printedPages(raw.page_numbers, doc, volumes.length === 1 && !incomplete, identifier),
+    // Internal count for the multi-volume notice; omitted when a file was named or only one exists.
+    ...(file === undefined && volumes.length > 1 && { volumeCount: volumes.length }),
   };
 }
 
@@ -169,6 +179,7 @@ export function insidePage(
   const matches = Matches.safeParse(raw.matches);
   if (!matches.success) throw unavailable(ctx, 'BookReader returned malformed search matches.');
   return {
+    identifier,
     source_file: volume.file,
     total_matches: matches.data.length,
     matches: matches.data.slice(offset, offset + limit).map(({ text, par }) => {
@@ -181,5 +192,8 @@ export function insidePage(
         reader_url: `${volume.reader}${leaf}/mode/1up`,
       };
     }),
+    // Internal fields read by the tool handler for notices and stripped before returning output.
+    query: volume.query,
+    ...(volume.volumeCount !== undefined && { volumeCount: volume.volumeCount }),
   };
 }

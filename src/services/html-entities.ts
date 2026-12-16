@@ -1,8 +1,9 @@
 /**
  * @fileoverview Named character references decoded in HTML text: HTML 4.01's
  * 252 entities plus `apos` and the WHATWG upper-case aliases `AMP` `LT` `GT` `QUOT`
- * `COPY` `REG`. Code points follow the WHATWG table, which differs from HTML 4.01 only
- * for `lang`/`rang` (U+27E8/U+27E9, where HTML 4.01 had U+2329/U+232A).
+ * `COPY` `REG`, along with the 106-entry WHATWG legacy subset valid without a trailing
+ * semicolon in HTML page text. Code points follow the WHATWG table, which differs from
+ * HTML 4.01 only for `lang`/`rang` (U+27E8/U+27E9, where HTML 4.01 had U+2329/U+232A).
  * @module services/html-entities
  */
 
@@ -60,3 +61,19 @@ export const NAMED_CHARACTER_REFERENCES: ReadonlyMap<string, string> = new Map([
     return [name, String.fromCodePoint(Number.parseInt(hex, 16))] as const;
   }),
 ]);
+
+/** Non-Latin-1 WHATWG named character references valid without a trailing semicolon (`apos` excluded). */
+const LEGACY_ASCII_AND_UPPER = words('amp lt gt quot AMP LT GT QUOT COPY REG');
+
+/**
+ * The 106 WHATWG legacy named character references valid without a trailing semicolon in HTML
+ * page text: all 96 `LATIN_1` names plus `amp`, `lt`, `gt`, `quot`, `AMP`, `LT`, `GT`, `QUOT`,
+ * `COPY`, and `REG` (`apos` excluded). Values come from `NAMED_CHARACTER_REFERENCES`.
+ */
+export const LEGACY_NAMED_CHARACTER_REFERENCES: ReadonlyMap<string, string> = new Map(
+  [...LATIN_1, ...LEGACY_ASCII_AND_UPPER].map((name) => {
+    const value = NAMED_CHARACTER_REFERENCES.get(name);
+    if (value === undefined) throw new Error(`Unknown legacy character reference: ${name}`);
+    return [name, value] as const;
+  }),
+);

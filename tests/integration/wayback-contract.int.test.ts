@@ -41,6 +41,10 @@ const routeAvailability = (respond: FetchMockResponder) =>
   http.route({ match: isAvailability, respond });
 const routeCdx = (respond: FetchMockResponder) => http.route({ match: isCdx, respond });
 const routeReplay = (respond: FetchMockResponder) => http.route({ match: isReplay, respond });
+const routeReplayHeadUnavailable = () =>
+  http.route({ match: (r) => r.method === 'HEAD' && isReplay(r), respond: UNAVAILABLE });
+const FALLBACK_NOTICE =
+  'The Wayback replay did not return a capture, so this lookup fell back to the Availability API (and CDX), which prefers 2xx captures; a nearer non-2xx capture may exist.';
 
 const EMPTY_AVAILABILITY = () => Response.json({ archived_snapshots: {} });
 const cdxRows =
@@ -189,20 +193,22 @@ afterEach(() => {
 
 describe('ia_find_snapshots mode-specific fields (#101)', () => {
   const closest = { url: 'https://example.com/', mode: 'closest', timestamp: '20200101' } as const;
-  const answer = () =>
-    Response.json({
-      archived_snapshots: {
-        closest: {
-          available: true,
-          timestamp: '20200102000000',
-          url: 'http://web.archive.org/web/20200102000000/https://example.com/',
-          status: '200',
-        },
-      },
+  const routeClosestHead = () => {
+    const start = 'https://web.archive.org/web/20200101/https://example.com/';
+    const served = 'https://web.archive.org/web/20200102000000/https://example.com/';
+    http.route({ match: start, respond: nearestCapture(served) });
+    http.route({
+      match: served,
+      respond: () =>
+        new Response(null, {
+          status: 200,
+          headers: { 'memento-datetime': 'Thu, 02 Jan 2020 00:00:00 GMT' },
+        }),
     });
+  };
 
   it('names just the ignored fields without reading their values or looking up the cursor', async () => {
-    routeAvailability(answer);
+    routeClosestHead();
     const plain = await runToolContract(iaFindSnapshots, closest);
     const extra = await runToolContract(iaFindSnapshots, {
       ...closest,
@@ -230,8 +236,10 @@ describe('ia_find_snapshots mode-specific fields (#101)', () => {
       /yesterday|tomorrow|404|application\/pdf|urlkey|private/,
     );
     expect(http.calls.map((c) => c.request.url)).toEqual([
-      http.calls[0]!.request.url,
-      http.calls[0]!.request.url,
+      'https://web.archive.org/web/20200101/https://example.com/',
+      'https://web.archive.org/web/20200102000000/https://example.com/',
+      'https://web.archive.org/web/20200101/https://example.com/',
+      'https://web.archive.org/web/20200102000000/https://example.com/',
     ]);
   });
 
@@ -266,7 +274,7 @@ describe('ia_find_snapshots mode-specific fields (#101)', () => {
   });
 
   it('gives blank fields and a history URL’s embedded timestamp no effect or notice', async () => {
-    routeAvailability(answer);
+    routeClosestHead();
     routeCdx(cdxRows(['20200102000000', 'https://example.com/', '200']));
     const plain = await runToolContract(iaFindSnapshots, closest);
     const blank = await runToolContract(iaFindSnapshots, {
@@ -294,6 +302,7 @@ describe('ia_find_snapshots mode-specific fields (#101)', () => {
 });
 
 describe('Wayback capture identity (#106)', () => {
+  beforeEach(routeReplayHeadUnavailable);
   const url = 'https://example.com/';
   const timestamp = '20170102000000';
   const replayUrl = 'https://web.archive.org/web/20170102000000/https://example.com/';
@@ -331,6 +340,7 @@ describe('Wayback capture identity (#106)', () => {
             replay_url: 'https://web.archive.org/web/20161231000000/https://example.com/b',
           },
         ],
+        notice: FALLBACK_NOTICE,
       });
       expect(contentText(result)).toContain('**Status:** 200');
       expect(calls(isCdx)).toHaveLength(1);
@@ -357,6 +367,7 @@ describe('Wayback capture identity (#106)', () => {
       const result = await runToolContract(iaFindSnapshots, input);
       expect(result.structuredContent).toStrictEqual({
         snapshots: [{ timestamp, replay_url: replayUrl }],
+        notice: FALLBACK_NOTICE,
       });
       expect(contentText(result)).toContain(replayUrl);
       expect(contentText(result)).not.toContain('**Status:**');
@@ -397,16 +408,17 @@ describe('Wayback capture identity (#106)', () => {
       const result =
         kind === 'find'
           ? await runToolContract(iaFindSnapshots, input)
-          : await runToolContract(iaGetSnapshot, { url, timestamp: '2017' });
+          : await runToolContract(iaGetSnapshot, { url, timestamp: '' });
       expect(result.structuredContent).toMatchObject({ error: { data: { reason } } });
       expect(contentText(result)).toContain(reason);
       expect(calls(isCdx)).toHaveLength(1);
-      expect(calls(isReplay)).toHaveLength(0);
+      expect(calls((r) => isReplay(r) && r.method === 'GET')).toHaveLength(0);
     },
   );
 });
 
 describe('ia_find_snapshots closest mode', () => {
+  beforeEach(routeReplayHeadUnavailable);
   const closest = { url: 'nasa.gov', mode: 'closest', timestamp: '20200101' } as const;
 
   it('returns the Availability capture as an https replay URL without querying CDX', async () => {
@@ -2101,6 +2113,7 @@ describe('ia_find_snapshots history mode: an empty list means CDX listed no rows
     });
 
     it('ia_find_snapshots closest, after Availability 503s: availability_unavailable, never a miss', async () => {
+      routeReplayHeadUnavailable();
       routeAvailability(UNAVAILABLE);
       routeCdx(NOT_ROWS);
 
@@ -2125,7 +2138,7 @@ describe('ia_find_snapshots history mode: an empty list means CDX listed no rows
 
       const result = await runToolContract(iaGetSnapshot, {
         url: 'example.com',
-        timestamp: '2020',
+        timestamp: '',
       });
 
       expect(result.isError).toBe(true);
@@ -2145,12 +2158,12 @@ describe('ia_find_snapshots history mode: an empty list means CDX listed no rows
 describe('ia_get_snapshot', () => {
   const PAGE = '<html><body><p>Hello&nbsp;world &rsaquo; more</p></body></html>';
 
-  it('resolves an 8-digit timestamp through the CDX fallback and fetches that capture', async () => {
+  it('resolves a blank timestamp through the CDX fallback and fetches that capture', async () => {
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows(['20200101231916', 'https://www.nasa.gov/', '200']));
     routeReplay(replay(PAGE));
 
-    const result = await runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' });
+    const result = await runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' });
 
     const replayUrl = 'https://web.archive.org/web/20200101231916/https://www.nasa.gov/';
     expect(result.structuredContent).toMatchObject({
@@ -2180,7 +2193,7 @@ describe('ia_get_snapshot', () => {
     );
     routeReplay(replay(PAGE));
 
-    const result = await runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' });
+    const result = await runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' });
 
     expect(calls(isReplay)[0]?.request.url).toBe(
       'https://web.archive.org/web/20200101004937/https://www.nasa.gov/',
@@ -2196,7 +2209,7 @@ describe('ia_get_snapshot', () => {
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows());
 
-    const result = await runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' });
+    const result = await runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' });
 
     const recovery = hint(iaGetSnapshot.errors, 'no_snapshot_available');
     expect(result.structuredContent).toMatchObject({
@@ -2212,7 +2225,7 @@ describe('ia_get_snapshot', () => {
     routeReplay(replay(PAGE));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' }),
+      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' }),
     );
 
     expect(result.structuredContent).toMatchObject({
@@ -2232,23 +2245,23 @@ describe('ia_get_snapshot', () => {
     routeCdx(() => new Response('Temporarily Offline', { status: 503 }));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' }),
+      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' }),
     );
 
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.ServiceUnavailable,
-        message: expect.stringMatching(LOOKUP_FAILED_MESSAGE),
+        message: expect.stringMatching(
+          /^The closest-capture lookup for nasa\.gov did not complete: Availability API .+ The CDX closest-capture check it fell back to did not complete either: /,
+        ),
         data: {
           reason: 'content_fetch_failed',
-          recovery: { hint: expect.stringMatching(NO_LOOKUP_ROUTE) },
+          recovery: { hint: expect.stringMatching(/history mode and status_filter "200"/) },
         },
       },
     });
     const text = contentText(result);
-    expect(text).toMatch(
-      /^Error: The closest-capture lookup for nasa\.gov near 20200101 did not complete/m,
-    );
+    expect(text).toMatch(/^Error: The closest-capture lookup for nasa\.gov did not complete/m);
     expect(text).not.toContain(hint(iaGetSnapshot.errors, 'content_fetch_failed'));
     expect(calls(isAvailability)).toHaveLength(4);
     expect(calls(isCdx)).toHaveLength(1);
@@ -2261,7 +2274,7 @@ describe('ia_get_snapshot', () => {
     vi.useFakeTimers();
     const start = Date.now();
 
-    const pending = runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' });
+    const pending = runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' });
     await vi.runAllTimersAsync();
     const result = await pending;
 
@@ -2273,7 +2286,7 @@ describe('ia_get_snapshot', () => {
         ),
         data: {
           reason: 'content_fetch_failed',
-          recovery: { hint: expect.stringMatching(NO_LOOKUP_ROUTE) },
+          recovery: { hint: expect.stringMatching(/history mode and status_filter "200"/) },
         },
       },
     });
@@ -2286,7 +2299,7 @@ describe('ia_get_snapshot', () => {
     routeCdx(hang);
     vi.useFakeTimers();
 
-    const pending = runToolContract(iaGetSnapshot, { url: 'github.com', timestamp: '20180101' });
+    const pending = runToolContract(iaGetSnapshot, { url: 'github.com', timestamp: '' });
     await vi.advanceTimersByTimeAsync(25_000);
     const result = await pending;
 
@@ -2310,7 +2323,7 @@ describe('ia_get_snapshot', () => {
     routeReplay(replay(PAGE));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' }),
+      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' }),
     );
 
     expect(result.structuredContent).toMatchObject({ resolved_timestamp: '20200101231916' });
@@ -2325,16 +2338,18 @@ describe('ia_get_snapshot', () => {
     routeCdx(() => new Response('Temporarily Offline', { status: 503 }));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' }),
+      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' }),
     );
 
     expect(result.structuredContent).toMatchObject({
       error: {
-        message: expect.stringMatching(LOOKUP_FAILED_MESSAGE),
+        message: expect.stringMatching(
+          /^The closest-capture lookup for nasa\.gov did not complete: Availability API .+ The CDX closest-capture check it fell back to did not complete either: /,
+        ),
         data: {
           reason: 'content_fetch_failed',
           retryAfter: '120',
-          recovery: { hint: expect.stringMatching(/wait 120 seconds, then list nearby captures/) },
+          recovery: { hint: expect.stringMatching(/wait 120 seconds, then list captures/) },
         },
       },
     });
@@ -2348,7 +2363,7 @@ describe('ia_get_snapshot', () => {
     routeCdx(() => new Response('Temporarily Offline', { status: 503 }));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '20200101' }),
+      runToolContract(iaGetSnapshot, { url: 'nasa.gov', timestamp: '' }),
     );
 
     expect(result.structuredContent).toMatchObject({
@@ -2357,25 +2372,17 @@ describe('ia_get_snapshot', () => {
         data: { reason: 'content_fetch_failed' },
       },
     });
+    expect(calls(isAvailability)).toHaveLength(4);
   });
 
   it('reports the served capture’s own status when Wayback followed a redirect capture', async () => {
-    routeAvailability(() =>
-      Response.json({
-        archived_snapshots: {
-          closest: {
-            url: 'http://web.archive.org/web/20200101230622/http://nasa.gov/',
-            timestamp: '20200101230622',
-            status: '301',
-          },
-        },
-      }),
-    );
-    const asked = 'https://web.archive.org/web/20200101230622/http://nasa.gov/';
+    const asked = 'https://web.archive.org/web/20200101/nasa.gov';
+    const redirectCapture = 'https://web.archive.org/web/20200101230622/http://nasa.gov/';
     const target = 'https://web.archive.org/web/20200101230622/https://www.nasa.gov/';
     const served = 'https://web.archive.org/web/20200101230626/https://www.nasa.gov/';
+    http.route({ match: asked, respond: nearestCapture(redirectCapture) });
     http.route({
-      match: asked,
+      match: redirectCapture,
       respond: archivedRedirect(301, 'Wed, 01 Jan 2020 23:06:22 GMT', target),
     });
     http.route({ match: target, respond: nearestCapture(served) });
@@ -2394,7 +2401,7 @@ describe('ia_get_snapshot', () => {
     const text = contentText(result);
     expect(text).toContain('**Resolved Timestamp:** 20200101230626 | **Status:** 200');
     expect(text).toContain(`> ${notice}`);
-    expect(replayUrls()).toEqual([asked, target, served]);
+    expect(replayUrls()).toEqual([asked, redirectCapture, target, served]);
   });
 
   it('discloses a body cut at the byte ceiling on both surfaces', async () => {
@@ -2553,18 +2560,18 @@ describe('ia_get_snapshot following a replay’s redirects (#63)', () => {
   const errorOf = (result: ToolResult) =>
     (result.structuredContent as { error: { code: number; message: string } }).error;
 
-  /** `no_snapshot_available` with `message` and the declared hint, on both surfaces. */
-  const expectDeadEnd = (result: ToolResult, message: string) => {
+  /** `no_snapshot_available` with `message` and `expectedHint` (default: declared), on both surfaces. */
+  const expectDeadEnd = (result: ToolResult, message: string, expectedHint = recovery()) => {
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
         message,
-        data: { reason: 'no_snapshot_available', recovery: { hint: recovery() } },
+        data: { reason: 'no_snapshot_available', recovery: { hint: expectedHint } },
       },
     });
     const text = contentText(result);
     expect(text).toContain(`Error: ${message}`);
-    expect(text).toContain(`Recovery: ${recovery()}`);
+    expect(text).toContain(`Recovery: ${escapeMarkdownInline(expectedHint)}`);
   };
 
   it('follows an archived redirect with a root-relative Location to the served capture, and its next page is one request to that capture', async () => {
@@ -2708,6 +2715,7 @@ describe('ia_get_snapshot following a replay’s redirects (#63)', () => {
     expectDeadEnd(
       result,
       'The capture of http://www.example.org/ at 20190419141850 is an archived HTTP 301 redirect to https://redirected.example.org/status; its capture at 20190419141856 is an archived HTTP 503 error page.',
+      `To read the error page itself, call ia_get_snapshot with url "https://redirected.example.org/status", timestamp 20190419141856, and as_archived true. ${recovery()}`,
     );
     expect(errorOf(result).message).not.toContain(
       'capture at 20190419141850 is an archived HTTP 503',
@@ -2838,6 +2846,7 @@ describe('ia_get_snapshot following a replay’s redirects (#63)', () => {
       expectDeadEnd(
         result,
         'The capture of example.com at 20200104000551 is an archived HTTP 503 error page — the site returned that error when it was captured, so the capture holds no copy of the page itself.',
+        `To read the error page itself, call ia_get_snapshot with url "https://example.com/", timestamp 20200104000551, and as_archived true. ${recovery()}`,
       );
       expect(replayUrls()).toEqual([asked, nearest]);
     });
@@ -3762,7 +3771,7 @@ describe('ia_get_snapshot find (#82)', () => {
     });
 
     const page = result.structuredContent as Page;
-    const notice = `No match for find in the capture of \`${PRIVACY.url}\` at ${PRIVACY.timestamp} (resolved_timestamp) from char_offset 0 to the end of its text.`;
+    const notice = `No match for find in the capture of \`${PRIVACY.url}\` at ${PRIVACY.timestamp} (resolved_timestamp) from char_offset 0 to the end of its text. Straight and curly quotes and dash variants match each other; other punctuation must match exactly.`;
     expect(page).toMatchObject({ text: '', char_offset: 0, has_more: false, links: [] });
     expect(page.total_links).toBe(1);
     expect(page.total_chars).toBeGreaterThan(100);
@@ -3776,6 +3785,7 @@ describe('ia_get_snapshot find (#82)', () => {
 
 describe('Wayback failures that keep their current handling', () => {
   it('ia_find_snapshots closest mode returns a non-200 fallback capture with its statuscode', async () => {
+    routeReplayHeadUnavailable();
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows(['20190102065701', 'http://www.google.com:80/foo', '404']));
 
@@ -3788,9 +3798,10 @@ describe('Wayback failures that keep their current handling', () => {
     expect(result.isError).toBeFalsy();
     expect(result.structuredContent).toMatchObject({
       snapshots: [{ timestamp: '20190102065701', statuscode: '404' }],
+      notice: FALLBACK_NOTICE,
     });
     expect(contentText(result)).toContain('**Status:** 404');
-    expect(calls(isReplay)).toHaveLength(0);
+    expect(calls(isReplay)).toHaveLength(1);
   });
 
   it('ia_get_snapshot reports a replay 404 without Memento-Datetime as no_snapshot_available after one request', async () => {
@@ -3886,8 +3897,7 @@ describe('Wayback timeouts and network errors surface under the declared reason'
       mode: 'closest',
       timestamp: '20200101',
     });
-  const getClosest = () =>
-    runToolContract(iaGetSnapshot, { url: 'example.com', timestamp: '20200101' });
+  const getClosest = () => runToolContract(iaGetSnapshot, { url: 'example.com', timestamp: '' });
   const getExact = () =>
     runToolContract(iaGetSnapshot, { url: 'example.com', timestamp: '20200104000551' });
 
@@ -3917,6 +3927,7 @@ describe('Wayback timeouts and network errors surface under the declared reason'
     });
 
     it('the Availability API answers availability_unavailable after one request, with no fallback', async () => {
+      routeReplayHeadUnavailable();
       routeAvailability(respond);
 
       const { result, elapsedMs } = await runTimed(findClosest);
@@ -3990,13 +4001,14 @@ describe('Wayback timeouts and network errors surface under the declared reason'
   ] as const)(
     'a refused connection to %s surfaces as %s after four attempts',
     async (_label, reason, match, run, def) => {
+      if (run === findClosest) routeReplayHeadUnavailable();
       http.route({ match, respond: refused });
 
       const { result } = await runTimed(run);
 
       expectDeclared(result, reason, hint(def.errors, reason));
       expect(calls(match)).toHaveLength(4);
-      expect(http.calls).toHaveLength(4);
+      expect(http.calls).toHaveLength(run === findClosest ? 5 : 4);
     },
   );
 
@@ -4014,17 +4026,19 @@ describe('Wayback timeouts and network errors surface under the declared reason'
   ] as const)(
     'a connection dropped mid-body by %s surfaces as %s after four attempts',
     async (_label, reason, match, run, def) => {
+      if (run === findClosest) routeReplayHeadUnavailable();
       http.route({ match, respond: dropped('[["timestamp"') });
 
       const { result } = await runTimed(run);
 
       expectDeclared(result, reason, hint(def.errors, reason));
       expect(calls(match)).toHaveLength(4);
-      expect(http.calls).toHaveLength(4);
+      expect(http.calls).toHaveLength(run === findClosest ? 5 : 4);
     },
   );
 
   it('a CDX fallback dropped mid-body surfaces as cdx_unavailable after one request', async () => {
+    routeReplayHeadUnavailable();
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(dropped('[["timestamp"'));
 
@@ -4065,6 +4079,7 @@ describe('Wayback timeouts and network errors surface under the declared reason'
   ] as const)(
     'an Availability API redirect loop under %s surfaces as %s naming it, with no CDX fallback',
     async (_label, reason, run, def) => {
+      if (run === findClosest) routeReplayHeadUnavailable();
       routeAvailability(toItself);
 
       const { result } = await runTimed(run);
@@ -4094,6 +4109,7 @@ describe('Wayback timeouts and network errors surface under the declared reason'
   });
 
   describe('a closest-mode CDX check that gets no answer names what CDX did', () => {
+    beforeEach(routeReplayHeadUnavailable);
     const EMPTY_THEN =
       'The Availability API found no capture of example.com near 20200101, and the CDX closest-capture check did not complete: ';
     const FAILED_THEN =
@@ -4229,7 +4245,7 @@ describe('one call deadline spans every request a Wayback call chains (#55)', ()
   const getLookup = (signal?: AbortSignal) =>
     runToolContract(
       iaGetSnapshot,
-      { url: 'example.com', timestamp: '2020' },
+      { url: 'example.com', timestamp: '' },
       signal && { context: { signal } },
     );
   const getExact = (signal?: AbortSignal) =>
@@ -4313,7 +4329,12 @@ describe('one call deadline spans every request a Wayback call chains (#55)', ()
 
     // The lookup answers at 54.8 s, leaving the replay 0.2 s.
     expect(elapsedMs).toBe(55_000);
-    expectDeadline(result, iaGetSnapshot.errors, 'content_fetch_failed', REPLAY_EXPIRED('2020'));
+    expectDeadline(
+      result,
+      iaGetSnapshot.errors,
+      'content_fetch_failed',
+      REPLAY_EXPIRED('20200101000000'),
+    );
     expect(calls(isAvailability)).toHaveLength(1);
     expect(calls(isCdx)).toHaveLength(1);
     expect(calls(isReplay)).toHaveLength(1);
@@ -4331,7 +4352,12 @@ describe('one call deadline spans every request a Wayback call chains (#55)', ()
     const { result, elapsedMs } = await runTimed(() => getLookup());
 
     expect(elapsedMs).toBe(55_000);
-    expectDeadline(result, iaGetSnapshot.errors, 'content_fetch_failed', REPLAY_EXPIRED('2020'));
+    expectDeadline(
+      result,
+      iaGetSnapshot.errors,
+      'content_fetch_failed',
+      REPLAY_EXPIRED('20200101000000'),
+    );
     expect(calls(isPlainReplay)).toHaveLength(1);
     expect(calls(isRaw)).toHaveLength(1);
   });
@@ -4520,16 +4546,17 @@ describe('ia_get_snapshot on an archived error capture', () => {
 
       const result = await runWithRetries(() => runToolContract(iaGetSnapshot, { url, timestamp }));
 
+      const expectedHint = `To read the error page itself, call ia_get_snapshot with url "${url}", timestamp ${timestamp}, and as_archived true. ${recovery()}`;
       expect(result.structuredContent).toMatchObject({
         error: {
           code: JsonRpcErrorCode.NotFound,
           message: expect.stringMatching(new RegExp(`${timestamp}.*HTTP ${status}`)),
-          data: { reason: 'no_snapshot_available', recovery: { hint: recovery() } },
+          data: { reason: 'no_snapshot_available', recovery: { hint: expectedHint } },
         },
       });
       const text = contentText(result);
       expect(text).toContain(timestamp);
-      expect(text).toContain(`Recovery: ${recovery()}`);
+      expect(text).toContain(`Recovery: ${escapeMarkdownInline(expectedHint)}`);
       const data = (result.structuredContent as { error: { data: object } }).error.data;
       expect(data).not.toHaveProperty('body');
       expect(data).not.toHaveProperty('responseBody');
@@ -4569,20 +4596,21 @@ describe('ia_get_snapshot on an archived error capture', () => {
     expect(calls(isReplay)).toHaveLength(1);
   });
 
-  it('answers an archived 404 reached through the closest lookup as no_snapshot_available', async () => {
+  it('answers an archived 404 reached through the latest lookup as no_snapshot_available', async () => {
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows(['20190102065701', 'http://www.google.com:80/foo', '404']));
     routeReplay(archivedError(404, 'Wed, 02 Jan 2019 06:57:01 GMT'));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'www.google.com/foo', timestamp: '20190102' }),
+      runToolContract(iaGetSnapshot, { url: 'www.google.com/foo', timestamp: '' }),
     );
 
+    const expectedHint = `To read the error page itself, call ia_get_snapshot with url "http://www.google.com:80/foo", timestamp 20190102065701, and as_archived true. ${recovery()}`;
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
         message: expect.stringMatching(/20190102065701.*HTTP 404/),
-        data: { reason: 'no_snapshot_available', recovery: { hint: recovery() } },
+        data: { reason: 'no_snapshot_available', recovery: { hint: expectedHint } },
       },
     });
     const data = (result.structuredContent as { error: { data: object } }).error.data;
@@ -4591,13 +4619,13 @@ describe('ia_get_snapshot on an archived error capture', () => {
     expect(calls(isReplay)).toHaveLength(1);
   });
 
-  it('answers an archived 503 reached through the closest lookup after one replay request', async () => {
+  it('answers an archived 503 reached through the latest lookup after one replay request', async () => {
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows(['20190419141856', 'https://httpstat.us/503', '503']));
     routeReplay(archivedError(503, 'Fri, 19 Apr 2019 14:18:56 GMT'));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'httpstat.us/503', timestamp: '2019' }),
+      runToolContract(iaGetSnapshot, { url: 'httpstat.us/503', timestamp: '' }),
     );
 
     expect(result.structuredContent).toMatchObject({
@@ -4813,6 +4841,7 @@ describe('CDX and Availability API 4xx answers', () => {
   );
 
   it('ia_find_snapshots closest answers a CDX fallback 403 the same way, not as cdx_unavailable', async () => {
+    routeReplayHeadUnavailable();
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(refusedWith(403));
 
@@ -4828,12 +4857,12 @@ describe('CDX and Availability API 4xx answers', () => {
     expectNotServed(result, 'excluded.example.com', 403);
   });
 
-  it('ia_get_snapshot with a short timestamp answers a CDX fallback 403 the same way, with no replay', async () => {
+  it('ia_get_snapshot with a blank timestamp answers a CDX fallback 403 the same way, with no replay', async () => {
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(refusedWith(403));
 
     const result = await runWithRetries(() =>
-      runToolContract(iaGetSnapshot, { url: 'excluded.example.com', timestamp: '2023' }),
+      runToolContract(iaGetSnapshot, { url: 'excluded.example.com', timestamp: '' }),
     );
 
     expect(calls(isCdx)).toHaveLength(1);
@@ -4842,6 +4871,7 @@ describe('CDX and Availability API 4xx answers', () => {
   });
 
   it('ia_find_snapshots closest answers an Availability 403 the same way, with no fallback', async () => {
+    routeReplayHeadUnavailable();
     routeAvailability(refusedWith(403));
 
     const result = await runWithRetries(() =>
@@ -4886,6 +4916,7 @@ describe('CDX and Availability API 4xx answers', () => {
   );
 
   it('ia_find_snapshots closest answers a CDX fallback 400 without promising a retry', async () => {
+    routeReplayHeadUnavailable();
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(refusedWith(400));
 
@@ -4919,6 +4950,7 @@ describe('CDX and Availability API 4xx answers', () => {
   ] as const)(
     '%s answers an Availability 400 as %s that a retry cannot fix, after one request',
     async (_name, reason, def) => {
+      if (def === iaFindSnapshots) routeReplayHeadUnavailable();
       routeAvailability(refusedWith(400));
 
       const result = await runWithRetries(() =>
@@ -4928,7 +4960,7 @@ describe('CDX and Availability API 4xx answers', () => {
               mode: 'closest',
               timestamp: '2023',
             })
-          : runToolContract(iaGetSnapshot, { url: 'example.com', timestamp: '2023' }),
+          : runToolContract(iaGetSnapshot, { url: 'example.com', timestamp: '' }),
       );
 
       expect(calls(isAvailability)).toHaveLength(1);
@@ -4970,6 +5002,7 @@ describe('Wayback 5xx and 429 HTML pages stay off both surfaces', () => {
         'availability_unavailable',
         closest,
         () => {
+          routeReplayHeadUnavailable();
           routeAvailability(htmlPage(status));
           routeCdx(htmlPage(status));
         },
@@ -4979,6 +5012,7 @@ describe('Wayback 5xx and 429 HTML pages stay off both surfaces', () => {
         'cdx_unavailable',
         closest,
         () => {
+          routeReplayHeadUnavailable();
           routeAvailability(EMPTY_AVAILABILITY);
           routeCdx(htmlPage(status));
         },
@@ -5084,6 +5118,7 @@ describe('Wayback log level for an upstream non-2xx', () => {
   );
 
   it('logs an Availability 403 at debug and never at error', async () => {
+    routeReplayHeadUnavailable();
     routeAvailability(page(403));
 
     await runWithRetries(() =>
@@ -5369,6 +5404,7 @@ describe('timestamp forms reach every Wayback endpoint as digits (#48)', () => {
   it.each([
     [
       'ia_find_snapshots closest',
+      'HEAD',
       () =>
         runToolContract(iaFindSnapshots, {
           url: 'https://www.nasa.gov/',
@@ -5378,17 +5414,34 @@ describe('timestamp forms reach every Wayback endpoint as digits (#48)', () => {
     ],
     [
       'ia_get_snapshot',
+      'GET',
       () =>
         runToolContract(iaGetSnapshot, { url: 'https://www.nasa.gov/', timestamp: '2020-06-15' }),
     ],
-  ])('%s resolves an ISO date the way it resolves its digits', async (_label, run) => {
-    routeAvailability(() => Response.json(NASA_CAPTURE));
-    routeReplay(replay('<html><body>page</body></html>'));
+  ])('%s resolves an ISO date via replay using its digits', async (_label, method, run) => {
+    const start = 'https://web.archive.org/web/20200615/https://www.nasa.gov/';
+    const served = 'https://web.archive.org/web/20200616000524/https://www.nasa.gov/';
+    http.route({ match: start, respond: nearestCapture(served) });
+    http.route({
+      match: served,
+      respond: (req) =>
+        new Response(req.method === 'HEAD' ? null : '<html><body>page</body></html>', {
+          status: 200,
+          headers: {
+            'content-type': 'text/html',
+            'memento-datetime': 'Tue, 16 Jun 2020 00:05:24 GMT',
+          },
+        }),
+    });
 
     const result = await run();
 
     expect(result.isError).toBeFalsy();
-    expect(searchOf(calls(isAvailability)[0]?.request).get('timestamp')).toBe('20200615');
+    expect(calls(isReplay).map((c) => [c.request.method, c.request.url])).toEqual([
+      [method, start],
+      [method, served],
+    ]);
+    expect(calls(isAvailability)).toHaveLength(0);
     expect(calls(isCdx)).toHaveLength(0);
   });
 
@@ -5506,9 +5559,18 @@ describe('ia_find_snapshots closest mode with no timestamp reads the latest capt
     ['empty', { timestamp: '' }],
     ['whitespace-only', { timestamp: '   ' }],
   ])(
-    'returns the latest capture for a timestamp %s, asking for it with none, on both surfaces',
+    'returns the latest capture for a timestamp %s via replay HEAD web/2/, on both surfaces',
     async (_label, ts) => {
-      routeAvailability(latestOnly);
+      const latestProbe = `https://web.archive.org/web/2/${ROBOTS}`;
+      http.route({ match: latestProbe, respond: nearestCapture(LATEST) });
+      http.route({
+        match: LATEST,
+        respond: () =>
+          new Response(null, {
+            status: 200,
+            headers: { 'memento-datetime': 'Fri, 15 May 2026 16:58:35 GMT' },
+          }),
+      });
 
       const result = await runToolContract(iaFindSnapshots, {
         url: ROBOTS,
@@ -5522,26 +5584,42 @@ describe('ia_find_snapshots closest mode with no timestamp reads the latest capt
       const text = contentText(result);
       expect(text).toContain('## 20260515165835');
       expect(text).toContain(`**Replay URL:** [${LATEST}](<${LATEST}>)`);
-      expect(calls(isAvailability)).toHaveLength(1);
-      expect(searchOf(calls(isAvailability)[0]?.request).get('url')).toBe(ROBOTS);
+      expect(calls(isReplay).map((c) => [c.request.method, c.request.url])).toEqual([
+        ['HEAD', latestProbe],
+        ['HEAD', LATEST],
+      ]);
+      expect(calls(isAvailability)).toHaveLength(0);
       expect(calls(isCdx)).toHaveLength(0);
     },
   );
 
-  it('sends the same lookup ia_get_snapshot sends for a blank timestamp, and finds the capture it reads', async () => {
+  it('ia_find_snapshots uses replay web/2/ while ia_get_snapshot with blank timestamp keeps the Availability lookup', async () => {
+    const latestProbe = `https://web.archive.org/web/2/${ROBOTS}`;
+    http.route({ match: latestProbe, respond: nearestCapture(LATEST) });
+    http.route({
+      match: LATEST,
+      respond: (req) =>
+        new Response(req.method === 'HEAD' ? null : 'User-agent: *', {
+          status: 200,
+          headers: {
+            'content-type': 'text/html',
+            'memento-datetime': 'Fri, 15 May 2026 16:58:35 GMT',
+          },
+        }),
+    });
     routeAvailability(latestOnly);
-    routeReplay(replay('User-agent: *'));
 
     const found = await runToolContract(iaFindSnapshots, { url: ROBOTS, mode: 'closest' });
     const read = await runToolContract(iaGetSnapshot, { url: ROBOTS, timestamp: '' });
 
     expect(found.structuredContent).toMatchObject({ snapshots: [{ timestamp: '20260515165835' }] });
     expect(read.structuredContent).toMatchObject({ resolved_timestamp: '20260515165835' });
-    const [findQuery, getQuery] = calls(isAvailability).map((c) => searchOf(c.request).toString());
-    expect(findQuery).toBe(getQuery);
+    expect(calls(isAvailability)).toHaveLength(1);
+    expect(searchOf(calls(isAvailability)[0]?.request).has('timestamp')).toBe(false);
   });
 
-  it('fails a URL with no captures at all as no_snapshot_available on both surfaces', async () => {
+  it('fails a URL with no captures at all as no_snapshot_available on both surfaces without falling back', async () => {
+    routeReplay(() => new Response(null, { status: 404 }));
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows());
 
@@ -5558,7 +5636,8 @@ describe('ia_find_snapshots closest mode with no timestamp reads the latest capt
     const text = contentText(result);
     expect(text).toContain('No snapshot available for example.com.');
     expect(text).toContain(`Recovery: ${recovery}`);
-    expect(searchOf(calls(isCdx)[0]?.request).get('closest')).toBe('');
+    expect(calls(isAvailability)).toHaveLength(0);
+    expect(calls(isCdx)).toHaveLength(0);
   });
 });
 
@@ -5593,28 +5672,25 @@ describe('a Wayback capture URL as url (#59)', () => {
     },
   );
 
-  it('ia_find_snapshots closest mode looks up the original at its capture URL’s timestamp', async () => {
-    routeAvailability(() =>
-      Response.json({
-        archived_snapshots: {
-          closest: {
-            url: `http://web.archive.org/web/20241231012939/${UCD}`,
-            timestamp: '20241231012939',
-            status: '200',
-            available: true,
-          },
-        },
-      }),
-    );
+  it('ia_find_snapshots closest mode probes the replay for the original at its capture URL’s timestamp', async () => {
+    http.route({
+      match: CAPTURE,
+      respond: () =>
+        new Response(null, {
+          status: 200,
+          headers: { 'memento-datetime': 'Tue, 31 Dec 2024 01:29:39 GMT' },
+        }),
+    });
 
     const result = await runToolContract(iaFindSnapshots, { url: CAPTURE, mode: 'closest' });
 
     expect(result.structuredContent).toEqual({
       snapshots: [{ timestamp: '20241231012939', replay_url: CAPTURE, statuscode: '200' }],
     });
-    const query = searchOf(calls(isAvailability)[0]?.request);
-    expect(query.get('url')).toBe(UCD);
-    expect(query.get('timestamp')).toBe('20241231012939');
+    expect(calls(isReplay).map((c) => [c.request.method, c.request.url])).toEqual([
+      ['HEAD', CAPTURE],
+    ]);
+    expect(calls(isAvailability)).toHaveLength(0);
   });
 
   it.each([
@@ -5787,22 +5863,26 @@ describe('a wildcard url outside history mode (#89)', () => {
   });
 
   it.each(['https://example.com/a*b', 'https://example.com/*/page'])(
-    'ia_find_snapshots closest mode looks up %s unchanged',
+    'ia_find_snapshots closest mode probes %s unchanged',
     async (url) => {
-      answerEverything();
+      const probe = `https://web.archive.org/web/2/${url}`;
+      const served = `https://web.archive.org/web/${TS}/${url}`;
+      http.route({ match: probe, respond: nearestCapture(served) });
+      http.route({
+        match: served,
+        respond: () =>
+          new Response(null, {
+            status: 200,
+            headers: { 'memento-datetime': 'Wed, 28 Aug 2013 07:32:48 GMT' },
+          }),
+      });
 
       const result = await runToolContract(iaFindSnapshots, { url, mode: 'closest' });
 
       expect(result.structuredContent).toEqual({
-        snapshots: [
-          {
-            timestamp: TS,
-            replay_url: `https://web.archive.org/web/${TS}/${url}`,
-            statuscode: '200',
-          },
-        ],
+        snapshots: [{ timestamp: TS, replay_url: served, statuscode: '200' }],
       });
-      expect(requested()).toEqual([availabilityOf(url)]);
+      expect(requested()).toEqual([probe, served]);
     },
   );
 
@@ -5997,19 +6077,8 @@ describe('ia_get_snapshot as_archived (#87)', () => {
     expect(replayUrls()).toEqual([raw('20250203014354'), RAW]);
   });
 
-  it('reads the capture a shorter timestamp resolves to through the lookup, as archived', async () => {
-    routeAvailability(() =>
-      Response.json({
-        archived_snapshots: {
-          closest: {
-            url: `http://web.archive.org/web/20250203234459/${URL_ASKED}`,
-            timestamp: '20250203234459',
-            status: '200',
-            available: true,
-          },
-        },
-      }),
-    );
+  it('reads a shorter timestamp directly through the id_ replay without the lookup, as archived (#111)', async () => {
+    http.route({ match: raw('20250203'), respond: nearestCapture(raw('20250203234459')) });
     http.route({ match: raw('20250203234459'), respond: replay(STUB) });
     routeUnrouted();
 
@@ -6020,8 +6089,8 @@ describe('ia_get_snapshot as_archived (#87)', () => {
       resolved_timestamp: '20250203234459',
       redirect_target: TARGET,
     });
-    expect(calls(isAvailability)).toHaveLength(1);
-    expect(replayUrls()).toEqual([raw('20250203234459')]);
+    expect(calls(isAvailability)).toHaveLength(0);
+    expect(replayUrls()).toEqual([raw('20250203'), raw('20250203234459')]);
   });
 
   it('returns an archived 301 as the capture — status, empty text, redirect_target — with no further request and no notice', async () => {
@@ -6177,28 +6246,6 @@ describe('ia_get_snapshot as_archived (#87)', () => {
         ] as const,
     ),
     [
-      'an archived 404 error page',
-      archivedError(404, MEMENTO),
-      {
-        code: JsonRpcErrorCode.NotFound,
-        reason: 'no_snapshot_available',
-        message: expect.stringContaining(
-          `The capture of ${URL_ASKED} at ${TS} is an archived HTTP 404 error page`,
-        ),
-      },
-      1,
-    ],
-    [
-      'an archived 500 error page',
-      archivedError(500, MEMENTO),
-      {
-        code: JsonRpcErrorCode.NotFound,
-        reason: 'no_snapshot_available',
-        message: expect.stringContaining('archived HTTP 500 error page'),
-      },
-      1,
-    ],
-    [
       'a 429',
       RATE_LIMITED,
       { code: JsonRpcErrorCode.ServiceUnavailable, reason: 'content_fetch_failed' },
@@ -6270,4 +6317,927 @@ describe('ia_get_snapshot as_archived (#87)', () => {
       expect(Date.now() - start).toBeLessThanOrEqual(55_000);
     },
   );
+});
+
+describe('replay-first closest mode and direct short-timestamp reads (#111)', () => {
+  const headOk =
+    (mementoDatetime: string, status = 200, extra: Record<string, string> = {}) =>
+    () =>
+      new Response(null, { status, headers: { 'memento-datetime': mementoDatetime, ...extra } });
+
+  it('ia_find_snapshots closest mode resolves via HEAD to the nearest archived 404 without falling back', async () => {
+    const url = 'https://www.usaid.gov/climate';
+    const shortReplay = `https://web.archive.org/web/20250601/${url}`;
+    const captureReplay = `https://web.archive.org/web/20250530083740/${url}`;
+    http.route({ match: shortReplay, respond: nearestCapture(captureReplay) });
+    http.route({
+      match: captureReplay,
+      respond: headOk('Fri, 30 May 2025 08:37:40 GMT', 404, { 'x-ts': '404' }),
+    });
+    routeAvailability(() =>
+      Response.json({
+        archived_snapshots: {
+          closest: {
+            url: `http://web.archive.org/web/20250208210542/${url}`,
+            timestamp: '20250208210542',
+            status: '200',
+            available: true,
+          },
+        },
+      }),
+    );
+
+    const result = await runToolContract(iaFindSnapshots, {
+      url,
+      mode: 'closest',
+      timestamp: '20250601',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toStrictEqual({
+      snapshots: [{ timestamp: '20250530083740', replay_url: captureReplay, statuscode: '404' }],
+    });
+    expect(contentText(result)).toContain('## 20250530083740');
+    expect(contentText(result)).toContain('**Status:** 404');
+    expect(calls(isReplay).map((c) => [c.request.method, c.request.url])).toEqual([
+      ['HEAD', shortReplay],
+      ['HEAD', captureReplay],
+    ]);
+    expect(calls(isAvailability)).toHaveLength(0);
+    expect(calls(isCdx)).toHaveLength(0);
+  });
+
+  it('ia_find_snapshots closest mode with omitted timestamp sends HEAD to web/2/ and stops at an archived 302', async () => {
+    const url = 'https://www.usaid.gov/climate';
+    const latest = `https://web.archive.org/web/2/${url}`;
+    const captureReplay = `https://web.archive.org/web/20261023060026/${url}`;
+    http.route({ match: latest, respond: nearestCapture(captureReplay) });
+    http.route({
+      match: captureReplay,
+      respond: archivedRedirect(
+        302,
+        'Fri, 23 Oct 2026 06:00:26 GMT',
+        'https://web.archive.org/web/20261023060026/https://www.usaid.gov/',
+      ),
+    });
+
+    const result = await runToolContract(iaFindSnapshots, { url, mode: 'closest' });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toStrictEqual({
+      snapshots: [{ timestamp: '20261023060026', replay_url: captureReplay, statuscode: '302' }],
+    });
+    expect(calls(isReplay).map((c) => [c.request.method, c.request.url])).toEqual([
+      ['HEAD', latest],
+      ['HEAD', captureReplay],
+    ]);
+    expect(calls(isAvailability)).toHaveLength(0);
+  });
+
+  it('ia_get_snapshot with a 1–13 digit timestamp reads replay directly (and id_ with as_archived) without Availability or CDX', async () => {
+    const url = 'https://www.nps.gov/';
+    const shortId = `https://web.archive.org/web/20200101id_/${url}`;
+    const captureId = `https://web.archive.org/web/20200101233202id_/${url}`;
+    http.route({ match: shortId, respond: nearestCapture(captureId) });
+    http.route({
+      match: captureId,
+      respond: archivedRedirect(
+        301,
+        'Wed, 01 Jan 2020 23:32:02 GMT',
+        'https://web.archive.org/web/20200101233202id_/https://www.nps.gov/index.htm',
+      ),
+    });
+
+    const result = await runToolContract(iaGetSnapshot, {
+      url,
+      timestamp: '20200101',
+      as_archived: true,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      replay_url: captureId,
+      resolved_timestamp: '20200101233202',
+      resolved_status: '301',
+      redirect_target: 'https://www.nps.gov/index.htm',
+    });
+    expect(calls(isReplay).map((c) => c.request.url)).toEqual([shortId, captureId]);
+    expect(calls(isAvailability)).toHaveLength(0);
+    expect(calls(isCdx)).toHaveLength(0);
+  });
+
+  it.each([405, 501])(
+    'ia_find_snapshots closest mode retries the same hop with GET (cancelling body unread) when HEAD returns %i without Memento-Datetime',
+    async (status) => {
+      const url = 'http://www.adobe.com/';
+      const captureReplay = `https://web.archive.org/web/19970605010142/${url}`;
+      let cancelled = false;
+      let pulled = false;
+      http.route({
+        match: captureReplay,
+        respond: (request) => {
+          if (request.method === 'HEAD') return new Response(null, { status });
+          const body = new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                pulled = true;
+              },
+              cancel() {
+                cancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          );
+          return new Response(body, {
+            status: 200,
+            headers: {
+              'content-type': 'text/html',
+              'memento-datetime': 'Thu, 05 Jun 1997 01:01:42 GMT',
+            },
+          });
+        },
+      });
+
+      const result = await runToolContract(iaFindSnapshots, {
+        url,
+        mode: 'closest',
+        timestamp: '19970605010142',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toStrictEqual({
+        snapshots: [{ timestamp: '19970605010142', replay_url: captureReplay, statuscode: '200' }],
+      });
+      expect(calls(isReplay).map((c) => c.request.method)).toEqual(['HEAD', 'GET']);
+      expect(cancelled).toBe(true);
+      expect(pulled).toBe(false);
+    },
+  );
+
+  it('ia_find_snapshots closest mode falls back to Availability and joins the fallback notice with ignored-field notices', async () => {
+    const url = 'https://www.nps.gov/';
+    const shortReplay = `https://web.archive.org/web/20200101/${url}`;
+    const availReplay = `https://web.archive.org/web/20180905015045/${url}`;
+    http.route({ match: shortReplay, respond: UNAVAILABLE });
+    routeAvailability(() =>
+      Response.json({
+        archived_snapshots: {
+          closest: {
+            url: `http://web.archive.org/web/20180905015045/${url}`,
+            timestamp: '20180905015045',
+            status: '200',
+            available: true,
+          },
+        },
+      }),
+    );
+
+    const result = await runWithRetries(() =>
+      runToolContract(iaFindSnapshots, {
+        url,
+        mode: 'closest',
+        timestamp: '20200101',
+        from: '2019',
+      }),
+    );
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as { snapshots: unknown[]; notice?: string };
+    expect(sc.snapshots).toEqual([
+      { timestamp: '20180905015045', replay_url: availReplay, statuscode: '200' },
+    ]);
+    expect(sc.notice).toContain('Closest mode ignores from.');
+    expect(sc.notice).toMatch(/2xx/i);
+    expect(sc.notice).toMatch(/nearer/i);
+    expect(contentText(result)).toContain(sc.notice ?? '');
+    expect(calls(isReplay)).toHaveLength(1);
+    expect(calls(isAvailability)).toHaveLength(1);
+  });
+
+  it('ia_get_snapshot with omitted timestamp still queries Availability without hitting replay HEAD first', async () => {
+    const url = 'https://www.justice.gov/usao-dc/capitol-breach-cases';
+    const okReplay = `https://web.archive.org/web/20250527224418/${url}`;
+    routeAvailability(() =>
+      Response.json({
+        archived_snapshots: {
+          closest: {
+            url: `http://web.archive.org/web/20250527224418/${url}`,
+            timestamp: '20250527224418',
+            status: '200',
+            available: true,
+          },
+        },
+      }),
+    );
+    http.route({
+      match: okReplay,
+      respond: replay('<html><body>Case list</body></html>', {
+        'memento-datetime': 'Tue, 27 May 2025 22:44:18 GMT',
+      }),
+    });
+
+    const result = await runToolContract(iaGetSnapshot, { url });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      resolved_timestamp: '20250527224418',
+      resolved_status: '200',
+      text: 'Case list',
+    });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(calls(isAvailability)).toHaveLength(1);
+    expect(calls(isReplay).map((c) => [c.request.method, c.request.url])).toEqual([
+      ['GET', okReplay],
+    ]);
+  });
+
+  it('ia_find_snapshots closest mode resolves an odd-length 5-digit timestamp and strips #fragment, normalizing wayback.archive.org', async () => {
+    const url = 'https://www.nps.gov/#top';
+    const expectedStart = 'https://web.archive.org/web/20200/https://www.nps.gov/';
+    const aliasHop = 'http://wayback.archive.org/web/20200930223814/https://www.nps.gov/';
+    const canonical = 'https://web.archive.org/web/20200930223814/https://www.nps.gov/';
+    http.route({ match: expectedStart, respond: nearestCapture(aliasHop) });
+    http.route({ match: aliasHop, respond: headOk('Wed, 30 Sep 2020 22:38:14 GMT') });
+
+    const result = await runToolContract(iaFindSnapshots, {
+      url,
+      mode: 'closest',
+      timestamp: '20200',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toStrictEqual({
+      snapshots: [{ timestamp: '20200930223814', replay_url: canonical, statuscode: '200' }],
+    });
+    expect(calls(isAvailability)).toHaveLength(0);
+  });
+
+  it('falls back to valid 14-digit Memento-Datetime when replay answers directly on a short URL without redirecting', async () => {
+    const url = 'https://example.com/';
+    const shortReplay = `https://web.archive.org/web/20200101/${url}`;
+    http.route({
+      match: shortReplay,
+      respond: (req) =>
+        new Response(req.method === 'HEAD' ? null : '<p>Direct</p>', {
+          status: 200,
+          headers: {
+            'content-type': 'text/html',
+            'memento-datetime': 'Wed, 01 Jan 2020 23:32:02 GMT',
+          },
+        }),
+    });
+
+    const found = await runToolContract(iaFindSnapshots, {
+      url,
+      mode: 'closest',
+      timestamp: '20200101',
+    });
+    expect(found.structuredContent).toStrictEqual({
+      snapshots: [{ timestamp: '20200101233202', replay_url: shortReplay, statuscode: '200' }],
+    });
+
+    const read = await runToolContract(iaGetSnapshot, { url, timestamp: '20200101' });
+    expect(read.structuredContent).toMatchObject({
+      replay_url: shortReplay,
+      resolved_timestamp: '20200101233202',
+      text: 'Direct',
+    });
+  });
+
+  it.each([405, 501])(
+    'ia_find_snapshots closest mode returns an archived %i with Memento-Datetime immediately without retrying GET',
+    async (status) => {
+      const url = 'https://example.com/';
+      const captureReplay = `https://web.archive.org/web/20200101120000/${url}`;
+      http.route({
+        match: captureReplay,
+        respond: headOk('Wed, 01 Jan 2020 12:00:00 GMT', status),
+      });
+
+      const result = await runToolContract(iaFindSnapshots, {
+        url,
+        mode: 'closest',
+        timestamp: '20200101120000',
+      });
+
+      expect(result.structuredContent).toStrictEqual({
+        snapshots: [
+          { timestamp: '20200101120000', replay_url: captureReplay, statuscode: String(status) },
+        ],
+      });
+      expect(calls(isReplay).map((c) => c.request.method)).toEqual(['HEAD']);
+    },
+  );
+
+  it('fails 405 on GET fallback as no_snapshot_available without falling back, and falls back on 501 from GET', async () => {
+    const url = 'https://example.com/';
+    const captureReplay = `https://web.archive.org/web/20200101120000/${url}`;
+    http.route({ match: captureReplay, respond: () => new Response(null, { status: 405 }) });
+    routeAvailability(() =>
+      Response.json({
+        archived_snapshots: {
+          closest: { url: captureReplay, timestamp: '20200101120000', status: '200' },
+        },
+      }),
+    );
+
+    const r405 = await runToolContract(iaFindSnapshots, {
+      url,
+      mode: 'closest',
+      timestamp: '20200101120000',
+    });
+    expect(r405.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'no_snapshot_available' } },
+    });
+    expect(calls(isReplay).map((c) => c.request.method)).toEqual(['HEAD', 'GET']);
+    expect(calls(isAvailability)).toHaveLength(0);
+
+    http.reset();
+    http.route({ match: captureReplay, respond: () => new Response(null, { status: 501 }) });
+    routeAvailability(() =>
+      Response.json({
+        archived_snapshots: {
+          closest: { url: captureReplay, timestamp: '20200101120000', status: '200' },
+        },
+      }),
+    );
+    const r501 = await runToolContract(iaFindSnapshots, {
+      url,
+      mode: 'closest',
+      timestamp: '20200101120000',
+    });
+    expect(r501.isError).toBeFalsy();
+    expect(calls(isReplay).map((c) => c.request.method)).toEqual(['HEAD', 'GET']);
+    expect(calls(isAvailability)).toHaveLength(1);
+    expect(r501.structuredContent).toMatchObject({ notice: expect.stringMatching(/2xx/i) });
+  });
+
+  it.each<[string, FetchMockResponder, string | undefined]>([
+    ['404 without Memento-Datetime', () => new Response(null, { status: 404 }), undefined],
+    [
+      '403 excluded without Memento-Datetime',
+      () => new Response(null, { status: 403 }),
+      'excluded from the archive',
+    ],
+    ['410 without Memento-Datetime', () => new Response(null, { status: 410 }), 'does not serve'],
+    ['451 without Memento-Datetime', () => new Response(null, { status: 451 }), 'does not serve'],
+    ['400 without Memento-Datetime', () => new Response(null, { status: 400 }), 'refused'],
+    ['302 with no Location', () => new Response(null, { status: 302 }), 'no Location'],
+    [
+      '302 off Wayback hosts',
+      nearestCapture('https://evil.example/web/20200101000000/https://example.com/'),
+      'not followed',
+    ],
+    [
+      '302 redirect loop',
+      nearestCapture('https://web.archive.org/web/20200101/https://example.com/'),
+      'already requested',
+    ],
+  ])(
+    'ia_find_snapshots closest mode fails %s as no_snapshot_available without falling back',
+    async (_label, respond, snippet) => {
+      routeReplay(respond);
+      routeAvailability(EMPTY_AVAILABILITY);
+
+      const result = await runToolContract(iaFindSnapshots, {
+        url: 'https://example.com/',
+        mode: 'closest',
+        timestamp: '20200101',
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'no_snapshot_available' },
+        },
+      });
+      if (snippet) expect(contentText(result)).toContain(snippet);
+      expect(calls(isAvailability)).toHaveLength(0);
+      expect(calls(isCdx)).toHaveLength(0);
+    },
+  );
+
+  it('ia_find_snapshots closest mode fails after more than 10 Wayback redirects without falling back', async () => {
+    let hop = 0;
+    routeReplay(() => {
+      hop++;
+      return nearestCapture(
+        `https://web.archive.org/web/202001010000${String(hop).padStart(2, '0')}/https://example.com/`,
+      )();
+    });
+    routeAvailability(EMPTY_AVAILABILITY);
+
+    const result = await runToolContract(iaFindSnapshots, {
+      url: 'https://example.com/',
+      mode: 'closest',
+      timestamp: '20200101',
+    });
+
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.NotFound,
+        message: expect.stringContaining('continue past 10'),
+        data: { reason: 'no_snapshot_available' },
+      },
+    });
+    expect(calls(isReplay)).toHaveLength(11);
+    expect(calls(isAvailability)).toHaveLength(0);
+  });
+
+  it.each<[string, FetchMockResponder]>([
+    ['408 without Memento-Datetime', () => new Response(null, { status: 408 })],
+    ['425 without Memento-Datetime', () => new Response(null, { status: 425 })],
+    ['429 without Memento-Datetime', () => new Response(null, { status: 429 })],
+    ['503 without Memento-Datetime', () => new Response(null, { status: 503 })],
+    ['200 without Memento-Datetime', () => new Response(null, { status: 200 })],
+    ['request timeout', hang],
+    ['network error', refused],
+  ])(
+    'ia_find_snapshots closest mode falls back to Availability once on %s, with notice',
+    async (_label, respond) => {
+      const url = 'https://example.com/';
+      const availUrl = `https://web.archive.org/web/20200101120000/${url}`;
+      routeReplay(respond);
+      routeAvailability(() =>
+        Response.json({
+          archived_snapshots: {
+            closest: { url: availUrl, timestamp: '20200101120000', status: '200', available: true },
+          },
+        }),
+      );
+
+      const result = await runWithRetries(() =>
+        runToolContract(iaFindSnapshots, { url, mode: 'closest', timestamp: '20200101' }),
+      );
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        snapshots: [{ timestamp: '20200101120000', replay_url: availUrl, statuscode: '200' }],
+        notice: expect.stringMatching(/2xx/i),
+      });
+      // Single HEAD probe (no retries) before falling back to Availability.
+      expect(calls(isReplay)).toHaveLength(1);
+      expect(calls(isAvailability)).toHaveLength(1);
+    },
+  );
+});
+
+describe('as_archived reads archived 4xx/5xx error pages (#123)', () => {
+  // Captured Akamai 403 body from https://www.usaid.gov/ at 20250126161946 (367 bytes, cookies stripped).
+  const USAID_403_BODY = [
+    '<HTML><HEAD>',
+    '<TITLE>Access Denied</TITLE>',
+    '</HEAD><BODY>',
+    '<H1>Access Denied</H1>',
+    ' ',
+    'You don\'t have permission to access "http&#58;&#47;&#47;www&#46;usaid&#46;gov&#47;" on this server.<P>',
+    'Reference&#32;&#35;18&#46;555ed617&#46;1737908386&#46;6dd2d40c',
+    '<P>https&#58;&#47;&#47;errors&#46;edgesuite&#46;net&#47;18&#46;555ed617&#46;1737908386&#46;6dd2d40c</P>',
+    '</BODY>',
+    '</HTML>',
+  ].join('\n');
+
+  it('reads the captured usaid.gov 403 body with resolved_status 403 and an error-page notice in one request', async () => {
+    const url = 'https://www.usaid.gov/';
+    const ts = '20250126161946';
+    const raw = `https://web.archive.org/web/${ts}id_/${url}`;
+    let seenUserAgent: string | null = null;
+    let seenRedirect: Request['redirect'] | undefined;
+    http.route({
+      match: raw,
+      respond: (req) => {
+        seenUserAgent = req.headers.get('user-agent');
+        seenRedirect = req.redirect;
+        return new Response(USAID_403_BODY, {
+          status: 403,
+          headers: {
+            'content-type': 'text/html',
+            'memento-datetime': 'Sun, 26 Jan 2025 16:19:46 GMT',
+          },
+        });
+      },
+    });
+
+    const result = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url, timestamp: ts, as_archived: true }),
+    );
+
+    expect(seenUserAgent).toContain('0.0.0-test');
+    expect(seenRedirect).toBe('manual');
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as {
+      text: string;
+      resolved_status: string;
+      resolved_timestamp: string;
+      replay_url: string;
+      notice?: string;
+    };
+    expect(sc.resolved_status).toBe('403');
+    expect(sc.resolved_timestamp).toBe(ts);
+    expect(sc.replay_url).toBe(raw);
+    expect(sc.text).toContain('Access Denied');
+    expect(sc.text).toContain('http://www.usaid.gov/');
+    expect(sc.notice).toBe(
+      'The site served an HTTP 403 error page when this capture was taken; the text is that error page, not the page itself.',
+    );
+    expect(contentText(result)).toContain('**Status:** 403');
+    expect(contentText(result)).toContain(sc.notice ?? '');
+    expect(calls(isReplay)).toHaveLength(1);
+  });
+
+  it('reads an archived 403 body larger than fetchWithTimeout’s 16,384-byte scan cap (59,789 bytes)', async () => {
+    const url = 'https://www.justice.gov/usao-dc/capitol-breach-cases';
+    const ts = '20250127092931';
+    const raw = `https://web.archive.org/web/${ts}id_/${url}`;
+    const head =
+      '<!DOCTYPE html><html><head><title> Department of Justice |  Page not found</title></head><body><!--';
+    const tail = '--><main><p>TAIL-MARKER-PAST-16K</p></main></body></html>';
+    const body = `${head}${'x'.repeat(59_789 - head.length - tail.length)}${tail}`;
+    expect(body.length).toBe(59_789);
+    http.route({
+      match: raw,
+      respond: () =>
+        new Response(body, {
+          status: 403,
+          headers: {
+            'content-type': 'text/html; charset=UTF-8',
+            'memento-datetime': 'Mon, 27 Jan 2025 09:29:31 GMT',
+          },
+        }),
+    });
+
+    const result = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url, timestamp: ts, as_archived: true }),
+    );
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      resolved_status: '403',
+      text: expect.stringContaining('Department of Justice | Page not found'),
+    });
+    expect((result.structuredContent as { text: string }).text).toContain('TAIL-MARKER-PAST-16K');
+    expect(calls(isReplay)).toHaveLength(1);
+  });
+
+  it('defaults missing Content-Type on an archived 404 (usaid.gov/climate capture) to HTML', async () => {
+    const url = 'https://www.usaid.gov/climate';
+    const ts = '20250530083740';
+    const raw = `https://web.archive.org/web/${ts}id_/${url}`;
+    http.route({
+      match: raw,
+      respond: () =>
+        new Response(new Uint8Array(new TextEncoder().encode('Not found\n')), {
+          status: 404,
+          headers: { 'memento-datetime': 'Fri, 30 May 2025 08:37:40 GMT' },
+        }),
+    });
+
+    const result = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url, timestamp: ts, as_archived: true }),
+    );
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      resolved_status: '404',
+      text: 'Not found',
+      notice: expect.stringContaining('HTTP 404 error page'),
+    });
+    expect(calls(isReplay)).toHaveLength(1);
+  });
+
+  it.each([408, 425, 429, 500, 503])(
+    'returns an archived %i carrying Memento-Datetime immediately with no retry',
+    async (status) => {
+      const url = 'https://example.com/err';
+      const ts = '20250127092931';
+      routeReplay(archivedError(status, 'Mon, 27 Jan 2025 09:29:31 GMT'));
+
+      const result = await runWithRetries(() =>
+        runToolContract(iaGetSnapshot, { url, timestamp: ts, as_archived: true }),
+      );
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        resolved_status: String(status),
+        text: 'archived error page',
+        notice: expect.stringContaining(`HTTP ${status} error page`),
+      });
+      expect(calls(isReplay)).toHaveLength(1);
+    },
+  );
+
+  it('fails a non-text archived 404 as non_text_capture with body cancelled unread', async () => {
+    const url = 'https://example.com/missing.pdf';
+    const ts = '20250127092931';
+    let cancelled = false;
+    routeReplay(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              cancel() {
+                cancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          {
+            status: 404,
+            headers: {
+              'content-type': 'application/pdf',
+              'memento-datetime': 'Mon, 27 Jan 2025 09:29:31 GMT',
+            },
+          },
+        ),
+    );
+
+    const result = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url, timestamp: ts, as_archived: true }),
+    );
+
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'non_text_capture' } },
+    });
+    expect(cancelled).toBe(true);
+    expect(calls(isReplay)).toHaveLength(1);
+  });
+
+  it('supports find, include_links, meta-refresh redirect_target, and paging on an archived 403', async () => {
+    const url = 'https://example.com/gone';
+    const ts = '20250127092931';
+    const html =
+      '<html><head><meta http-equiv="refresh" content="0;url=https://example.com/new"></head>' +
+      '<body><p>Prefix text <a href="/help">Help desk</a> suffix marker here.</p></body></html>';
+    routeReplay(
+      () =>
+        new Response(html, {
+          status: 403,
+          headers: {
+            'content-type': 'text/html',
+            'memento-datetime': 'Mon, 27 Jan 2025 09:29:31 GMT',
+          },
+        }),
+    );
+
+    const result = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, {
+        url,
+        timestamp: ts,
+        as_archived: true,
+        include_links: true,
+        find: 'Help desk',
+        max_chars: 12,
+      }),
+    );
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as {
+      resolved_status: string;
+      redirect_target?: string;
+      links?: { text: string; url: string }[];
+      match_offset?: number;
+      has_more: boolean;
+      notice?: string;
+    };
+    expect(sc.resolved_status).toBe('403');
+    expect(sc.redirect_target).toBe('https://example.com/new');
+    expect(sc.links).toEqual([{ text: 'Help desk', url: 'https://example.com/help' }]);
+    expect(sc.match_offset).toBe(12);
+    expect(sc.has_more).toBe(true);
+    expect(sc.notice).toContain('HTTP 403 error page');
+    expect(sc.notice).toContain('as_archived true');
+  });
+
+  it('keeps Wayback 501 (1 attempt, retryable: false) and 429 (1 attempt, Retry-After) without Memento-Datetime on as_archived, cancelling unread bodies', async () => {
+    const url = 'https://example.com/';
+    const ts = '20250127092931';
+    let cancelled = false;
+    let pulled = false;
+    routeReplay(
+      () =>
+        new Response(
+          new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                pulled = true;
+              },
+              cancel() {
+                cancelled = true;
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          { status: 501 },
+        ),
+    );
+
+    const r501 = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url, timestamp: ts, as_archived: true }),
+    );
+    expect(r501.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'content_fetch_failed', retryable: false },
+      },
+    });
+    expect(calls(isReplay)).toHaveLength(1);
+    expect(cancelled).toBe(true);
+    expect(pulled).toBe(false);
+
+    http.reset();
+    routeReplay(() => new Response('slow down', { status: 429, headers: { 'retry-after': '42' } }));
+    const r429 = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url, timestamp: ts, as_archived: true }),
+    );
+    expect(r429.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: {
+          reason: 'content_fetch_failed',
+          retryAfter: '42',
+          recovery: { hint: expect.stringContaining('wait 42 seconds') },
+        },
+      },
+    });
+    expect(calls(isReplay)).toHaveLength(1);
+  });
+
+  it('adds as_archived true with the error capture URL and 14-digit timestamp to the recovery hint when as_archived is false', async () => {
+    const requested = 'https://usaid.gov/';
+    const redirected = 'https://www.usaid.gov/';
+    const ts = '20250126161946';
+    const hop1 = `https://web.archive.org/web/${ts}/${requested}`;
+    const hop2 = `https://web.archive.org/web/${ts}/${redirected}`;
+    http.route({ match: hop1, respond: nearestCapture(hop2) });
+    http.route({ match: hop2, respond: archivedError(403, 'Sun, 26 Jan 2025 16:19:46 GMT') });
+
+    const viaWayback = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: requested, timestamp: ts }),
+    );
+    const hint1 = (
+      viaWayback.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery.hint;
+    expect(hint1).toContain(`url "${redirected}"`);
+    expect(hint1).toContain(`timestamp ${ts}`);
+    expect(hint1).toContain('as_archived true');
+    expect(hint1).toContain('status_filter "200"');
+    expect(contentText(viaWayback)).toContain('as_archived true');
+
+    // Archived redirect -> archived error page
+    http.reset();
+    const target = 'https://other.example/missing';
+    const targetTs = '20250201000000';
+    http.route({
+      match: hop1,
+      respond: archivedRedirect(
+        301,
+        'Sun, 26 Jan 2025 16:19:46 GMT',
+        `https://web.archive.org/web/${targetTs}/${target}`,
+      ),
+    });
+    http.route({
+      match: `https://web.archive.org/web/${targetTs}/${target}`,
+      respond: archivedError(404, 'Sat, 01 Feb 2025 00:00:00 GMT'),
+    });
+    const viaArchived = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: requested, timestamp: ts }),
+    );
+    const hint2 = (
+      viaArchived.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery.hint;
+    expect(hint2).toContain(`url "${target}"`);
+    expect(hint2).toContain(`timestamp ${targetTs}`);
+    expect(hint2).toContain('as_archived true');
+    expect(hint2).toContain('status_filter "200"');
+
+    // Capture-of-capture URL keeps the full outer replay_url
+    http.reset();
+    const inner = 'https://web.archive.org/web/20190101000000/https://inner.example/';
+    const outer = `https://web.archive.org/web/${ts}/${inner}`;
+    http.route({ match: outer, respond: archivedError(404, 'Sun, 26 Jan 2025 16:19:46 GMT') });
+    const nested = await runWithRetries(() => runToolContract(iaGetSnapshot, { url: outer }));
+    const hint3 = (nested.structuredContent as { error: { data: { recovery: { hint: string } } } })
+      .error.data.recovery.hint;
+    expect(hint3).toContain(`url "${outer}"`);
+    expect(hint3).toContain(`timestamp ${ts}`);
+    expect(hint3).toContain('as_archived true');
+
+    // Unparseable Memento-Datetime on 14-digit URL falls back to replay URL digits
+    http.reset();
+    http.route({ match: hop2, respond: archivedError(503, 'not-a-date') });
+    const badDate14 = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: redirected, timestamp: ts }),
+    );
+    const hint4 = (
+      badDate14.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery.hint;
+    expect(hint4).toContain(`url "${redirected}"`);
+    expect(hint4).toContain(`timestamp ${ts}`);
+    expect(hint4).toContain('as_archived true');
+
+    // Unparseable Memento-Datetime on short URL (no redirect) omits the timestamped as_archived call
+    http.reset();
+    const shortHop = `https://web.archive.org/web/20250126/${redirected}`;
+    http.route({ match: shortHop, respond: archivedError(404, 'not-a-date') });
+    const badDateShort = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: redirected, timestamp: '20250126' }),
+    );
+    const hint5 = (
+      badDateShort.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery.hint;
+    expect(hint5).not.toContain('as_archived');
+    expect(hint5).toContain('status_filter "200"');
+
+    // Wayback's own 404 (no Memento-Datetime) does not suggest as_archived
+    http.reset();
+    http.route({ match: hop2, respond: () => new Response('not archived', { status: 404 }) });
+    const wayback404 = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: redirected, timestamp: ts }),
+    );
+    const hint6 = (
+      wayback404.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery.hint;
+    expect(hint6).not.toContain('as_archived');
+
+    // Archived HTTP 304 (outside 400–599) does not suggest as_archived true, which only accepts 400–599
+    http.reset();
+    http.route({
+      match: hop2,
+      respond: () =>
+        new Response(null, {
+          status: 304,
+          headers: { 'memento-datetime': 'Sun, 26 Jan 2025 16:19:46 GMT' },
+        }),
+    });
+    const archived304 = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: redirected, timestamp: ts }),
+    );
+    const hint7 = (
+      archived304.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery.hint;
+    expect(hint7).not.toContain('as_archived');
+
+    // Archived HTTP 304 reached as the dead end of an archived redirect also omits as_archived true
+    http.reset();
+    http.route({
+      match: hop1,
+      respond: () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: hop2, 'memento-datetime': 'Sun, 26 Jan 2025 16:19:46 GMT' },
+        }),
+    });
+    http.route({
+      match: hop2,
+      respond: () =>
+        new Response(null, {
+          status: 304,
+          headers: { 'memento-datetime': 'Sun, 26 Jan 2025 16:19:46 GMT' },
+        }),
+    });
+    const redir304 = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: requested, timestamp: ts }),
+    );
+    const hint8 = (
+      redir304.structuredContent as { error: { data: { recovery: { hint: string } } } }
+    ).error.data.recovery.hint;
+    expect(hint8).not.toContain('as_archived');
+  });
+
+  it('ia_get_snapshot keeps the 14-digit timestamp from an id_ redirect when readRawText refetches a short-URL plain-text capture', async () => {
+    const targetUrl = 'https://example.org/notes.txt';
+    const shortReplay = `https://web.archive.org/web/2020/${targetUrl}`;
+    const shortRaw = `https://web.archive.org/web/2020id_/${targetUrl}`;
+    const resolvedRaw = `https://web.archive.org/web/20200615120000id_/${targetUrl}`;
+    http.route({
+      match: shortReplay,
+      respond: () =>
+        new Response('wrapper', { status: 200, headers: { 'content-type': 'text/plain' } }),
+    });
+    http.route({
+      match: shortRaw,
+      respond: () => new Response(null, { status: 302, headers: { location: resolvedRaw } }),
+    });
+    http.route({
+      match: resolvedRaw,
+      respond: () =>
+        new Response('hello raw text', {
+          status: 200,
+          headers: {
+            'content-type': 'text/plain',
+            'memento-datetime': 'Mon, 15 Jun 2020 12:00:00 GMT',
+          },
+        }),
+    });
+
+    const result = await runWithRetries(() =>
+      runToolContract(iaGetSnapshot, { url: targetUrl, timestamp: '2020' }),
+    );
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      text: 'hello raw text',
+      resolved_timestamp: '20200615120000',
+      resolved_status: '200',
+    });
+  });
 });

@@ -12,13 +12,20 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createInMemoryStorage,
+  createMockContext,
   type FetchMockResponder,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
-import { initArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
-import { cpuMsPerCall } from '../helpers/cpu-time.js';
+import {
+  getArchiveSearchService,
+  initArchiveSearchService,
+} from '@/services/archive-search/archive-search-service.js';
+import { ignoredSearchTerm } from '@/services/archive-search/ignored-search-term.js';
+import { type CallDeadline, startCallDeadline } from '@/services/call-deadline.js';
+import { cpuMsPerCall, expectLinearDoubling } from '../helpers/cpu-time.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
@@ -687,14 +694,149 @@ describe('ia_search_items empty-result notice', () => {
   });
 });
 
+describe('ia_search_items typographic double-quote normalization', () => {
+  it.each([
+    ['title:\u{201C}war and peace\u{201D}', {}, 'title:"war and peace"'],
+    [
+      'title:\u{201C}war and peace\u{201D}',
+      { mediatype: 'texts' },
+      '(title:"war and peace") AND mediatype:"texts"',
+    ],
+    ['title:\u{00AB}war and peace\u{00BB}', {}, 'title:"war and peace"'],
+    ['title:\u{FF02}war and peace\u{FF02}', {}, 'title:"war and peace"'],
+    ['title:\u{201E}war and peace\u{201C}', {}, 'title:"war and peace"'],
+    ['title:"the \u{201C}great\u{201D} war"', {}, 'title:"the \u{201C}great\u{201D} war"'],
+    ['title:5\u{201D} disk', {}, 'title:5\u{201D} disk'],
+  ])(
+    'sends %j and echoes %j in effective_query on both surfaces',
+    async (query, extra, expected) => {
+      routeSearch(1, [{ identifier: 'warpeace' }]);
+
+      const result = await runToolContract(iaSearchItems, { query, ...extra });
+
+      expect(result.isError).toBeFalsy();
+      expect(http.calls).toHaveLength(1);
+      expect(solrQueries()).toEqual([expected]);
+      expect(result.structuredContent).toMatchObject({ effective_query: expected });
+      expect(contentText(result)).toContain(expected);
+    },
+  );
+
+  it('leaves typographic quotes inside structured creator, collection, and language filters unchanged', async () => {
+    routeSearch(0);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'title:\u{201C}war and peace\u{201D}',
+      creator: '\u{201C}Austen\u{201D}',
+      collection: '\u{201C}gutenberg\u{201D}',
+      language: '\u{201C}eng\u{201D}',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(solrQueries()).toEqual([
+      '(title:"war and peace") AND collection:"\u{201C}gutenberg\u{201D}" AND creator:"\u{201C}Austen\u{201D}" AND language:"\u{201C}eng\u{201D}"',
+      'identifier:"\u{201C}gutenberg\u{201D}" AND mediatype:collection',
+    ]);
+  });
+
+  it('normalizes before the ignored-term check so title:\u{201C}...\u{201D} fails before HTTP', async () => {
+    routeSearch(0);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'title:\u{201C}...\u{201D}',
+    });
+
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: expect.stringContaining('title:"..."'),
+      data: { reason: 'invalid_query', recovery: { hint: hint('invalid_query') } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('converts empty \u{201C}\u{201D} to "" and lets Advanced Search reject it as invalid_query', async () => {
+    const upstream = 'a quoted string is empty (near char """ at position 28)';
+    routeSearchWith(errorBody(upstream));
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'title:\u{201C}\u{201D}',
+    });
+
+    expect(http.calls).toHaveLength(1);
+    expect(solrQueries()).toEqual(['title:""']);
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: expect.stringContaining(upstream),
+      data: { reason: 'invalid_query' },
+    });
+  });
+
+  it('documents typographic double-quote normalization on query', () => {
+    const description = iaSearchItems.input.shape.query.description ?? '';
+    expect(description).toContain('typographic double quotes');
+    expect(description).toContain('effective_query');
+  });
+});
+
 describe('ia_search_items query precedence', () => {
   it.each([
     [{ query: '...', collection: 'gutenberg' }, '...'],
+    [{ query: '÷', collection: 'gutenberg' }, '÷'],
     [{ query: '"..."', date_from: '1900' }, '"..."'],
+    [{ query: '("÷")', collection: 'gutenberg' }, '"÷"'],
     [{ query: 'title:"..." AND creator:dickens' }, 'title:"..."'],
     [{ query: 'creator:dickens AND title:...' }, 'title:...'],
     [{ query: 'title:…' }, 'title:…'],
     [{ query: 'title:"?"' }, 'title:"?"'],
+    [{ query: 'title:"÷"' }, 'title:"÷"'],
+    [{ query: 'title:"$"' }, 'title:"$"'],
+    [{ query: 'title:"$"', mediatype: 'movies' }, 'title:"$"'],
+    [{ query: 'title:"\u{00B0}"' }, 'title:"\u{00B0}"'],
+    [{ query: 'title:"\u{00A6}"' }, 'title:"\u{00A6}"'],
+    [{ query: 'title:"\u{2103}"' }, 'title:"\u{2103}"'],
+    [{ query: 'title:"\u{2109}"' }, 'title:"\u{2109}"'],
+    [{ query: 'title:"`"' }, 'title:"`"'],
+    [
+      {
+        query:
+          'title:"$ £ € ¥ ¢ ¤ ₿ + = > ~ | ÷ × ¬ ± − ∞ √ ∑ → ° ∀ ∃ ∈ ∉ ∩ ∪ ≈ ≠ ≤ ≥ ⊂ ⊃" AND creator:dickens',
+      },
+      'title:"$ £ € ¥ ¢ ¤ ₿ + = > ~ | ÷ × ¬ ± − ∞ √ ∑ → ° ∀ ∃ ∈ ∉ ∩ ∪ ≈ ≠ ≤ ≥ ⊂ ⊃"',
+    ],
+    [
+      { query: 'title:"^ ` ´ ¨ ¯ ¸ ˜ ˘ ˙ ˚ ˛ ˝ ˥ ˦" AND creator:dickens' },
+      'title:"^ ` ´ ¨ ¯ ¸ ˜ ˘ ˙ ˚ ˛ ˝ ˥ ˦"',
+    ],
+    [{ query: '+title:"-"' }, '+title:"-"'],
+    [{ query: '-title:"-"' }, '-title:"-"'],
+    [{ query: 'NOT title:"-"' }, 'title:"-"'],
+    [{ query: 'NOT (title:"÷")' }, 'title:"÷"'],
+    [{ query: '(title:"-" AND creator:dickens)' }, 'title:"-"'],
+    [{ query: '((title:"-"))' }, 'title:"-"'],
+    [{ query: '+(title:"÷")' }, 'title:"÷"'],
+    [{ query: 'title:("-")' }, 'title:("-")'],
+    [{ query: 'TITLE:("-")' }, 'TITLE:("-")'],
+    [{ query: '+title:("-")' }, '+title:("-")'],
+    [{ query: 'title:(...)' }, 'title:(...)'],
+    [{ query: 'title:(-)' }, 'title:(-)'],
+    [{ query: 'title:("-" OR "...")' }, 'title:("-" OR "...")'],
+    [{ query: 'title:("÷" "...")' }, 'title:("÷" "...")'],
+    [{ query: 'title:(("-" OR "...") AND "?")' }, 'title:(("-" OR "...") AND "?")'],
+    [{ query: 'title:(NOT "-")' }, 'title:(NOT "-")'],
+    [{ query: 'title:(+"-" -"...")' }, 'title:(+"-" -"...")'],
+    [{ query: 'title:(")" OR "...")' }, 'title:(")" OR "...")'],
+    [{ query: 'title: "..."', collection: 'gutenberg' }, '"..."'],
+    [
+      { query: '(creator:(dickens OR title:...) AND title:"...")', collection: 'gutenberg' },
+      'title:"..."',
+    ],
+    [{ query: 'title:\u{201C}÷\u{201D}' }, 'title:"÷"'],
+    [{ query: 'creator:dickens AND "÷"' }, '"÷"'],
+    [{ query: '"÷" AND creator:dickens' }, '"÷"'],
+    [{ query: '"foo\\\\" AND "÷"' }, '"÷"'],
+    [{ query: 'title:"foo\\\\" AND "÷"' }, '"÷"'],
+    [{ query: 'collection:("-") AND "÷"' }, '"÷"'],
+    [{ query: 'title:("-" OR "oliver") AND "÷"' }, '"÷"'],
     ...[
       'backup_location',
       'contributor',
@@ -719,25 +861,33 @@ describe('ia_search_items query precedence', () => {
       { query: `${field}:"..." AND creator:dickens` },
       `${field}:"..."`,
     ]),
-  ])('rejects ignored punctuation in %j before HTTP', async (input, term) => {
+  ])('rejects ignored punctuation or symbol in %j before HTTP', async (input, term) => {
     routeSearch(0);
     const result = await runToolContract(iaSearchItems, input);
     expect(errorOf(result)).toMatchObject({
       code: JsonRpcErrorCode.InvalidParams,
-      message: expect.stringContaining(term),
+      message: expect.stringContaining('punctuation- or symbol-only'),
       data: { reason: 'invalid_query', recovery: { hint: hint('invalid_query') } },
     });
-    expect(contentText(result)).toContain(term);
+    expect(errorOf(result).message).toContain(term);
+    expect(contentText(result)).toContain('punctuation- or symbol-only');
+    expect(contentText(result)).toContain(escapeMarkdownInline(term));
     expect(contentText(result)).toContain('\\*:\\*');
     expect(http.calls).toHaveLength(0);
   });
 
   it.each([
     'war & peace',
+    'C++',
     'title:"AT&T"',
+    'title:"<"',
+    'title:"★"',
+    'title:"♪"',
+    'title:"©"',
+    'title:"↔"',
+    'title:"‼️"',
     '"title:..."',
     '"https://example.org/title:..."',
-    'title: "..."',
     'title:"a title:... phrase"',
     'name:...',
     'external-identifier:...',
@@ -746,16 +896,43 @@ describe('ia_search_items query precedence', () => {
     'title:/.../',
     'title\\:...',
     'title:\\.',
+    'title:"\\"\\""',
+    'title:""',
     '"quoted \\" title:... words"',
-    'title:(...)',
-    '(creator:(dickens OR title:...) AND title:"...")',
+    '"foo\\" AND \\"÷"',
     'date:[* TO 1900]',
+    'date:[2020-01-01 TO 2020-12-31]',
+    'title:[2020 TO 2021}',
+    'title:["-" TO "..."]',
     'title:{... TO z}',
     'collection:"..."',
+    'collection:"-"',
+    'collection:("-" OR "gutenberg")',
+    'collection:(("-"))',
+    'collection:(")")',
+    'title:("-" OR "oliver")',
+    'title:("-" AND "oliver")',
+    'title:(("-" OR "oliver") AND "...")',
+    'title:("-" OR "")',
+    'title:("")',
+    'title:()',
+    'title:(AND)',
+    'title:("AND")',
+    'title:(... OR [2020 TO 2021])',
+    'title:("..."~2)',
     'identifier:"..."',
     'mediatype:...',
     'unknown:...',
+    'title:"foo"~2',
     'title:"..."~2',
+    '"..."~2',
+    'title:foo^2',
+    'title:"unclosed',
+    'title:"-" AND "unclosed',
+    '(title:"-"',
+    'title:"-")',
+    'title:("-"',
+    'title:"-" AND (foo',
     '*:*',
     'title:*',
     'title:?',
@@ -770,15 +947,43 @@ describe('ia_search_items query precedence', () => {
     routeSearch(0);
     const result = await runToolContract(iaSearchItems, { query, collection: 'gutenberg' });
     expect(result.isError).toBeFalsy();
-    expect(solrQueries()).toEqual([`(${query}) AND collection:"gutenberg"`]);
+    expect(solrQueries()).toEqual([
+      `(${query}) AND collection:"gutenberg"`,
+      'identifier:"gutenberg" AND mediatype:collection',
+    ]);
   });
 
-  it('keeps the empty-page notice for unfiltered punctuation', async () => {
-    routeSearch(0);
-    const result = await runToolContract(iaSearchItems, { query: '...', creator: ' ' });
-    expect(solrQueries()).toEqual(['...']);
-    expect(result.structuredContent).toMatchObject({ items: [], total_found: 0 });
-    expect(contentText(result)).toContain('No items matched "..."');
+  it('passes title:"" through to Advanced Search so it fails upstream as invalid_query', async () => {
+    const upstream = 'a quoted string is empty (near char """ at position 28)';
+    routeSearchWith(errorBody(upstream));
+
+    const result = await runToolContract(iaSearchItems, { query: 'title:""' });
+
+    expect(http.calls).toHaveLength(1);
+    expect(solrQueries()).toEqual(['title:""']);
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.InvalidParams,
+      message: expect.stringContaining(upstream),
+      data: { reason: 'invalid_query' },
+    });
+  });
+
+  it.each(['...', '÷', '"÷"', '("÷")', '((("÷")))'])(
+    'keeps the empty-page notice for unfiltered %j',
+    async (query) => {
+      routeSearch(0);
+      const result = await runToolContract(iaSearchItems, { query, creator: ' ' });
+      expect(solrQueries()).toEqual([query]);
+      expect(result.structuredContent).toMatchObject({ items: [], total_found: 0 });
+      expect(contentText(result)).toContain(escapeMarkdownInline(`No items matched "${query}"`));
+    },
+  );
+
+  it('describes punctuation- or symbol-only terms on query and invalid_query', () => {
+    expect(iaSearchItems.input.shape.query.description).toContain('punctuation- or symbol-only');
+    const entry = iaSearchItems.errors?.find((e) => e.reason === 'invalid_query');
+    expect(entry?.when).toContain('punctuation- or symbol-only');
+    expect(entry?.recovery).toContain('punctuation or symbols');
   });
 
   it.each([
@@ -937,7 +1142,10 @@ describe('ia_search_items filter value text', () => {
     const result = await runToolContract(iaSearchItems, { query: 'tesla', collection: 'a/b' });
 
     expect(result.isError).toBeFalsy();
-    expect(solrQueries()).toEqual(['(tesla) AND collection:"a\\/b"']);
+    expect(solrQueries()).toEqual([
+      '(tesla) AND collection:"a\\/b"',
+      'identifier:"a\\/b" AND mediatype:collection',
+    ]);
     const notice = (result.structuredContent as { notice?: string }).notice;
     expect(notice).toContain('No items matched "tesla" with collection "a/b".');
     expect(contentText(result)).toContain('No items matched');
@@ -973,7 +1181,10 @@ describe('ia_search_items filter value text', () => {
     const result = await runToolContract(iaSearchItems, { query: '*', collection: '-' });
 
     expect(result.isError).toBeFalsy();
-    expect(solrQueries()).toEqual(['(*) AND collection:"-"']);
+    expect(solrQueries()).toEqual([
+      '(*) AND collection:"-"',
+      'identifier:"-" AND mediatype:collection',
+    ]);
   });
 
   it.each([
@@ -1034,7 +1245,10 @@ describe('ia_search_items collection given as an archive.org URL', () => {
 
     await runToolContract(iaSearchItems, { query: '*', collection });
 
-    expect(solrQueries()).toEqual([`(*) AND ${clause}`]);
+    expect(solrQueries()).toEqual([
+      `(*) AND ${clause}`,
+      `${clause.replace(/^collection:/, 'identifier:')} AND mediatype:collection`,
+    ]);
   });
 });
 
@@ -1182,6 +1396,91 @@ describe('ia_search_items filter and sort text in linear time', () => {
     async (field, _shape, build) => {
       const send = call(field);
       await expectLinear((n) => send(build(n)));
+    },
+    0,
+  );
+});
+
+describe('ignoredSearchTerm linear time', () => {
+  const fill = (unit: string, n: number) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n);
+  const MAX_CPU_MS_PER_CHAR = 0.001;
+
+  const CASES: ReadonlyArray<
+    readonly [string, (n: number) => string, boolean, (result: string | undefined) => void]
+  > = [
+    [
+      'deeply nested balanced parentheses',
+      (n) => `${'('.repeat(Math.floor(n / 2))}title:"-"${')'.repeat(Math.floor(n / 2))}`,
+      false,
+      (r) => expect(r).toBe('title:"-"'),
+    ],
+    [
+      'deeply nested unbalanced open parentheses',
+      (n) => '('.repeat(n),
+      false,
+      (r) => expect(r).toBeUndefined(),
+    ],
+    [
+      'deeply nested analyzed field group',
+      (n) => `title:${'('.repeat(Math.floor(n / 2))}"-"${')'.repeat(Math.floor(n / 2))}`,
+      false,
+      (r) => expect(r?.startsWith('title:((')).toBe(true),
+    ],
+    [
+      'repeated unfielded ignored quotes',
+      (n) => fill('"÷" ', n),
+      false,
+      (r) => expect(r).toBe('"÷"'),
+    ],
+    [
+      'repeated unfielded word quotes',
+      (n) => fill('"a" ', n),
+      true,
+      (r) => expect(r).toBeUndefined(),
+    ],
+    [
+      'long ignored symbol value',
+      (n) => `title:"${'÷'.repeat(n)}"`,
+      false,
+      (r) => expect(r?.startsWith('title:"÷')).toBe(true),
+    ],
+    [
+      'long ignored symbol value ending in <',
+      (n) => `title:"${'÷'.repeat(n)}<"`,
+      false,
+      (r) => expect(r).toBeUndefined(),
+    ],
+    [
+      'one long line ending in a break',
+      (n) => `${fill('÷', n - 2)}\ny`,
+      true,
+      (r) => expect(r).toBeUndefined(),
+    ],
+    [
+      'line breaks throughout (whitespace only)',
+      (n) => fill('  \r\n', n),
+      true,
+      (r) => expect(r).toBeDefined(),
+    ],
+    [
+      'line breaks throughout (scanner path)',
+      (n) => fill('a  \r\n', n),
+      true,
+      (r) => expect(r).toBeUndefined(),
+    ],
+  ];
+
+  it.each(CASES)(
+    'scans %s in linear time without recursion',
+    async (_label, build, filtered, verify) => {
+      await expectLinearDoubling(
+        (n) => {
+          const query = build(n);
+          return () => ignoredSearchTerm(query, filtered);
+        },
+        MAX_CPU_MS_PER_CHAR,
+        (large) => verify(large()),
+      );
     },
     0,
   );
@@ -1354,7 +1653,7 @@ describe('ia_search_items publicdate', () => {
 
     expect(solrQueries()).toEqual(['(tesla) AND date:[1950-01-01 TO 1959-12-31]']);
     expect(http.calls.map((c) => c.request.url)).toEqual([
-      'https://archive.org/advancedsearch.php?q=%28tesla%29+AND+date%3A%5B1950-01-01+TO+1959-12-31%5D&output=json&rows=50&page=1&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=mediatype&fl%5B%5D=date&fl%5B%5D=publicdate&fl%5B%5D=downloads&fl%5B%5D=avg_rating&fl%5B%5D=num_reviews&fl%5B%5D=collection&sort%5B%5D=downloads+desc&sort%5B%5D=identifier+asc',
+      'https://archive.org/advancedsearch.php?q=%28tesla%29+AND+date%3A%5B1950-01-01+TO+1959-12-31%5D&output=json&rows=50&page=1&fl%5B%5D=identifier&fl%5B%5D=title&fl%5B%5D=creator&fl%5B%5D=mediatype&fl%5B%5D=date&fl%5B%5D=publicdate&fl%5B%5D=downloads&fl%5B%5D=avg_rating&fl%5B%5D=num_reviews&fl%5B%5D=collection&fl%5B%5D=volume&fl%5B%5D=language&fl%5B%5D=access-restricted-item&sort%5B%5D=downloads+desc&sort%5B%5D=identifier+asc',
     ]);
   });
 
@@ -1469,6 +1768,213 @@ describe('ia_search_items review ratings', () => {
     expect(row.num_reviews.description).toContain('reviews');
     expect(iaSearchItems.description).toContain('average review ratings (avg_rating)');
     expect(iaSearchItems.description).toContain('review counts (num_reviews)');
+  });
+});
+
+describe('ia_search_items volume, language, and access_restricted', () => {
+  /** Advanced Search rows captured 2026-12-16 for title:"geography of strabo" AND mediatype:texts. */
+  const STRABO_DOCS = [
+    {
+      identifier: 'geographyofstrab01strauoft',
+      language: ['eng', 'grc'],
+      title: 'The geography of Strabo.',
+      volume: '1',
+    },
+    {
+      identifier: 'geographyofstrab01strarich',
+      language: 'eng',
+      title: 'The geography of Strabo',
+      volume: '1',
+    },
+    {
+      identifier: 'in.ernet.dli.2015.57227',
+      language: ['eng', 'grc'],
+      title: 'Geography Of Strabo Vol 3',
+    },
+  ];
+
+  /** Advanced Search rows captured 2026-12-16 for title:"seattle city directory" AND mediatype:texts. */
+  const SEATTLE_DOCS = [
+    {
+      identifier: 'seattlecitydirec00seat',
+      language: 'eng',
+      title: 'Seattle city directory ..',
+      volume: '00',
+    },
+    {
+      'access-restricted-item': 'true',
+      identifier: '1977seattlecityd0000unse',
+      language: 'eng',
+      title: '1977 Seattle City Directory',
+    },
+    {
+      'access-restricted-item': 'true',
+      identifier: '1978seattlecityd0000unse',
+      language: 'eng',
+      title: '1978 Seattle City Directory',
+    },
+  ];
+
+  it('requests volume, language, and access-restricted-item in the same fl[] list', async () => {
+    routeSearch(0);
+
+    await runToolContract(iaSearchItems, { query: 'tesla' });
+
+    const [call] = http.calls;
+    const fields = new URL(call?.request.url ?? '').searchParams.getAll('fl[]');
+    expect(fields).toContain('volume');
+    expect(fields).toContain('language');
+    expect(fields).toContain('access-restricted-item');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('relays Strabo volume and single/list language on both surfaces', async () => {
+    routeSearch(124, STRABO_DOCS);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'title:"geography of strabo"',
+      mediatype: 'texts',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(http.calls).toHaveLength(1);
+    expect((result.structuredContent as { items: unknown[] }).items).toEqual([
+      {
+        identifier: 'geographyofstrab01strauoft',
+        title: 'The geography of Strabo.',
+        volume: '1',
+        language: ['eng', 'grc'],
+      },
+      {
+        identifier: 'geographyofstrab01strarich',
+        title: 'The geography of Strabo',
+        volume: '1',
+        language: 'eng',
+      },
+      {
+        identifier: 'in.ernet.dli.2015.57227',
+        title: 'Geography Of Strabo Vol 3',
+        language: ['eng', 'grc'],
+      },
+    ]);
+    expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
+    expect(firstTextBlock(result.content).text).toBe(
+      '**124 total results** — Page 1 (3 shown, 50 per page)\n\n## The geography of Strabo.\n**Identifier:** geographyofstrab01strauoft\n**Volume:** 1\n**Language:**\n\n- eng\n- grc\n\n## The geography of Strabo\n**Identifier:** geographyofstrab01strarich\n**Volume:** 1\n**Language:** eng\n\n## Geography Of Strabo Vol 3\n**Identifier:** in.ernet.dli.2015.57227\n**Language:**\n\n- eng\n- grc\n',
+    );
+  });
+
+  it('maps Seattle directory rows with access_restricted: true only when access-restricted-item is "true"', async () => {
+    routeSearch(3, SEATTLE_DOCS);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'title:"seattle city directory"',
+      mediatype: 'texts',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(http.calls).toHaveLength(1);
+    const items = (result.structuredContent as { items: Record<string, unknown>[] }).items;
+    expect(items).toEqual([
+      {
+        identifier: 'seattlecitydirec00seat',
+        title: 'Seattle city directory ..',
+        volume: '00',
+        language: 'eng',
+      },
+      {
+        identifier: '1977seattlecityd0000unse',
+        title: '1977 Seattle City Directory',
+        language: 'eng',
+        access_restricted: true,
+      },
+      {
+        identifier: '1978seattlecityd0000unse',
+        title: '1978 Seattle City Directory',
+        language: 'eng',
+        access_restricted: true,
+      },
+    ]);
+    expect(items[0]).not.toHaveProperty('access_restricted');
+    expect(() => iaSearchItems.output.parse(result.structuredContent)).not.toThrow();
+    expect(firstTextBlock(result.content).text).toBe(
+      '**3 total results** — Page 1 (3 shown, 50 per page)\n\n## Seattle city directory ..\n**Identifier:** seattlecitydirec00seat\n**Volume:** 00\n**Language:** eng\n\n## 1977 Seattle City Directory\n**Identifier:** 1977seattlecityd0000unse\n**Language:** eng\n**Access Restricted:** true\n\n## 1978 Seattle City Directory\n**Identifier:** 1978seattlecityd0000unse\n**Language:** eng\n**Access Restricted:** true\n',
+    );
+  });
+
+  it('relays list-valued volume and omits all three fields on a sparse row', async () => {
+    routeSearch(2, [
+      { identifier: 'kinematographyea1931kine', volume: ['1931', '18'] },
+      { identifier: 'sparse' },
+    ]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'test' });
+
+    expect(result.isError).toBeFalsy();
+    const items = (result.structuredContent as { items: Record<string, unknown>[] }).items;
+    expect(items).toEqual([
+      { identifier: 'kinematographyea1931kine', volume: ['1931', '18'] },
+      { identifier: 'sparse' },
+    ]);
+    expect(items[1]).not.toHaveProperty('volume');
+    expect(items[1]).not.toHaveProperty('language');
+    expect(items[1]).not.toHaveProperty('access_restricted');
+    expect(firstTextBlock(result.content).text).toBe(
+      '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## kinematographyea1931kine\n**Identifier:** kinematographyea1931kine\n**Volume:**\n\n- 1931\n- 18\n\n## sparse\n**Identifier:** sparse\n',
+    );
+  });
+
+  it.each([
+    ['an empty string', ''],
+    ['an empty list', []],
+    ['a number', 1],
+    ['a list with a non-string', ['eng', 2]],
+    ['an object', { code: 'eng' }],
+    ['null', null],
+  ])('omits volume and language when each is %s, on both surfaces', async (_label, bad) => {
+    routeSearch(2, [{ identifier: 'bad-row', volume: bad, language: bad }, { identifier: 'ok' }]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'test' });
+
+    expect(result.isError).toBeFalsy();
+    const items = (result.structuredContent as { items: Record<string, unknown>[] }).items;
+    expect(items).toEqual([{ identifier: 'bad-row' }, { identifier: 'ok' }]);
+    expect(items[0]).not.toHaveProperty('volume');
+    expect(items[0]).not.toHaveProperty('language');
+    expect(contentText(result)).not.toContain('**Volume:**');
+    expect(contentText(result)).not.toContain('**Language:**');
+  });
+
+  it.each([
+    ['boolean true', true],
+    ['"false"', 'false'],
+    ['"TRUE"', 'TRUE'],
+    ['a list ["true"]', ['true']],
+    ['an empty string', ''],
+    ['"1"', '1'],
+    ['null', null],
+  ])('omits access_restricted when access-restricted-item is %s', async (_label, value) => {
+    routeSearch(1, [{ identifier: 'row', 'access-restricted-item': value }]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'test' });
+
+    expect(result.isError).toBeFalsy();
+    const items = (result.structuredContent as { items: Record<string, unknown>[] }).items;
+    expect(items).toEqual([{ identifier: 'row' }]);
+    expect(items[0]).not.toHaveProperty('access_restricted');
+    expect(contentText(result)).not.toContain('**Access Restricted:**');
+  });
+
+  it('describes volume, language, and access_restricted (noting item-level vs per-file private)', () => {
+    const row = iaSearchItems.output.shape.items.element.shape;
+    expect(row.volume.description).toContain('Volume');
+    expect(row.language.description).toContain('Language');
+    expect(row.access_restricted.description).toContain('per file');
+    expect(row.access_restricted.description).toContain('private');
+    expect(row.access_restricted.description).toContain('ia_get_item');
+    expect(iaSearchItems.description).toContain('volumes (volume)');
+    expect(iaSearchItems.description).toContain('languages (language)');
+    expect(iaSearchItems.description).toContain('access_restricted');
+    expect(iaSearchItems.description).toContain('per file');
   });
 });
 
@@ -2549,5 +3055,471 @@ describe('ia_search_items timeouts and network errors surface as search_unavaila
     expect(entry?.when).toMatch(/timed out/);
     expect(entry?.when).toMatch(/55 s deadline/);
     expect(entry?.when).toMatch(/network error/);
+  });
+});
+
+describe('ArchiveSearchService.lookupIdentifiers (#117)', () => {
+  const ctx = () => createMockContext({ errors: iaSearchItems.errors });
+  const deadline = (remainingMs?: number): CallDeadline => {
+    const base = startCallDeadline(new AbortController().signal);
+    if (remainingMs === undefined) return base;
+    return {
+      ...base,
+      remainingMs: () => remainingMs,
+      nextTimeoutMs: () => Math.min(base.requestTimeoutMs, remainingMs),
+    };
+  };
+  const pageOf = (numFound: number, ids: string[]) =>
+    Response.json({
+      response: { numFound, start: 0, docs: ids.map((identifier) => ({ identifier })) },
+    });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('sends the unretried identifier: lookup query with fl[]=identifier, rows=10, page=1, and no sort[]', async () => {
+    routeSearchWith(() => pageOf(1, ['GratefulDead']));
+    const res = await getArchiveSearchService().lookupIdentifiers(
+      'gratefuldead',
+      ctx(),
+      deadline(),
+    );
+    expect(res).toEqual({ exactPresent: false, matches: ['GratefulDead'], truncated: false });
+    expect(http.calls).toHaveLength(1);
+    const params = new URL(http.calls[0]!.request.url).searchParams;
+    expect(params.get('q')).toBe('identifier:"gratefuldead"');
+    expect(params.get('output')).toBe('json');
+    expect(params.get('rows')).toBe('10');
+    expect(params.get('page')).toBe('1');
+    expect(params.getAll('fl[]')).toEqual(['identifier']);
+    expect(params.getAll('sort[]')).toEqual([]);
+  });
+
+  it('appends AND mediatype:collection when collectionOnly is true and escapes slashes/backslashes/quotes', async () => {
+    routeSearchWith(() => pageOf(0, []));
+    await getArchiveSearchService().lookupIdentifiers('a\\b/c"d', ctx(), deadline(), {
+      collectionOnly: true,
+    });
+    const params = new URL(http.calls[0]!.request.url).searchParams;
+    expect(params.get('q')).toBe('identifier:"a\\\\b\\/c d" AND mediatype:collection');
+  });
+
+  it.each([
+    [
+      'exact match alone',
+      'nasa',
+      1,
+      ['nasa'],
+      { exactPresent: true, matches: ['nasa'], truncated: false },
+    ],
+    [
+      'exact match alongside another case',
+      'nasa',
+      2,
+      ['NASA', 'nasa'],
+      { exactPresent: true, matches: ['NASA', 'nasa'], truncated: false },
+    ],
+    [
+      'single different-case match',
+      'gratefuldead',
+      1,
+      ['GratefulDead'],
+      { exactPresent: false, matches: ['GratefulDead'], truncated: false },
+    ],
+    [
+      'duplicate docs deduplicated',
+      'gratefuldead',
+      2,
+      ['GratefulDead', 'GratefulDead'],
+      { exactPresent: false, matches: ['GratefulDead'], truncated: false },
+    ],
+    [
+      'filters out tokenized mismatch such as a"b vs a b',
+      'a"b',
+      1,
+      ['a b'],
+      { exactPresent: false, matches: [], truncated: false },
+    ],
+    [
+      'multiple matches preserve upstream order',
+      'foobar',
+      3,
+      ['FOOBAR', 'FooBar', 'FOOBAR'],
+      { exactPresent: false, matches: ['FOOBAR', 'FooBar'], truncated: false },
+    ],
+    [
+      'numFound > docs.length with 1 match sets truncated',
+      'gratefuldead',
+      12,
+      ['GratefulDead', ...Array.from({ length: 9 }, (_, i) => `other-${i}`)],
+      { exactPresent: false, matches: ['GratefulDead'], truncated: true },
+    ],
+    [
+      'numFound > docs.length with 0 matches sets truncated',
+      'gratefuldead',
+      12,
+      Array.from({ length: 10 }, (_, i) => `other-${i}`),
+      { exactPresent: false, matches: [], truncated: true },
+    ],
+    [
+      'numFound === docs.length with unrelated docs is not truncated',
+      'gratefuldead',
+      2,
+      ['GratefulDead', 'other'],
+      { exactPresent: false, matches: ['GratefulDead'], truncated: false },
+    ],
+    ['zero matches', 'missing', 0, [], { exactPresent: false, matches: [], truncated: false }],
+  ])('classifies %s', async (_label, requested, numFound, ids, expected) => {
+    routeSearchWith(() => pageOf(numFound, ids));
+    await expect(
+      getArchiveSearchService().lookupIdentifiers(requested, ctx(), deadline()),
+    ).resolves.toEqual(expected);
+  });
+
+  it.each([
+    ['HTTP 503', () => new Response('down', { status: 503 })],
+    ['HTTP 429', () => new Response('slow', { status: 429, headers: { 'retry-after': '30' } })],
+    ['network error', refused],
+    ['HTML body', () => new Response('<html>overloaded</html>', { status: 200 })],
+    ['error body', errorBody('[BACKEND_ERROR] boom')],
+    ['malformed JSON', () => new Response('{bad', { status: 200 })],
+  ])('is unretried and returns undefined on %s', async (_label, respond) => {
+    routeSearchWith(respond);
+    await expect(
+      getArchiveSearchService().lookupIdentifiers('gratefuldead', ctx(), deadline()),
+    ).resolves.toBeUndefined();
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('is unretried and returns undefined on timeout', async () => {
+    vi.useFakeTimers();
+    routeSearchWith(hang);
+    const pending = getArchiveSearchService().lookupIdentifiers(
+      'gratefuldead',
+      ctx(),
+      deadline(500),
+    );
+    await vi.advanceTimersByTimeAsync(500);
+    await expect(pending).resolves.toBeUndefined();
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([0, 1])('skips without fetching when remainingMs is %i', async (remaining) => {
+    routeSearchWith(() => pageOf(1, ['GratefulDead']));
+    await expect(
+      getArchiveSearchService().lookupIdentifiers('gratefuldead', ctx(), deadline(remaining)),
+    ).resolves.toBeUndefined();
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('rethrows caller cancellation during fetch and when already aborted at remainingMs <= 1', async () => {
+    routeSearchWith(hang);
+    const controller = new AbortController();
+    const pending = getArchiveSearchService().lookupIdentifiers(
+      'gratefuldead',
+      createMockContext({ errors: iaSearchItems.errors, signal: controller.signal }),
+      deadline(),
+    );
+    await vi.waitFor(() => expect(http.calls).toHaveLength(1));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+
+    http.reset();
+    const already = new AbortController();
+    already.abort(new Error('gone'));
+    await expect(
+      getArchiveSearchService().lookupIdentifiers(
+        'gratefuldead',
+        createMockContext({ errors: iaSearchItems.errors, signal: already.signal }),
+        deadline(0),
+      ),
+    ).rejects.toThrow('gone');
+    expect(http.calls).toHaveLength(0);
+  });
+});
+
+describe('ia_search_items case-insensitive collection lookup (#117)', () => {
+  const noticeOf = (r: ToolResult) => (r.structuredContent as { notice?: string }).notice;
+  const page = (numFound: number, docs: unknown[] = [], start = 0) =>
+    Response.json({ response: { numFound, start, docs } });
+  /** Captured `identifier:"gratefuldead"` payload shape (2026-12-16). */
+  const gratefulDeadLookup = {
+    responseHeader: {
+      status: 0,
+      QTime: 38,
+      params: {
+        query: 'identifier:gratefuldead',
+        qin: 'identifier:&quot;gratefuldead&quot;',
+        fields: 'identifier,mediatype',
+        wt: 'json',
+        rows: 5,
+        start: 0,
+      },
+    },
+    response: {
+      numFound: 1,
+      start: 0,
+      docs: [{ identifier: 'GratefulDead', mediatype: 'collection' }],
+    },
+  };
+
+  it('reruns once on single different-case match and prepends the exact notice on both surfaces', async () => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q === 'identifier:"gratefuldead" AND mediatype:collection') {
+        return Response.json(gratefulDeadLookup);
+      }
+      if (q === '(*) AND collection:"GratefulDead"') {
+        return page(18_472, [{ identifier: 'gd77-05-08', title: 'Cornell 77' }]);
+      }
+      return page(0);
+    });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*',
+      collection: 'gratefuldead',
+      rows: 1,
+    });
+    expect(http.calls).toHaveLength(3);
+    expect(result.structuredContent).toMatchObject({
+      total_found: 18_472,
+      effective_query: '(*) AND collection:"GratefulDead"',
+      notice:
+        'No collection is named "gratefuldead"; identifiers are case-sensitive, so this page searched "GratefulDead".',
+    });
+    expect(contentText(result)).toContain(
+      'No collection is named "gratefuldead"; identifiers are case-sensitive, so this page searched "GratefulDead".',
+    );
+  });
+
+  it('unwraps /details/ URL and runs on page > 1 when totalFound === 0', async () => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) return Response.json(gratefulDeadLookup);
+      if (q.includes('collection:"GratefulDead"')) return page(5, [], 50);
+      return page(0, [], 50);
+    });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*',
+      collection: ' https://archive.org/details/gratefuldead ',
+      page: 2,
+      rows: 50,
+    });
+    expect(http.calls).toHaveLength(3);
+    expect(sentPaging()).toEqual([
+      { rows: '50', page: '2' },
+      { rows: '10', page: '1' },
+      { rows: '50', page: '2' },
+    ]);
+    expect(noticeOf(result)).toBe(
+      'No collection is named "gratefuldead"; identifiers are case-sensitive, so this page searched "GratefulDead". Page 2 is past the last page of 5 results at 50 per page; request page 1 or lower.',
+    );
+  });
+
+  it('names <stored> in the no-match notice when the rerun also returns zero hits', async () => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) return Response.json(gratefulDeadLookup);
+      return page(0);
+    });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'zzz',
+      collection: 'gratefuldead',
+    });
+    expect(http.calls).toHaveLength(3);
+    expect(noticeOf(result)).toBe(
+      'No collection is named "gratefuldead"; identifiers are case-sensitive, so this page searched "GratefulDead". No items matched "zzz" with collection "GratefulDead". Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).',
+    );
+    expect(result.structuredContent).toMatchObject({
+      effective_query: '(zzz) AND collection:"GratefulDead"',
+    });
+  });
+
+  it('prepends correction notice ahead of rows-cap and undirected sort notices', async () => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) return Response.json(gratefulDeadLookup);
+      if (q.includes('collection:"GratefulDead"')) {
+        return page(3_000, [{ identifier: 'gd1' }]);
+      }
+      return page(0);
+    });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*',
+      collection: 'gratefuldead',
+      rows: 3_000,
+      sort: 'date',
+    });
+    const expected =
+      'No collection is named "gratefuldead"; identifiers are case-sensitive, so this page searched "GratefulDead". rows 3000 is above the cap of 2,500 per call. This page holds results 1–1 of 3,000. Request rows: 2500, page: 2 for results 2501–3000. sort gives no direction for "date", so it was sent as "date asc", ascending; add desc for descending, e.g. "date desc".';
+    expect(noticeOf(result)).toBe(expected);
+    expect(contentText(result)).toContain(escapeMarkdownInline(expected));
+  });
+
+  it('keeps the original notice with no rerun when exact spelling is present (even with another variant)', async () => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) {
+        return page(2, [{ identifier: 'NASA' }, { identifier: 'nasa' }]);
+      }
+      return page(0);
+    });
+
+    const result = await runToolContract(iaSearchItems, { query: 'zzz', collection: 'nasa' });
+    expect(http.calls).toHaveLength(2);
+    expect(noticeOf(result)).toBe(
+      'No items matched "zzz" with collection "nasa". Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).',
+    );
+  });
+
+  it('replaces the broader-terms remedy on zero untruncated matches and escapes Markdown in content[]', async () => {
+    routeSearch(0);
+    const result = await runToolContract(iaSearchItems, {
+      query: 'zzz',
+      collection: '*no_such*',
+    });
+    expect(http.calls).toHaveLength(2);
+    const expected =
+      'No items matched "zzz" with collection "*no_such*". No public collection named "*no_such*" is in the search index.';
+    expect(noticeOf(result)).toBe(expected);
+    expect(contentText(result)).toContain(escapeMarkdownInline(expected));
+  });
+
+  it('lists unique candidates on multiple matches without rerunning', async () => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) {
+        return page(3, [
+          { identifier: 'Foo_Bar' },
+          { identifier: 'FOO_BAR' },
+          { identifier: 'Foo_Bar' },
+        ]);
+      }
+      return page(0);
+    });
+
+    const result = await runToolContract(iaSearchItems, { query: 'zzz', collection: 'foo_bar' });
+    expect(http.calls).toHaveLength(2);
+    const expected =
+      'No items matched "zzz" with collection "foo_bar". No collection is named "foo_bar"; identifiers are case-sensitive. Matching collections: "Foo_Bar", "FOO_BAR".';
+    expect(noticeOf(result)).toBe(expected);
+    expect(contentText(result)).toContain(escapeMarkdownInline(expected));
+  });
+
+  it.each([
+    [
+      '1 match truncated',
+      [
+        { identifier: 'GratefulDead' },
+        ...Array.from({ length: 9 }, (_, i) => ({ identifier: `x${i}` })),
+      ],
+    ],
+    ['0 matches truncated', Array.from({ length: 10 }, (_, i) => ({ identifier: `x${i}` }))],
+  ])('keeps original empty notice without rerunning when lookup is %s', async (_label, docs) => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) return page(15, docs);
+      return page(0);
+    });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'zzz',
+      collection: 'gratefuldead',
+    });
+    expect(http.calls).toHaveLength(2);
+    expect(noticeOf(result)).toBe(
+      'No items matched "zzz" with collection "gratefuldead". Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).',
+    );
+  });
+
+  it.each([
+    [
+      'dateRangeInverted',
+      { query: 'zzz', collection: 'gratefuldead', date_from: '2025', date_to: '2020' },
+      0,
+    ],
+    [
+      'past-end page (totalFound > 0)',
+      { query: 'zzz', collection: 'gratefuldead', page: 2, rows: 10 },
+      5,
+    ],
+    ['collection inside query only', { query: 'collection:gratefuldead' }, 0],
+    ['blank collection', { query: 'zzz', collection: '   ' }, 0],
+  ])('skips lookup for %s', async (_label, input, total) => {
+    routeSearch(total);
+    await runToolContract(iaSearchItems, input);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('preserves original empty page on lookup 503 or rerun 400', async () => {
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) return new Response('down', { status: 503 });
+      return page(0);
+    });
+    const lookupFail = await runToolContract(iaSearchItems, {
+      query: 'zzz',
+      collection: 'gratefuldead',
+    });
+    expect(http.calls).toHaveLength(2);
+    expect(lookupFail.structuredContent).toMatchObject({
+      effective_query: '(zzz) AND collection:"gratefuldead"',
+      notice:
+        'No items matched "zzz" with collection "gratefuldead". Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).',
+    });
+
+    http.reset();
+    routeSearchWith((req) => {
+      const q = new URL(req.url).searchParams.get('q') ?? '';
+      if (q.startsWith('identifier:')) return Response.json(gratefulDeadLookup);
+      if (q.includes('collection:"GratefulDead"')) return new Response('bad', { status: 400 });
+      return page(0);
+    });
+    const rerunFail = await runToolContract(iaSearchItems, {
+      query: 'zzz',
+      collection: 'gratefuldead',
+    });
+    expect(http.calls).toHaveLength(3);
+    expect(rerunFail.structuredContent).toMatchObject({
+      effective_query: '(zzz) AND collection:"gratefuldead"',
+      notice:
+        'No items matched "zzz" with collection "gratefuldead". Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).',
+    });
+  });
+
+  it('propagates caller cancellation during lookup and during rerun', async () => {
+    for (const hangOn of ['lookup', 'rerun'] as const) {
+      http.reset();
+      const controller = new AbortController();
+      routeSearchWith((req) => {
+        const q = new URL(req.url).searchParams.get('q') ?? '';
+        if (q.startsWith('identifier:')) {
+          return hangOn === 'lookup' ? hang(req) : Response.json(gratefulDeadLookup);
+        }
+        if (q.includes('collection:"GratefulDead"')) return hang(req);
+        return page(0);
+      });
+      const pending = runToolContract(
+        iaSearchItems,
+        { query: '*', collection: 'gratefuldead' },
+        { context: { signal: controller.signal } },
+      );
+      await vi.waitFor(() => expect(http.calls).toHaveLength(hangOn === 'lookup' ? 2 : 3));
+      controller.abort();
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+    }
+  });
+
+  it('documents case-sensitive collection lookup in collection and enrichment.notice descriptions', () => {
+    expect(iaSearchItems.input.shape.collection.description).toContain('case-sensitive');
+    expect(iaSearchItems.input.shape.collection.description).toContain('collection:');
+    expect(iaSearchItems.enrichment?.notice.description).toContain('letter case');
   });
 });

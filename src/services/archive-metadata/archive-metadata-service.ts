@@ -17,6 +17,7 @@ import {
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
+import type { IdentifierLookup, IdentifierLookupFn } from '../archive-search/types.js';
 import type { CallDeadline } from '../call-deadline.js';
 import { descriptionToText } from '../html-text.js';
 import { compilePhrase } from '../phrase-matcher.js';
@@ -31,15 +32,22 @@ import {
   transportFailure,
 } from '../upstream-errors.js';
 import { bookVolume, type InsideQuery, insidePage, storageRedirect } from './book-reader.js';
-import { incompleteManifest, manifest } from './manifest.js';
+import { incompleteManifest, isEntry, manifest } from './manifest.js';
 import { findTextPage, readTextPage, type TextCheckpoint } from './read-text-page.js';
-import type { ArchiveFile, ArchiveItem, ArchiveItemMetadata, TextContent } from './types.js';
+import type {
+  ArchiveFile,
+  ArchiveItem,
+  ArchiveItemMetadata,
+  ArchiveReview,
+  TextContent,
+} from './types.js';
 
 /** Cursor lifetime in seconds; records contain identity and decoder positions, never text. */
 const CURSOR_TTL = 3_600;
 const TextCursorSchema = z.object({
   version: z.literal(1),
   identifier: z.string(),
+  requestedIdentifier: z.string().optional(),
   file: z.string(),
   md5: z.string().optional(),
   size: z.string().optional(),
@@ -53,6 +61,11 @@ const TextCursorSchema = z.object({
   expiresAt: z.number(),
 });
 type TextCursor = z.infer<typeof TextCursorSchema>;
+
+/** Whether `identifier` matches a cursor's stored spelling or the requested spelling it corrected from. */
+const matchesCursorIdentifier = (cursor: TextCursor | undefined, identifier: string): boolean =>
+  cursor !== undefined &&
+  (cursor.identifier === identifier || cursor.requestedIdentifier === identifier);
 
 const storageUnavailable = (err: unknown): boolean =>
   err instanceof McpError &&
@@ -230,11 +243,156 @@ const textDownload = (file: string): Upstream => ({
   refusalCheck: "list the item's files with ia_get_item to find another text file",
 });
 
+/** The 33 raw `metadata` keys mapped to regular output fields (excluded from `other_fields`). */
+export const MAPPED_METADATA_KEYS: ReadonlySet<string> = new Set([
+  'identifier',
+  'title',
+  'creator',
+  'description',
+  'mediatype',
+  'date',
+  'publicdate',
+  'addeddate',
+  'subject',
+  'collection',
+  'licenseurl',
+  'rights',
+  'possible-copyright-status',
+  'language',
+  'publisher',
+  'contributor',
+  'volume',
+  'isbn',
+  'oclc-id',
+  'lccn',
+  'identifier-ark',
+  'openlibrary_edition',
+  'openlibrary_work',
+  'runtime',
+  'venue',
+  'coverage',
+  'source',
+  'lineage',
+  'taper',
+  'transferer',
+  'notes',
+  'imagecount',
+  'access-restricted-item',
+]);
+
+/** Mapped raw `metadata` keys whose output property uses a different name. */
+export const RENAMED_METADATA_KEYS: ReadonlyMap<string, string> = new Map([
+  ['oclc-id', 'oclc_id'],
+  ['identifier-ark', 'identifier_ark'],
+  ['imagecount', 'image_count'],
+  ['access-restricted-item', 'access_restricted'],
+  ['possible-copyright-status', 'possible_copyright_status'],
+]);
+
+/** Regular output names checked only after `other_fields`, so literal unmapped keys still resolve. */
+const OUTPUT_ONLY_METADATA_KEYS: ReadonlySet<string> = new Set([
+  ...RENAMED_METADATA_KEYS.values(),
+  'item_last_updated',
+]);
+
+/** Trim `metadata_fields` entries, drop blanks, and deduplicate preserving first-seen order. */
+export function normalizeMetadataFields(fields: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of fields) {
+    const trimmed = raw.trim();
+    if (trimmed === '' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+/** A requested `metadata_fields` entry that resolves to a regular top-level output field. */
+export interface RegularMetadataField {
+  output?: string;
+  requested: string;
+}
+
+/** Partition `metadata_fields` under the 4-step exact-case lookup precedence. */
+export function classifyMetadataFields(
+  fields: readonly string[],
+  otherFields: readonly string[],
+): {
+  absent: string[];
+  matched: string[];
+  regular: RegularMetadataField[];
+} {
+  const available = new Set(otherFields);
+  const matched: string[] = [];
+  const regular: RegularMetadataField[] = [];
+  const absent: string[] = [];
+  for (const name of normalizeMetadataFields(fields)) {
+    if (MAPPED_METADATA_KEYS.has(name)) {
+      const output = RENAMED_METADATA_KEYS.get(name);
+      regular.push(output ? { requested: name, output } : { requested: name });
+    } else if (name !== '__proto__' && available.has(name)) {
+      matched.push(name);
+    } else if (OUTPUT_ONLY_METADATA_KEYS.has(name)) {
+      regular.push({ requested: name });
+    } else {
+      absent.push(name);
+    }
+  }
+  return { matched, regular, absent };
+}
+
+const REVIEW_FIELDS = [
+  ['reviewer', 'reviewer'],
+  ['reviewtitle', 'title'],
+  ['reviewdate', 'date'],
+  ['reviewbody', 'body'],
+] as const;
+
+const REVIEW_STARS: ReadonlyMap<string, number> = new Map([
+  ['1', 1],
+  ['2', 2],
+  ['3', 3],
+  ['4', 4],
+  ['5', 5],
+]);
+
+/** Own property value of `obj[key]`, or `undefined` when inherited or absent. */
+const ownProperty = (obj: Record<string, unknown>, key: string): unknown =>
+  Object.hasOwn(obj, key) ? obj[key] : undefined;
+
+/** Read top-level `reviews` in upstream order, skipping non-object entries and recording any drop. */
+function parseReviews(raw: unknown): {
+  declaredReviewCount?: number;
+  reviews: ArchiveReview[];
+} {
+  if (!Array.isArray(raw)) return { reviews: [] };
+  const reviews: ArchiveReview[] = [];
+  for (const entry of raw) {
+    if (!isEntry(entry)) continue;
+    const review: ArchiveReview = {};
+    for (const [rawKey, outKey] of REVIEW_FIELDS) {
+      const value = ownProperty(entry, rawKey);
+      if (typeof value === 'string' && value !== '') review[outKey] = value;
+    }
+    const rawStars = ownProperty(entry, 'stars');
+    const stars = typeof rawStars === 'string' ? REVIEW_STARS.get(rawStars) : undefined;
+    if (stars !== undefined) review.stars = stars;
+    reviews.push(review);
+  }
+  return {
+    reviews,
+    ...(reviews.length < raw.length && { declaredReviewCount: raw.length }),
+  };
+}
+
 export class ArchiveMetadataService {
   private readonly headers: Record<string, string>;
+  private readonly lookupIdentifiers: IdentifierLookupFn | undefined;
 
-  constructor(config: AppConfig, _storage: StorageService) {
+  constructor(config: AppConfig, _storage: StorageService, lookupIdentifiers?: IdentifierLookupFn) {
     this.headers = { 'User-Agent': getUserAgent(config.mcpServerVersion) };
+    this.lookupIdentifiers = lookupIdentifiers;
   }
 
   /**
@@ -245,7 +403,12 @@ export class ArchiveMetadataService {
    * the Archive stores to plain-text lines (`descriptionToText`); a value left with no text is
    * dropped, and a description left with none is omitted. Every other kept value is relayed as
    * received, `source` and `notes` included, though they can hold `<`, `&gt;`, runs of spaces,
-   * and line breaks the conversion would change. Each manifest entry is read through
+   * and line breaks the conversion would change. Unmapped own `metadata` keys (excluding
+   * `__proto__`) whose values pass `stringOrList` are listed in `other_fields` sorted by UTF-16
+   * code unit; when `metadataFields` is supplied, matched unmapped values are returned in a
+   * null-prototype `otherMetadata` object. Top-level `reviews` is read in upstream order onto
+   * `ArchiveItem` (never `ArchiveItemMetadata`), skipping non-object entries and recording
+   * `declaredReviewCount` when any are dropped. Each manifest entry is read through
    * `manifest`: an entry with no file name is left out, and each other field is kept only as
    * a non-empty string; a `files` value that is not a list reads as no files. Throws
    * `item_not_found` (with the caller's recovery hint) when the API returns `{}`, the item is
@@ -255,64 +418,104 @@ export class ArchiveMetadataService {
    * other failure is `archive_unavailable` (see `retry` and `statusError`), the call's `deadline`
    * running out included.
    */
-  getItem(identifier: string, ctx: Context, deadline: CallDeadline): Promise<ArchiveItem> {
-    return this.readMetadata(identifier, 'item', ctx, deadline, (raw) => {
-      const meta = raw.metadata as Record<string, unknown> | undefined;
-      const storedDescription = stringOrList(meta?.description);
+  getItem(
+    identifier: string,
+    ctx: Context,
+    deadline: CallDeadline,
+    metadataFields?: readonly string[],
+  ): Promise<ArchiveItem> {
+    return this.readMetadata(identifier, 'item', ctx, deadline, (raw, resolved) => {
+      const meta = isEntry(raw.metadata) ? raw.metadata : undefined;
+      const own = (key: string): unknown => (meta ? ownProperty(meta, key) : undefined);
+      const storedDescription = stringOrList(own('description'));
       const description =
         storedDescription === undefined ? undefined : descriptionText(storedDescription);
-      const imageCount = isTexts(stringOrList(meta?.mediatype))
-        ? wholeNumber(meta?.imagecount)
+      const imageCount = isTexts(stringOrList(own('mediatype')))
+        ? wholeNumber(own('imagecount'))
         : undefined;
-      const updated = raw.item_last_updated;
+      const updated = ownProperty(raw, 'item_last_updated');
+
+      const unmapped = new Map<string, string | string[]>();
+      if (meta) {
+        for (const [key, rawValue] of Object.entries(meta)) {
+          if (key === '__proto__' || MAPPED_METADATA_KEYS.has(key)) continue;
+          const kept = stringOrList(rawValue);
+          if (kept !== undefined) unmapped.set(key, kept);
+        }
+      }
+      const otherFields = [...unmapped.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+      let otherMetadata: Record<string, string | string[]> | undefined;
+      if (metadataFields && metadataFields.length > 0) {
+        const { matched } = classifyMetadataFields(metadataFields, otherFields);
+        if (matched.length > 0) {
+          otherMetadata = Object.create(null) as Record<string, string | string[]>;
+          for (const key of matched) {
+            const value = unmapped.get(key);
+            if (value !== undefined) otherMetadata[key] = value;
+          }
+        }
+      }
 
       // One line per relayed field, in output order; `relay` leaves out a value of any other shape.
       const metadata: ArchiveItemMetadata = {
-        identifier,
-        ...relay('title', meta?.title),
-        ...relay('creator', meta?.creator),
+        identifier: resolved,
+        ...relay('title', own('title')),
+        ...relay('creator', own('creator')),
         ...(description ? { description } : {}),
-        ...relay('mediatype', meta?.mediatype),
-        ...relay('date', meta?.date),
-        ...relay('publicdate', meta?.publicdate),
-        ...relay('addeddate', meta?.addeddate),
+        ...relay('mediatype', own('mediatype')),
+        ...relay('date', own('date')),
+        ...relay('publicdate', own('publicdate')),
+        ...relay('addeddate', own('addeddate')),
         ...(typeof updated === 'number' &&
         Number.isSafeInteger(updated) &&
         Math.abs(updated) <= 8_640_000_000_000
           ? { item_last_updated: new Date(updated * 1000).toISOString().replace('.000Z', 'Z') }
           : {}),
-        ...relay('subject', meta?.subject),
-        ...relay('collection', meta?.collection),
-        ...relay('licenseurl', meta?.licenseurl),
-        ...relay('rights', meta?.rights),
-        ...relay('language', meta?.language),
-        ...relay('publisher', meta?.publisher),
-        ...relay('contributor', meta?.contributor),
-        ...relay('volume', meta?.volume),
-        ...relay('isbn', meta?.isbn),
-        ...relay('oclc_id', meta?.['oclc-id']),
-        ...relay('lccn', meta?.lccn),
-        ...relay('identifier_ark', meta?.['identifier-ark']),
-        ...relay('openlibrary_edition', meta?.openlibrary_edition),
-        ...relay('openlibrary_work', meta?.openlibrary_work),
-        ...relay('runtime', meta?.runtime),
-        ...relay('venue', meta?.venue),
-        ...relay('coverage', meta?.coverage),
-        ...relay('source', meta?.source),
-        ...relay('lineage', meta?.lineage),
-        ...relay('taper', meta?.taper),
-        ...relay('transferer', meta?.transferer),
-        ...relay('notes', meta?.notes),
+        ...relay('subject', own('subject')),
+        ...relay('collection', own('collection')),
+        ...relay('licenseurl', own('licenseurl')),
+        ...relay('rights', own('rights')),
+        ...relay('possible_copyright_status', own('possible-copyright-status')),
+        ...relay('language', own('language')),
+        ...relay('publisher', own('publisher')),
+        ...relay('contributor', own('contributor')),
+        ...relay('volume', own('volume')),
+        ...relay('isbn', own('isbn')),
+        ...relay('oclc_id', own('oclc-id')),
+        ...relay('lccn', own('lccn')),
+        ...relay('identifier_ark', own('identifier-ark')),
+        ...relay('openlibrary_edition', own('openlibrary_edition')),
+        ...relay('openlibrary_work', own('openlibrary_work')),
+        ...relay('runtime', own('runtime')),
+        ...relay('venue', own('venue')),
+        ...relay('coverage', own('coverage')),
+        ...relay('source', own('source')),
+        ...relay('lineage', own('lineage')),
+        ...relay('taper', own('taper')),
+        ...relay('transferer', own('transferer')),
+        ...relay('notes', own('notes')),
         ...(imageCount !== undefined ? { image_count: imageCount } : {}),
-        ...(meta?.['access-restricted-item'] === 'true'
-          ? { access_restricted: true as const }
-          : {}),
+        ...(own('access-restricted-item') === 'true' ? { access_restricted: true as const } : {}),
+        other_fields: otherFields,
       };
 
-      const { files, declaredFileCount } = manifest(identifier, raw.files, raw.files_count);
+      const { files, declaredFileCount } = manifest(resolved, raw.files, raw.files_count);
+      const { reviews, declaredReviewCount } = parseReviews(ownProperty(raw, 'reviews'));
 
-      ctx.log.debug('Item metadata fetched', { identifier, fileCount: files.length });
-      return { metadata, files, ...(declaredFileCount !== undefined && { declaredFileCount }) };
+      ctx.log.debug('Item metadata fetched', {
+        identifier: resolved,
+        fileCount: files.length,
+        reviewCount: reviews.length,
+      });
+      return {
+        metadata,
+        files,
+        ...(declaredFileCount !== undefined && { declaredFileCount }),
+        ...(otherMetadata !== undefined && { otherMetadata }),
+        ...(reviews.length > 0 && { reviews }),
+        ...(declaredReviewCount !== undefined && { declaredReviewCount }),
+      };
     });
   }
 
@@ -326,19 +529,22 @@ export class ArchiveMetadataService {
    * naming both an unknown and a dark item. Any other failure is `archive_unavailable`, as
    * for `getItem`.
    */
-  private getFiles(identifier: string, ctx: Context, deadline: CallDeadline) {
-    return this.readMetadata(identifier, 'files', ctx, deadline, (raw) => {
-      if (!Array.isArray(raw.result)) {
-        throw itemNotFound(
-          ctx,
-          identifier,
-          `Item "${identifier}" not found in the Internet Archive, or it is dark (restricted).`,
-        );
-      }
-      const list = manifest(identifier, raw.result);
-      ctx.log.debug('Item file list fetched', { identifier, fileCount: list.files.length });
-      return list;
-    });
+  private getFiles(identifier: string, ctx: Context, deadline: CallDeadline, allowLookup = true) {
+    return this.readMetadata(
+      identifier,
+      'files',
+      ctx,
+      deadline,
+      (raw, resolved) => {
+        const list = manifest(resolved, raw.result);
+        ctx.log.debug('Item file list fetched', {
+          identifier: resolved,
+          fileCount: list.files.length,
+        });
+        return { ...list, identifier: resolved };
+      },
+      allowLookup,
+    );
   }
 
   /**
@@ -347,60 +553,119 @@ export class ArchiveMetadataService {
    * ladder, one set of messages and hints for every read. An identifier that names no item once
    * its dot segments resolve (`namesNoItem`) is a rejected `item_not_found` before any request:
    * the URL would land on `/metadata/`, under `/files` the record of an item named `files`, or off
-   * the API, on archive.org's home page or `/files`.
+   * the API, on archive.org's home page or `/files`. On a non-dark `item_not_found` (or a non-array
+   * `result` for `files`, where `is_dark` is absent), when `allowLookup` and `lookupIdentifiers` are
+   * set, runs one case-insensitive lookup sharing `deadline`: reruns once on a single untruncated
+   * different-case match, lists candidates in `recovery.hint` when several match, leaves the
+   * original `item_not_found` intact on any other outcome or lookup/rerun failure, and always
+   * rethrows caller cancellation (`ctx.signal.aborted`).
    */
-  private readMetadata<T>(
+  private async readMetadata<T>(
     identifier: string,
     view: 'item' | 'files' | 'volume',
     ctx: Context,
     deadline: CallDeadline,
-    read: (raw: Record<string, unknown>) => T,
+    read: (raw: Record<string, unknown>, resolvedIdentifier: string) => T,
+    allowLookup = true,
   ): Promise<T> {
     if (namesNoItem(identifier)) {
-      return Promise.reject(
-        itemNotFound(ctx, identifier, `Item "${identifier}" not found in the Internet Archive.`),
+      throw itemNotFound(
+        ctx,
+        identifier,
+        `Item "${identifier}" not found in the Internet Archive.`,
       );
     }
-    const url = `${METADATA_BASE}/${encodeURIComponent(identifier)}${view === 'files' ? '/files' : ''}`;
-    return this.retry(METADATA_API, ctx, deadline, async (signal) => {
-      const response = await fetchWithTimeout(url, deadline.nextTimeoutMs(), ctx, {
-        headers: this.headers,
-        signal,
-        ...(view === 'volume' && { redirect: 'manual' as const }),
-      }).catch((err: unknown) => {
-        throw statusError(err, METADATA_API, ctx);
-      });
-      const text = await response.text().catch((err: unknown) => {
-        throw bodyReadError(err, METADATA_API.name);
-      });
-      const raw = readItemBody(text, ctx, METADATA_API);
-      if (view !== 'files') {
-        // Dark items may still carry valid storage routing fields.
-        if (raw.is_dark === true) {
-          throw itemNotFound(
-            ctx,
-            identifier,
-            `Item "${identifier}" is dark (restricted) in the Internet Archive.`,
-          );
+    type MetadataAttempt = { raw: Record<string, unknown> } | { miss: McpError; dark: boolean };
+    const attempt = (target: string): Promise<MetadataAttempt> => {
+      const url = `${METADATA_BASE}/${encodeURIComponent(target)}${view === 'files' ? '/files' : ''}`;
+      return this.retry(METADATA_API, ctx, deadline, async (signal) => {
+        const response = await fetchWithTimeout(url, deadline.nextTimeoutMs(), ctx, {
+          headers: this.headers,
+          signal,
+          ...(view === 'volume' && { redirect: 'manual' as const }),
+        }).catch((err: unknown) => {
+          throw statusError(err, METADATA_API, ctx);
+        });
+        const text = await response.text().catch((err: unknown) => {
+          throw bodyReadError(err, METADATA_API.name);
+        });
+        const raw = readItemBody(text, ctx, METADATA_API);
+        if (view === 'files') {
+          if (!Array.isArray(raw.result)) {
+            return {
+              miss: itemNotFound(
+                ctx,
+                target,
+                `Item "${target}" not found in the Internet Archive, or it is dark (restricted).`,
+              ),
+              dark: false,
+            };
+          }
+        } else {
+          // Dark items may still carry valid storage routing fields.
+          if (raw.is_dark === true) {
+            return {
+              miss: itemNotFound(
+                ctx,
+                target,
+                `Item "${target}" is dark (restricted) in the Internet Archive.`,
+              ),
+              dark: true,
+            };
+          }
+          if (raw.metadata === undefined && raw.files === undefined) {
+            return {
+              miss: itemNotFound(
+                ctx,
+                target,
+                `Item "${target}" not found in the Internet Archive.`,
+              ),
+              dark: false,
+            };
+          }
         }
-        if (raw.metadata === undefined && raw.files === undefined) {
-          throw itemNotFound(
-            ctx,
-            identifier,
-            `Item "${identifier}" not found in the Internet Archive.`,
-          );
-        }
-      }
-      return read(raw);
-    });
+        return { raw };
+      });
+    };
+
+    const first = await attempt(identifier);
+    if ('raw' in first) return read(first.raw, identifier);
+    if (first.dark || !allowLookup || !this.lookupIdentifiers) throw first.miss;
+
+    let lookup: IdentifierLookup | undefined;
+    try {
+      lookup = await this.lookupIdentifiers(identifier, ctx, deadline);
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+    }
+    if (!lookup || lookup.exactPresent) throw first.miss;
+    if (lookup.matches.length > 1) throw withCandidateHint(first.miss, lookup.matches);
+    const [stored] = lookup.matches;
+    if (lookup.truncated || stored === undefined) throw first.miss;
+
+    let rerun: MetadataAttempt;
+    try {
+      rerun = await attempt(stored);
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      throw first.miss;
+    }
+    if ('miss' in rerun) throw first.miss;
+    return read(rerun.raw, stored);
   }
 
   /** Search a single BookReader volume. The record, redirects and search share one deadline. */
   async searchInside(input: InsideQuery, ctx: Context, deadline: CallDeadline) {
-    const { identifier } = input;
-    const record = await this.readMetadata(identifier, 'volume', ctx, deadline, (raw) => raw);
+    const { record, identifier } = await this.readMetadata(
+      input.identifier,
+      'volume',
+      ctx,
+      deadline,
+      (raw, resolved) => ({ record: raw, identifier: resolved }),
+    );
+    const resolvedInput = { ...input, identifier };
     const volume = bookVolume(
-      input,
+      resolvedInput,
       record,
       manifest(identifier, record.files, record.files_count),
       ctx,
@@ -455,7 +720,7 @@ export class ArchiveMetadataService {
         retryable: false,
       });
     });
-    return insidePage(data, volume, input, ctx);
+    return insidePage(data, volume, resolvedInput, ctx);
   }
 
   /**
@@ -509,14 +774,11 @@ export class ArchiveMetadataService {
         if (!storageUnavailable(err)) throw err;
         throw continuationError('invalid_continuation', 0);
       }
-      if (
-        cursor?.version !== 1 ||
-        cursor.identifier !== identifier ||
-        cursor.expiresAt <= Date.now()
-      ) {
+      const sameItem = matchesCursorIdentifier(cursor, identifier);
+      if (cursor?.version !== 1 || !sameItem || cursor.expiresAt <= Date.now()) {
         throw continuationError(
           'invalid_continuation',
-          cursor?.identifier === identifier ? cursor.nextCharOffset : 0,
+          sameItem && cursor ? cursor.nextCharOffset : 0,
         );
       }
       if (file !== undefined && file !== cursor.file) {
@@ -537,8 +799,17 @@ export class ArchiveMetadataService {
       }
       charOffset = cursor.nextCharOffset;
     }
-    // Step 1: locate the text file
-    const { files, incomplete } = await this.getFiles(identifier, ctx, deadline);
+    // Step 1: locate the text file (continuations read the stored identifier directly without lookup)
+    const {
+      files,
+      incomplete,
+      identifier: resolved,
+    } = await this.getFiles(cursor ? cursor.identifier : identifier, ctx, deadline, !cursor);
+    const requestedIdentifier = cursor
+      ? cursor.requestedIdentifier
+      : resolved !== identifier
+        ? identifier
+        : undefined;
 
     const name = cursor?.file ?? file;
     const readable = name === undefined ? files.filter(isReadableText) : undefined;
@@ -546,14 +817,14 @@ export class ArchiveMetadataService {
     if (!textFile) {
       if (cursor) throw continuationError('invalid_continuation', charOffset);
       if (incomplete) throw incompleteManifest(ctx);
-      if (name !== undefined) throw invalidFile(ctx, identifier, name);
+      if (name !== undefined) throw invalidFile(ctx, resolved, name);
       throw notFound(
-        `Item "${identifier}" has no readable text file: its manifest lists no DjVuTXT, Text, or Plain Text file and no .txt file other than Metadata sidecars.`,
-        { reason: 'no_text_file', identifier, ...ctx.recoveryFor('no_text_file') },
+        `Item "${resolved}" has no readable text file: its manifest lists no DjVuTXT, Text, or Plain Text file and no .txt file other than Metadata sidecars.`,
+        { reason: 'no_text_file', identifier: resolved, ...ctx.recoveryFor('no_text_file') },
       );
     }
     if (!cursor && name !== undefined && !isReadableText(textFile)) {
-      throw invalidFile(ctx, identifier, name, textFile);
+      throw invalidFile(ctx, resolved, name, textFile);
     }
 
     const size = Number(textFile.size);
@@ -569,7 +840,8 @@ export class ArchiveMetadataService {
       nextCharOffset: number,
       checkpoint: TextCheckpoint,
     ): CursorFields => ({
-      identifier,
+      identifier: resolved,
+      ...(requestedIdentifier !== undefined && { requestedIdentifier }),
       file: textFile.name,
       ...(textFile.md5 !== undefined && { md5: textFile.md5 }),
       ...(textFile.size !== undefined && { size: textFile.size }),
@@ -610,10 +882,10 @@ export class ArchiveMetadataService {
           (err.code === JsonRpcErrorCode.Forbidden || err.code === JsonRpcErrorCode.Unauthorized)
         ) {
           throw forbidden(
-            `Access to item "${identifier}" is restricted — the file is in a login-required or limited collection.`,
+            `Access to item "${resolved}" is restricted — the file is in a login-required or limited collection.`,
             {
               reason: 'download_forbidden',
-              identifier,
+              identifier: resolved,
               file: textFile.name,
               ...ctx.recoveryFor('download_forbidden'),
             },
@@ -688,7 +960,7 @@ export class ArchiveMetadataService {
         if (ctx.signal.aborted) throw ctx.signal.reason;
         if (found.kind === 'incomplete') {
           ctx.log.debug('Text search stopped', {
-            identifier,
+            identifier: resolved,
             file: textFile.name,
             bytesRead: found.bytesRead,
             cause: found.cause,
@@ -732,7 +1004,7 @@ export class ArchiveMetadataService {
       }
 
       ctx.log.debug('Text content fetched', {
-        identifier,
+        identifier: resolved,
         file: textFile.name,
         bytesRead: page.bytesRead,
         sourceFileBytes,
@@ -742,6 +1014,7 @@ export class ArchiveMetadataService {
       });
 
       return {
+        identifier: resolved,
         text: page.text,
         hasMore: page.hasMore,
         charOffset: pageOffset,
@@ -944,6 +1217,17 @@ function unavailable(ctx: Context): Record<string, unknown> {
   return { reason: 'archive_unavailable', ...ctx.recoveryFor('archive_unavailable') };
 }
 
+/** `item_not_found` with its original message and metadata, naming case-variant `matches` in `recovery.hint`. */
+function withCandidateHint(err: McpError, matches: string[]): McpError {
+  const candidates = matches.map((id) => `"${id}"`).join(', ');
+  return notFound(err.message, {
+    ...err.data,
+    recovery: {
+      hint: `Identifiers are case-sensitive; try one of the matching identifiers: ${candidates}.`,
+    },
+  });
+}
+
 /** `item_not_found` with `message` and the calling definition's recovery hint. */
 function itemNotFound(ctx: Context, identifier: string, message: string): McpError {
   return notFound(message, {
@@ -1010,8 +1294,12 @@ function invalidFile(ctx: Context, identifier: string, name: string, listed?: Ar
 
 let _service: ArchiveMetadataService | undefined;
 
-export function initArchiveMetadataService(config: AppConfig, storage: StorageService): void {
-  _service = new ArchiveMetadataService(config, storage);
+export function initArchiveMetadataService(
+  config: AppConfig,
+  storage: StorageService,
+  lookupIdentifiers?: IdentifierLookupFn,
+): void {
+  _service = new ArchiveMetadataService(config, storage, lookupIdentifiers);
 }
 
 export function getArchiveMetadataService(): ArchiveMetadataService {

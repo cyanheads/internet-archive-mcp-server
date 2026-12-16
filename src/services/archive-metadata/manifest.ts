@@ -18,7 +18,8 @@ const FILE_FIELDS = [
   'original',
 ] as const;
 
-function isEntry(value: unknown): value is Record<string, unknown> {
+/** True when `value` is a non-null, non-array object. */
+export function isEntry(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 

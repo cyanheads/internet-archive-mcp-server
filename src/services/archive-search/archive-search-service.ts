@@ -15,6 +15,7 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
 import type { CallDeadline } from '../call-deadline.js';
+import { normalizeQuotes } from '../normalize-quotes.js';
 import { stringOrList } from '../string-or-list.js';
 import {
   bodyReadError,
@@ -23,10 +24,26 @@ import {
   rateLimitError,
   statusOf,
   transportError,
+  transportFailure,
+  unansweredRequestError,
 } from '../upstream-errors.js';
+import {
+  FTS_ERROR_BODY_LIMIT,
+  FTS_LUCENE_PREFIX,
+  FTS_UPSTREAM,
+  FULL_TEXT_ENDPOINT,
+  ftsOutage,
+  parseFullTextResponse,
+  readFtsUserMessage,
+} from './full-text.js';
 import { ignoredSearchTerm } from './ignored-search-term.js';
 import { languageSpellings } from './language-spellings.js';
-import type { SearchResult, SearchResultItem } from './types.js';
+import type {
+  FullTextSearchResult,
+  IdentifierLookup,
+  SearchResult,
+  SearchResultItem,
+} from './types.js';
 
 const SEARCH_BASE = 'https://archive.org/advancedsearch.php';
 
@@ -62,6 +79,12 @@ const FAVORITES_PREFIX = 'fav-';
  */
 const CREATOR_LIMIT = 10;
 
+/** Rows requested by a single case-insensitive `identifier:` lookup. */
+const LOOKUP_ROWS = 10;
+
+/** Minimum remaining deadline (ms) below or at which an optional lookup is skipped without fetching. */
+const LOOKUP_MIN_REMAINING_MS = 1;
+
 /** Characters of an upstream `error` string relayed in a message. */
 const UPSTREAM_ERROR_CHARS = 500;
 
@@ -82,6 +105,9 @@ const SEARCH_FIELDS = [
   'avg_rating',
   'num_reviews',
   'collection',
+  'volume',
+  'language',
+  'access-restricted-item',
 ];
 
 /**
@@ -161,17 +187,40 @@ function searchQuery(params: SearchParams, { from, to }: DateBounds, ctx: Contex
     filters.push(languageClause(requireLetterOrDigit(params.language, 'language', ctx)));
   }
   if (from !== '*' || to !== '*') filters.push(`date:[${from} TO ${to}]`);
-  const query = params.query.trim();
-  if (endsInUnpairedBackslash(query)) {
+  return prepareLuceneQuery(
+    params.query,
+    filters,
+    UPSTREAM,
+    ctx,
+    ' Use *:* to search by filters alone.',
+  );
+}
+
+/**
+ * Validate a caller's Lucene query and parenthesize it ahead of ANDed filters: reject a trailing
+ * odd run of backslashes, normalize matched typographic double quotes, reject ignored
+ * punctuation- or symbol-only terms, and wrap `(<query>) AND <filters>` so top-level `OR` stays
+ * scoped inside the filters.
+ */
+function prepareLuceneQuery(
+  raw: string,
+  filters: string[],
+  upstream: string,
+  ctx: Context,
+  filterOnlyHint = '',
+): string {
+  const rawQuery = raw.trim();
+  if (endsInUnpairedBackslash(rawQuery)) {
     throw invalidParams(
-      'query ends in a backslash that escapes nothing, which Advanced Search cannot parse.',
+      `query ends in a backslash that escapes nothing, which ${upstream} cannot parse.`,
       { reason: 'invalid_query', ...ctx.recoveryFor('invalid_query') },
     );
   }
+  const query = normalizeQuotes(rawQuery);
   const ignored = ignoredSearchTerm(query, filters.length > 0);
   if (ignored) {
     throw invalidParams(
-      `Advanced Search ignores the punctuation-only term “${ignored}”. Use *:* to search by filters alone.`,
+      `${upstream} ignores the punctuation- or symbol-only term \u{201C}${ignored}\u{201D}.${filterOnlyHint}`,
       { reason: 'invalid_query', ...ctx.recoveryFor('invalid_query') },
     );
   }
@@ -246,6 +295,17 @@ export interface SearchParams {
   sort?: string | undefined;
 }
 
+/** Parameters for the full-text search method. */
+export interface FullTextSearchParams {
+  collection?: string | undefined;
+  limit: number;
+  mediatype?: string | undefined;
+  offset: number;
+  query: string;
+  yearFrom?: number | undefined;
+  yearTo?: number | undefined;
+}
+
 export class ArchiveSearchService {
   private readonly headers: Record<string, string>;
 
@@ -255,7 +315,7 @@ export class ArchiveSearchService {
 
   /**
    * Search the Internet Archive library. An impossible date, a creator or language with no
-   * letter or digit, an ignored punctuation term or a dangling backslash throws
+   * letter or digit, an ignored punctuation- or symbol-only term or a dangling backslash throws
    * (`invalid_date_range`, `invalid_filter`, `invalid_query`) before any request.
    * Advanced Search reports a rejected request as an HTTP 200 whose body holds `error` and no
    * `response`; that body is answered after one request, as `invalid_query` when the error
@@ -273,9 +333,10 @@ export class ArchiveSearchService {
    * refused redirect chain, or the deadline — carries the outage hint in place of the declared
    * query-text recovery.
    * A caller cancellation or caller-side deadline propagates as the fetch threw it.
-   * Each row's title, creator, mediatype, date, publicdate, and collection are read through
-   * `stringOrList`: a value of any other shape, and a mediatype list, is left out of that row.
-   * Its downloads, avg_rating, and num_reviews are kept only when each is a number.
+   * Each row's title, creator, mediatype, date, publicdate, volume, language, and collection are
+   * read through `stringOrList`: a value of any other shape, and a mediatype list, is left out of
+   * that row. Its downloads, avg_rating, and num_reviews are kept only when each is a number, and
+   * `access_restricted` is set to `true` only when `access-restricted-item` is `"true"`.
    * A date range whose `dateFrom` starts after its `dateTo` ends is sent as given, matches
    * nothing, and is reported as `dateRangeInverted`.
    */
@@ -324,6 +385,8 @@ export class ArchiveSearchService {
           const mediatype = stringOrList(d.mediatype);
           const date = stringOrList(d.date);
           const publicdate = stringOrList(d.publicdate);
+          const volume = stringOrList(d.volume);
+          const language = stringOrList(d.language);
           const storedCollection = stringOrList(d.collection);
           const collection =
             storedCollection === undefined ? undefined : withoutFavorites(storedCollection);
@@ -335,10 +398,13 @@ export class ArchiveSearchService {
             ...(typeof mediatype === 'string' ? { mediatype } : {}),
             ...(date !== undefined ? { date } : {}),
             ...(publicdate !== undefined ? { publicdate } : {}),
+            ...(volume !== undefined ? { volume } : {}),
+            ...(language !== undefined ? { language } : {}),
             ...(typeof d.downloads === 'number' ? { downloads: d.downloads } : {}),
             ...(typeof d.avg_rating === 'number' ? { avg_rating: d.avg_rating } : {}),
             ...(typeof d.num_reviews === 'number' ? { num_reviews: d.num_reviews } : {}),
             ...(collection ? { collection } : {}),
+            ...(d['access-restricted-item'] === 'true' ? { access_restricted: true as const } : {}),
           };
         });
 
@@ -364,6 +430,165 @@ export class ArchiveSearchService {
     ).catch((err: unknown) => {
       throw transportError(err, UPSTREAM, deadline, outage());
     });
+  }
+
+  /**
+   * Search inside the full text of Internet Archive items via `ia-pub-fts-api`. Runs a single
+   * POST attempt (no retry) under the remaining call deadline, with `redirect: 'error'` and the
+   * caller's `ctx.signal` forwarded for cancellation. A `FetchTimeout` is always reported against
+   * the call deadline rather than `IA_REQUEST_TIMEOUT_MS` (which can be shorter and would misreport
+   * on early timer jitter). An HTTP 400 carrying JSON `user_message.text` maps to `invalid_query`
+   * (collapsed to one line, at most 500 characters); any other non-2xx, refused redirect, timeout,
+   * network error, or malformed response maps to `search_unavailable` without placing raw upstream
+   * bodies in `error.data`.
+   */
+  async searchFullText(
+    params: FullTextSearchParams,
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<FullTextSearchResult> {
+    const filters: string[] = [];
+    if (params.mediatype) filters.push(`mediatype:"${solrEscape(params.mediatype)}"`);
+    if (params.collection) filters.push(`collection:"${solrEscape(params.collection)}"`);
+    if (params.yearFrom !== undefined || params.yearTo !== undefined) {
+      filters.push(`year:[${params.yearFrom ?? '*'} TO ${params.yearTo ?? '*'}]`);
+    }
+    const prepared = prepareLuceneQuery(params.query, filters, FTS_UPSTREAM, ctx).toWellFormed();
+    const q = `${FTS_LUCENE_PREFIX}${prepared}`;
+    const unavailable = ftsOutage(ctx);
+
+    let text: string;
+    try {
+      deadline.assertTimeLeft();
+      const response = await fetchWithTimeout(FULL_TEXT_ENDPOINT, deadline.remainingMs(), ctx, {
+        method: 'POST',
+        headers: { ...this.headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q, size: params.limit, from: params.offset, scroll: false }),
+        redirect: 'error',
+        expectedStatuses: [400],
+        errorBodyLimit: FTS_ERROR_BODY_LIMIT,
+        exposeErrorBody: false,
+        signal: ctx.signal,
+      });
+      text = await response.text().catch((err: unknown) => {
+        throw bodyReadError(err, FTS_UPSTREAM);
+      });
+    } catch (err) {
+      const status = statusOf(err);
+      if (status !== undefined) {
+        if (status === 400) {
+          const message = readFtsUserMessage((err as McpError).data?.body, UPSTREAM_ERROR_CHARS);
+          if (message) {
+            throw invalidParams(
+              `${FTS_UPSTREAM} rejected the request: ${message}`,
+              { reason: 'invalid_query', ...ctx.recoveryFor('invalid_query') },
+              { cause: err },
+            );
+          }
+        }
+        if (status === 429) {
+          throw rateLimitError(err, FTS_UPSTREAM, FTS_UPSTREAM, 'search_unavailable');
+        }
+        if (status >= 300 && status < 400) {
+          throw serviceUnavailable(
+            `${FTS_UPSTREAM} redirected with HTTP ${status}, which was not followed.`,
+            { ...unavailable, status, retryable: false },
+            { cause: err },
+          );
+        }
+        const { retryAfter, retryable } = (err as McpError).data ?? {};
+        throw serviceUnavailable(
+          `${FTS_UPSTREAM} returned HTTP ${status}.`,
+          {
+            ...unavailable,
+            status,
+            ...(retryAfter !== undefined && { retryAfter }),
+            ...(status < 500
+              ? {
+                  retryable: false,
+                  recovery: {
+                    hint: `${FTS_UPSTREAM} refused this request with HTTP ${status}, so repeating it unchanged will not help; check or simplify the query.`,
+                  },
+                }
+              : retryable !== undefined && { retryable }),
+          },
+          { cause: err },
+        );
+      }
+      if (!ctx.signal.aborted && (deadline.isExpiry(err) || transportFailure(err) === 'timeout')) {
+        throw serviceUnavailable(
+          `${FTS_UPSTREAM} did not finish within the ${deadline.budgetSeconds} s call deadline.`,
+          unavailable,
+          { cause: err },
+        );
+      }
+      throw unansweredRequestError(err, FTS_UPSTREAM, deadline.budgetSeconds * 1000, unavailable);
+    }
+
+    const result = parseFullTextResponse(text, ctx);
+    ctx.log.debug('Full-text search completed', {
+      query: q,
+      totalMatches: result.totalMatches,
+      count: result.hits.length,
+    });
+    return result;
+  }
+
+  /**
+   * Look up stored identifiers differing from `value` only by letter case, via one unretried
+   * Advanced Search request (`fl[]=identifier`, `rows=10`, `page=1`, no `sort[]`) sharing
+   * `deadline`. Skips without fetching when 1 ms or less remains, returns `undefined` on any
+   * non-cancellation fetch or envelope failure, and always rethrows caller cancellation
+   * (`ctx.signal.aborted`). Keeps unique `doc.identifier` values matching
+   * `doc.identifier.toLowerCase() === value.toLowerCase()` in upstream order.
+   */
+  async lookupIdentifiers(
+    value: string,
+    ctx: Context,
+    deadline: CallDeadline,
+    options?: { collectionOnly?: boolean },
+  ): Promise<IdentifierLookup | undefined> {
+    if (ctx.signal.aborted) throw ctx.signal.reason;
+    if (deadline.remainingMs() <= LOOKUP_MIN_REMAINING_MS) return undefined;
+    const clause = `identifier:"${solrEscape(value)}"`;
+    const q = (
+      options?.collectionOnly ? `${clause} AND mediatype:collection` : clause
+    ).toWellFormed();
+    const qp = new URLSearchParams({
+      q,
+      output: 'json',
+      rows: String(LOOKUP_ROWS),
+      page: '1',
+    });
+    qp.append('fl[]', 'identifier');
+
+    try {
+      const response = await this.fetchUpstream(
+        `${SEARCH_BASE}?${qp}`,
+        deadline.nextTimeoutMs(),
+        ctx.signal,
+        ctx,
+      );
+      const text = await response.text().catch((err: unknown) => {
+        throw bodyReadError(err, UPSTREAM);
+      });
+      const body = readEnvelope(text, 0, LOOKUP_ROWS, ctx);
+      const needle = value.toLowerCase();
+      const seen = new Set<string>();
+      const matches: string[] = [];
+      let exactPresent = false;
+      for (const doc of body.docs) {
+        if (doc.identifier === value) exactPresent = true;
+        if (doc.identifier.toLowerCase() === needle && !seen.has(doc.identifier)) {
+          seen.add(doc.identifier);
+          matches.push(doc.identifier);
+        }
+      }
+      return { exactPresent, matches, truncated: body.numFound > body.docs.length };
+    } catch (err) {
+      if (ctx.signal.aborted) throw err;
+      return undefined;
+    }
   }
 
   /**

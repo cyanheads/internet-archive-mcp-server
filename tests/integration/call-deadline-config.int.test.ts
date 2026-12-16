@@ -28,6 +28,7 @@ vi.mock('@/config/server-config.js', async (importOriginal) => {
 import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshots.tool.js';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
+import { iaSearchFullText } from '@/mcp-server/tools/definitions/ia-search-full-text.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import { initArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
 import { initArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
@@ -49,7 +50,11 @@ const onPath = (prefix: string) => (r: Request) => {
 const isMetadata = onPath('/metadata/');
 const isDownload = onPath('/download/');
 const isSearch = onPath('/advancedsearch.php');
+const isFullText = (r: Request) =>
+  r.url === 'https://be-api.us.archive.org/ia-pub-fts-api' && r.method === 'POST';
 const isAvailability = onPath('/wayback/available');
+const isReplayHead = (r: Request) =>
+  r.url.startsWith('https://web.archive.org/web/') && r.method === 'HEAD';
 const isCdx = (r: Request) => r.url.startsWith('https://web.archive.org/cdx/search/cdx?');
 const calls = (match: (r: Request) => boolean) => http.calls.filter((c) => match(c.request));
 const route = (match: (r: Request) => boolean, respond: FetchMockResponder) =>
@@ -63,6 +68,8 @@ const MANIFEST: FetchMockResponder = (request) => {
     : Response.json({ metadata: { identifier: ID, title: 'A Volume', mediatype: 'texts' }, files });
 };
 const S503 = () => new Response('Service Unavailable', { status: 503 });
+const FTS_EMPTY = () =>
+  Response.json({ timed_out: false, hits: { total: 0, max_score: null, hits: [] } });
 
 /** Never answers until the request's signal aborts. */
 const hang: FetchMockResponder = (request) =>
@@ -172,7 +179,32 @@ describe('IA_REQUEST_TIMEOUT_MS=90000', () => {
     expect(errorOf(result).data).not.toHaveProperty('retryable');
   });
 
+  it('lets ia_search_full_text run up to 90 s and stops after one attempt when it hangs', async () => {
+    route(isFullText, answerAfter(89_900, FTS_EMPTY));
+
+    const ok = await runTimed(() => runToolContract(iaSearchFullText, { query: 'smith tower' }));
+    expect(ok.result.isError).toBeFalsy();
+    expect(ok.elapsedMs).toBe(89_900);
+    expect(calls(isFullText)).toHaveLength(1);
+
+    vi.useRealTimers();
+    http.reset();
+    route(isFullText, hang);
+
+    const timedOut = await runTimed(() =>
+      runToolContract(iaSearchFullText, { query: 'smith tower' }),
+    );
+    expect(timedOut.elapsedMs).toBe(90_000);
+    expect(calls(isFullText)).toHaveLength(1);
+    expect(errorOf(timedOut.result)).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: 'Full-Text Search did not finish within the 90 s call deadline.',
+      data: { reason: 'search_unavailable' },
+    });
+  });
+
   it('ends ia_find_snapshots closest mode at 90 s when its first answer leaves no time for a backoff', async () => {
+    route(isReplayHead, S503);
     route(isAvailability, answerAfter(89_900, S503));
     route(isCdx, hang);
 
@@ -182,6 +214,7 @@ describe('IA_REQUEST_TIMEOUT_MS=90000', () => {
 
     // The CDX check gets the 100 ms that remain, and the deadline cuts it off.
     expect(elapsedMs).toBe(90_000);
+    expect(calls(isReplayHead)).toHaveLength(1);
     expect(calls(isAvailability)).toHaveLength(1);
     expect(calls(isCdx)).toHaveLength(1);
     const message =
@@ -231,6 +264,58 @@ describe('IA_REQUEST_TIMEOUT_MS=10000', () => {
       code: JsonRpcErrorCode.ServiceUnavailable,
       message: 'The Internet Archive Metadata API timed out after 10 s.',
       data: { reason: 'archive_unavailable' },
+    });
+  });
+
+  it('gives ia_search_full_text the full 55 s call deadline instead of 10 s, with one attempt', async () => {
+    route(isFullText, answerAfter(40_000, FTS_EMPTY));
+
+    const ok = await runTimed(() => runToolContract(iaSearchFullText, { query: 'smith tower' }));
+    expect(ok.result.isError).toBeFalsy();
+    expect(ok.elapsedMs).toBe(40_000);
+    expect(calls(isFullText)).toHaveLength(1);
+
+    vi.useRealTimers();
+    http.reset();
+    route(isFullText, hang);
+
+    const timedOut = await runTimed(() =>
+      runToolContract(iaSearchFullText, { query: 'smith tower' }),
+    );
+    expect(timedOut.elapsedMs).toBe(55_000);
+    expect(calls(isFullText)).toHaveLength(1);
+    expect(errorOf(timedOut.result)).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: 'Full-Text Search did not finish within the 55 s call deadline.',
+      data: { reason: 'search_unavailable' },
+    });
+  });
+});
+
+describe('IA_REQUEST_TIMEOUT_MS=30000 (default)', () => {
+  withRequestTimeout(30_000);
+
+  it('gives ia_search_full_text the full 55 s call deadline instead of 30 s, with one attempt', async () => {
+    route(isFullText, answerAfter(45_000, FTS_EMPTY));
+
+    const ok = await runTimed(() => runToolContract(iaSearchFullText, { query: 'smith tower' }));
+    expect(ok.result.isError).toBeFalsy();
+    expect(ok.elapsedMs).toBe(45_000);
+    expect(calls(isFullText)).toHaveLength(1);
+
+    vi.useRealTimers();
+    http.reset();
+    route(isFullText, hang);
+
+    const timedOut = await runTimed(() =>
+      runToolContract(iaSearchFullText, { query: 'smith tower' }),
+    );
+    expect(timedOut.elapsedMs).toBe(55_000);
+    expect(calls(isFullText)).toHaveLength(1);
+    expect(errorOf(timedOut.result)).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      message: 'Full-Text Search did not finish within the 55 s call deadline.',
+      data: { reason: 'search_unavailable' },
     });
   });
 });

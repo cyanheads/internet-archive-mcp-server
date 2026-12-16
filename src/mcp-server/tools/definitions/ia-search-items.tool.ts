@@ -9,48 +9,20 @@ import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { pageSizeInput } from '@/config/server-config.js';
 import { pushItemHeading, pushLabelledField } from '@/mcp-server/tools/labelled-field.js';
 import { pageSize } from '@/mcp-server/tools/page-size.js';
-import { parseItemReference } from '@/services/archive-metadata/item-reference.js';
+import {
+  collectionIdentifier,
+  MEDIATYPE_BY_SPELLING,
+  MEDIATYPES,
+} from '@/mcp-server/tools/search-filters.js';
 import { getArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
+import type { IdentifierLookup } from '@/services/archive-search/types.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
-
-/** The complete Advanced Search mediatype vocabulary. Solr matches it exactly and case-sensitively. */
-const MEDIATYPES = [
-  'texts',
-  'movies',
-  'audio',
-  'software',
-  'image',
-  'data',
-  'web',
-  'collection',
-  'etree',
-  'account',
-];
 
 /** Advanced Search serves no result past this one: it rejects any page with page × rows above it. */
 const RESULT_WINDOW = 10_000;
 
 /** Results returned per call. A larger `rows` on page 1 is served at this cap. */
 const ROWS_CAP = 2_500;
-
-/** Every accepted lowercase spelling, mapped to the canonical mediatype it searches. */
-const MEDIATYPE_BY_SPELLING = new Map<string, string>([
-  ...MEDIATYPES.map((m): [string, string] => [m, m]),
-  ['text', 'texts'],
-  ['book', 'texts'],
-  ['books', 'texts'],
-  ['movie', 'movies'],
-  ['video', 'movies'],
-  ['videos', 'movies'],
-  ['images', 'image'],
-  ['collections', 'collection'],
-]);
-
-/** A collection given as its archive.org details URL, as the identifier it names; any other value as given. */
-const collectionIdentifier = (value: string): string => {
-  const ref = parseItemReference(value);
-  return ref.kind === 'item' && ref.route === 'details' ? ref.identifier : value;
-};
 
 /** A single direction word on an unsigned field. Mixed markers stay with Advanced Search. */
 const DIRECTED_SORT_KEY = /^([^\s:-][^\s:]*)(?:\s*:\s*|\s+)([a-z]+)$/i;
@@ -112,7 +84,7 @@ const quoted = (values: string[]): string => values.map((v) => `"${v}"`).join(',
 export const iaSearchItems = tool('ia_search_items', {
   title: 'Search Internet Archive Items',
   description:
-    'Search the Internet Archive library (125M+ items) using the Advanced Search (Solr) API. Filter by media type (texts, audio, movies, software, image, etc.), collection, creator, publication date range, and language. Sort by views (downloads, the default), date, title, or random. Supports pagination via page/rows. Returns identifiers, titles, creators (the first 10, with creator_count when a record lists more), media types, publication dates, upload dates (publicdate), views (downloads), average review ratings (avg_rating) for rated reviews only and review counts (num_reviews) including unrated reviews, collections (without fav- favorites lists), total_found, and current page/rows for pagination context. The effective_query and ordered effective_sort show the search sent to the Archive. Use ia_get_item with a returned identifier to get full metadata and file manifests.',
+    'Search the Internet Archive library (125M+ items) using the Advanced Search (Solr) API. Filter by media type (texts, audio, movies, software, image, etc.), collection, creator, publication date range, and language. Sort by views (downloads, the default), date, title, or random. Supports pagination via page/rows. Returns identifiers, titles, creators (the first 10, with creator_count when a record lists more), media types, publication dates, upload dates (publicdate), volumes (volume), languages (language), views (downloads), average review ratings (avg_rating) for rated reviews only and review counts (num_reviews) including unrated reviews, collections (without fav- favorites lists), whether the item is access-restricted (access_restricted — item-level, such as a lending library; download refusal is per file, see private in ia_get_item), total_found, and current page/rows for pagination context. The effective_query and ordered effective_sort show the search sent to the Archive. Use ia_get_item with a returned identifier to get full metadata and file manifests. To search inside the full text of items across the library, use ia_search_full_text.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -125,7 +97,7 @@ export const iaSearchItems = tool('ia_search_items', {
         'Must be 2,047 characters or fewer — the longest query Advanced Search accepts, filters included.',
       )
       .describe(
-        'Solr query string. Supports field prefixes such as title:"war and peace", creator:dickens, subject:history. Plain keywords search all fields. Put a URL in quotes. Use *:* for filters alone. Avoid punctuation alone with filters or in text fields such as title. At most 2,047 characters, a limit the filters below also count toward.',
+        'Solr query string. Supports field prefixes such as title:"war and peace", creator:dickens, subject:history. Plain keywords search all fields. Matched typographic double quotes (curly quotes, guillemets, fullwidth double quotes) outside straight-quoted phrases are normalized to straight quotes and echoed in effective_query. Put a URL in quotes. Use *:* for filters alone. Avoid punctuation- or symbol-only terms with filters, beside another clause when quoted, or in text fields such as title. At most 2,047 characters, a limit the filters below also count toward.',
       ),
     mediatype: z
       .string()
@@ -137,7 +109,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Filter to items within a collection, given by identifier, e.g. "gutenberg" or "librivoxaudio", or by its archive.org details URL, e.g. https://archive.org/details/gutenberg.',
+        'Filter to items within a collection, given by identifier, e.g. "gutenberg" or "librivoxaudio", or by its archive.org details URL, e.g. https://archive.org/details/gutenberg. Collection identifiers are case-sensitive; when a non-inverted search returns zero results, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (with a notice), or notes when none or several match. Does not apply to collection: clauses inside query.',
       ),
     creator: z
       .string()
@@ -231,6 +203,24 @@ export const iaSearchItems = tool('ia_search_items', {
               .describe(
                 'When the item became public on the Archive (its upload time), ISO 8601 in UTC as Advanced Search returns it, e.g. 2014-10-24T16:15:43Z; the value a publicdate sort orders by. Omitted when the record has none.',
               ),
+            volume: z
+              .union([
+                z.string().describe('Single volume designation.'),
+                z
+                  .array(z.string().describe('Volume designation.'))
+                  .describe('Multiple volume designations.'),
+              ])
+              .optional()
+              .describe(
+                'Volume designation when provided (e.g. "2", "v.6", "ser. 3, v. 10 (1912-16)"); a few records carry a list (e.g. ["1931", "18"]), relayed as received.',
+              ),
+            language: z
+              .union([
+                z.string().describe('Single language.'),
+                z.array(z.string().describe('Language.')).describe('Multiple languages.'),
+              ])
+              .optional()
+              .describe('Language(s) of the item when provided.'),
             downloads: z
               .number()
               .optional()
@@ -247,7 +237,7 @@ export const iaSearchItems = tool('ia_search_items', {
               .number()
               .optional()
               .describe(
-                'Total number of reviews, including unrated reviews. Omitted when unavailable in the index.',
+                'Total number of reviews, including unrated reviews. Omitted when unavailable in the index. Use ia_get_item with max_reviews to read review text.',
               ),
             collection: z
               .union([
@@ -259,6 +249,12 @@ export const iaSearchItems = tool('ia_search_items', {
               .optional()
               .describe(
                 'Collection(s) this item belongs to, in upstream order. Per-account favorites lists (fav-<account>) are left out; omitted when nothing else remains.',
+              ),
+            access_restricted: z
+              .literal(true)
+              .optional()
+              .describe(
+                'Present when the item is in an access-restricted collection, such as a lending library. Whether a download is refused is per file: see each file’s private in ia_get_item.',
               ),
           })
           .describe('A single Internet Archive item.'),
@@ -290,7 +286,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Guidance when the page came back empty — nothing matched (naming every filter applied), or the requested page is past the last page of results — when rows was capped, naming the rows and page that continue, and when a sort field had no direction and was sent ascending; when several apply, this one string holds them all.',
+        'Guidance when a collection identifier was matched under a different letter case (naming both spellings), when the page came back empty — nothing matched (naming every filter applied, and noting when a collection is absent from the search index or has several case-variant matches), or the requested page is past the last page of results — when rows was capped, naming the rows and page that continue, and when a sort field had no direction and was sent ascending; when several apply, this one string holds them all.',
       ),
   },
 
@@ -350,9 +346,9 @@ export const iaSearchItems = tool('ia_search_items', {
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A query ends in an unpaired backslash, a punctuation-only term would be ignored, a sort direction is unknown, or Advanced Search rejected the query syntax, an unquoted URL, the query length, or the sort field.',
+      when: 'A query ends in an unpaired backslash, a punctuation- or symbol-only term would be ignored, a sort direction is unknown, or Advanced Search rejected the query syntax, an unquoted URL, the query length, or the sort field.',
       recovery:
-        'Replace ignored punctuation with searchable terms or use the match-all query for filters alone. Fix the query named in the message: close every parenthesis, quote, and range bracket, double or drop a trailing backslash, write field prefixes as field:value, put a URL in quotes, keep the query and its filters within 2,047 characters, and sort by a sortable field such as downloads, date, publicdate, or titleSorter followed by asc or desc (ascending or descending).',
+        'Replace ignored punctuation or symbols with searchable terms or use the match-all query for filters alone. Fix the query named in the message: close every parenthesis, quote, and range bracket, double or drop a trailing backslash, write field prefixes as field:value, put a URL in quotes, keep the query and its filters within 2,047 characters, and sort by a sortable field such as downloads, date, publicdate, or titleSorter followed by asc or desc (ascending or descending).',
       severity: 'warning',
       thrownBy: 'service',
     },
@@ -399,7 +395,8 @@ export const iaSearchItems = tool('ia_search_items', {
     }
 
     const requestedCollection = input.collection?.trim() || undefined;
-    const collection = requestedCollection && collectionIdentifier(requestedCollection);
+    const inputCollection = requestedCollection && collectionIdentifier(requestedCollection);
+    let collection = inputCollection;
     const creator = input.creator?.trim() || undefined;
     const language = input.language?.trim() || undefined;
     const dateFrom = input.date_from?.trim() || undefined;
@@ -413,22 +410,50 @@ export const iaSearchItems = tool('ia_search_items', {
         ctx.recoveryFor('invalid_query'),
       );
     }
-    const result = await svc.search(
-      {
-        query: input.query,
-        mediatype,
-        collection,
-        creator,
-        dateFrom,
-        dateTo,
-        language,
-        sort: sort?.sort,
-        rows,
-        page: input.page,
-      },
-      ctx,
-      deadline,
-    );
+    const searchParams = {
+      query: input.query,
+      mediatype,
+      collection,
+      creator,
+      dateFrom,
+      dateTo,
+      language,
+      sort: sort?.sort,
+      rows,
+      page: input.page,
+    };
+    let result = await svc.search(searchParams, ctx, deadline);
+
+    let collectionCorrection: string | undefined;
+    let collectionRemedy: string | undefined;
+    if (inputCollection !== undefined && result.totalFound === 0 && !result.dateRangeInverted) {
+      let lookup: IdentifierLookup | undefined;
+      try {
+        lookup = await svc.lookupIdentifiers(inputCollection, ctx, deadline, {
+          collectionOnly: true,
+        });
+      } catch (err) {
+        if (ctx.signal.aborted) throw err;
+      }
+      if (lookup && !lookup.exactPresent) {
+        if (lookup.matches.length > 1) {
+          collectionRemedy = `. No collection is named "${inputCollection}"; identifiers are case-sensitive. Matching collections: ${quoted(lookup.matches)}.`;
+        } else if (!lookup.truncated) {
+          const [stored] = lookup.matches;
+          if (stored !== undefined) {
+            try {
+              result = await svc.search({ ...searchParams, collection: stored }, ctx, deadline);
+              collection = stored;
+              collectionCorrection = `No collection is named "${inputCollection}"; identifiers are case-sensitive, so this page searched "${stored}".`;
+            } catch (err) {
+              if (ctx.signal.aborted) throw err;
+            }
+          } else {
+            collectionRemedy = `. No public collection named "${inputCollection}" is in the search index.`;
+          }
+        }
+      }
+    }
 
     ctx.log.info('Item search completed', {
       query: input.query,
@@ -439,7 +464,9 @@ export const iaSearchItems = tool('ia_search_items', {
     ctx.enrich({ effective_query: result.effectiveQuery, effective_sort: result.effectiveSort });
 
     // One notice per page: `enrich.notice` and `enrich.truncated` each replace the last.
-    const notices = notice ? [notice] : [];
+    const notices: string[] = [];
+    if (collectionCorrection) notices.push(collectionCorrection);
+    if (notice) notices.push(notice);
     const capped = notice !== undefined && result.totalFound > rows;
     if (result.items.length === 0) {
       const applied = Object.entries({
@@ -455,7 +482,8 @@ export const iaSearchItems = tool('ia_search_items', {
       // An inverted range matches nothing whatever else is sent, so the swap is the whole remedy.
       const remedy = result.dateRangeInverted
         ? '; date_from is after date_to, so swap them or correct one.'
-        : '. Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).';
+        : (collectionRemedy ??
+          '. Try broader search terms, remove filters, or verify the query syntax (Solr field prefixes: title:, creator:, subject:).');
       notices.push(
         result.totalFound > 0
           ? `Page ${result.page} is past the last page of ${result.totalFound.toLocaleString('en-US')} results at ${result.rows} per page; request page ${Math.ceil(result.totalFound / result.rows)} or lower.`
@@ -509,11 +537,14 @@ export const iaSearchItems = tool('ia_search_items', {
       }
       if (item.date) pushLabelledField(lines, 'Date', item.date);
       if (item.publicdate) pushLabelledField(lines, 'Public Date', item.publicdate);
+      if (item.volume) pushLabelledField(lines, 'Volume', item.volume);
+      if (item.language) pushLabelledField(lines, 'Language', item.language);
       if (item.downloads != null) lines.push(`**Views:** ${item.downloads.toLocaleString()}`);
       // As written, not toLocaleString(), which rounds to three decimals.
       if (item.avg_rating != null) lines.push(`**Average Rating:** ${item.avg_rating}`);
       if (item.num_reviews != null) lines.push(`**Reviews:** ${item.num_reviews.toLocaleString()}`);
       if (item.collection) pushLabelledField(lines, 'Collection', item.collection);
+      if (item.access_restricted) lines.push('**Access Restricted:** true');
       // A list of two or more values already ends with the blank line between items.
       if (lines.at(-1) !== '') lines.push('');
     }

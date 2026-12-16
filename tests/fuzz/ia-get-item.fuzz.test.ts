@@ -7,7 +7,10 @@
 import fc from 'fast-check';
 import { expect, it, vi } from 'vitest';
 
-vi.mock('@/services/archive-metadata/archive-metadata-service.js', () => ({
+vi.mock('@/services/archive-metadata/archive-metadata-service.js', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('@/services/archive-metadata/archive-metadata-service.js')
+  >()),
   getArchiveMetadataService: vi.fn(),
 }));
 
@@ -42,7 +45,7 @@ const CAP = 3_000;
 const mockService = {
   getItem: vi.fn(
     async (identifier: string): Promise<ArchiveItem> => ({
-      metadata: { identifier, title: 'Fuzz Fixture' },
+      metadata: { identifier, title: 'Fuzz Fixture', other_fields: [] },
       files: identifier === 'large' ? largeManifest : manifest,
     }),
   ),
@@ -245,7 +248,10 @@ it('keeps each file on its own line whatever its details hold, on both surfaces'
         format: 'VBR MP3',
         ...d,
       }));
-      mockService.getItem.mockResolvedValueOnce({ metadata: { identifier: 'audio' }, files });
+      mockService.getItem.mockResolvedValueOnce({
+        metadata: { identifier: 'audio', other_fields: [] },
+        files,
+      });
 
       const result = await runToolContract(iaGetItem, { identifier: 'audio' });
 
@@ -314,7 +320,7 @@ it('returns any mix of the nine provenance fields as stored and reads each back 
   await fc.assert(
     fc.asyncProperty(provenance, async (fields) => {
       mockService.getItem.mockResolvedValueOnce({
-        metadata: { identifier: 'provenance', title: 'Provenance', ...fields },
+        metadata: { identifier: 'provenance', title: 'Provenance', other_fields: [], ...fields },
         files: [],
       });
 
@@ -400,5 +406,54 @@ it('walks a manifest past the cap by the advertised next offset under any max_fi
       },
     ),
     { numRuns: 40, seed: 20_261_012 },
+  );
+});
+
+it('walks every review page by the advertised review_offset without altering file truncation or rendered file names', async () => {
+  const reviewList = Array.from({ length: 23 }, (_, i) => ({
+    reviewer: `user_${i}`,
+    title: `Review ${i}`,
+    stars: (i % 5) + 1,
+    body: `Body ${i}`,
+  }));
+  await fc.assert(
+    fc.asyncProperty(fc.integer({ min: 1, max: 30 }), async (max_reviews) => {
+      const collected: string[] = [];
+      let offset = 0;
+      for (let pages = 0; pages < 30; pages++) {
+        mockService.getItem.mockResolvedValueOnce({
+          metadata: { identifier: 'reviewed', other_fields: [] },
+          files: manifest.slice(0, 2),
+          reviews: reviewList,
+        });
+        const result = await runToolContract(iaGetItem, {
+          identifier: 'reviewed',
+          max_reviews,
+          review_offset: offset,
+        });
+        expect(result.isError).toBeFalsy();
+        const sc = result.structuredContent as {
+          num_reviews?: number;
+          reviews?: { title?: string }[];
+          truncated?: boolean;
+          shown?: number;
+          cap?: number;
+          totalCount?: number;
+          notice?: string;
+        };
+        expect(sc.num_reviews).toBe(reviewList.length);
+        expect(sc.truncated).toBeUndefined();
+        expect(sc.shown).toBeUndefined();
+        expect(sc.cap).toBeUndefined();
+        expect(sc.totalCount).toBeUndefined();
+        expect(renderedNames(result)).toEqual(['file_000', 'file_001']);
+        collected.push(...(sc.reviews ?? []).map((r) => r.title ?? ''));
+        const next = /review_offset: (\d+)/.exec(sc.notice ?? '')?.[1];
+        if (!next) break;
+        offset = Number(next);
+      }
+      expect(collected).toEqual(reviewList.map((r) => r.title));
+    }),
+    { numRuns: 30, seed: 20_261_216 },
   );
 });

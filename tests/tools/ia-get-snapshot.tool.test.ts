@@ -42,6 +42,7 @@ import { getWaybackService, WaybackService } from '@/services/wayback/wayback-se
 
 const mockService = {
   findClosest: vi.fn(),
+  findLatestAvailable: vi.fn(),
   fetchContent: vi.fn(),
   buildReplayUrl: vi.fn(),
 };
@@ -87,44 +88,40 @@ describe('iaGetSnapshot', () => {
     expect(result.resolved_status).toBe('200');
   });
 
-  it('uses Availability API for imprecise timestamps (fewer than 14 digits)', async () => {
-    mockService.findClosest.mockResolvedValue({
-      snapshotUrl: 'https://web.archive.org/web/20200101120000/https://example.com',
-      timestamp: '20200101120000',
-      status: '200',
-    });
+  it('uses direct replay (no lookup) for imprecise timestamps (fewer than 14 digits) (#111)', async () => {
+    const shortReplay = 'https://web.archive.org/web/20200101/https://example.com';
+    const servedReplay = 'https://web.archive.org/web/20200101120000/https://example.com';
+    mockService.buildReplayUrl.mockReturnValue(shortReplay);
     mockService.fetchContent.mockResolvedValue({
       text: 'Hello world, this is the archived page text.',
-      replayUrl: 'https://web.archive.org/web/20200101120000/https://example.com',
+      replayUrl: servedReplay,
+      timestamp: '20200101120000',
       status: '200',
     });
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
     const input = iaGetSnapshot.input.parse({
       url: 'https://example.com',
-      timestamp: '20200101', // 8 digits — imprecise, uses Availability API
+      timestamp: '20200101',
     });
     const result = await iaGetSnapshot.handler(input, ctx);
 
-    expect(mockService.findClosest).toHaveBeenCalledWith(
-      'https://example.com',
-      '20200101',
-      ctx,
-      CALL_DEADLINE,
-    );
-    expect(mockService.buildReplayUrl).not.toHaveBeenCalled();
+    expect(mockService.findLatestAvailable).not.toHaveBeenCalled();
+    expect(mockService.findClosest).not.toHaveBeenCalled();
+    expect(mockService.buildReplayUrl).toHaveBeenCalledWith('20200101', 'https://example.com');
     expect(result.resolved_timestamp).toBe('20200101120000');
     expect(result.resolved_status).toBe('200');
   });
 
-  it('resolves the trimmed timestamp on the closest-capture path', async () => {
-    const replayUrl = 'https://web.archive.org/web/20200101120000/https://example.com';
-    mockService.findClosest.mockResolvedValue({
-      snapshotUrl: replayUrl,
+  it('sends the trimmed short timestamp directly to buildReplayUrl (#111)', async () => {
+    const replayUrl = 'https://web.archive.org/web/20200101/https://example.com';
+    mockService.buildReplayUrl.mockReturnValue(replayUrl);
+    mockService.fetchContent.mockResolvedValue({
+      text: 'page',
+      replayUrl: 'https://web.archive.org/web/20200101120000/https://example.com',
       timestamp: '20200101120000',
       status: '200',
     });
-    mockService.fetchContent.mockResolvedValue({ text: 'page', replayUrl, status: '200' });
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
     const input = iaGetSnapshot.input.parse({
@@ -133,18 +130,14 @@ describe('iaGetSnapshot', () => {
     });
     await iaGetSnapshot.handler(input, ctx);
 
-    expect(mockService.findClosest).toHaveBeenCalledWith(
-      'https://example.com',
-      '20200101',
-      ctx,
-      CALL_DEADLINE,
-    );
+    expect(mockService.buildReplayUrl).toHaveBeenCalledWith('20200101', 'https://example.com');
+    expect(mockService.findLatestAvailable).not.toHaveBeenCalled();
   });
 
-  it('throws no_snapshot_available when Availability API returns no closest capture', async () => {
+  it('throws no_snapshot_available when Availability API returns no latest capture for blank timestamp', async () => {
     const { notFound } = await import('@cyanheads/mcp-ts-core/errors');
-    mockService.findClosest.mockRejectedValue(
-      notFound('No snapshot available for https://unknown.example near 20200101.', {
+    mockService.findLatestAvailable.mockRejectedValue(
+      notFound('No snapshot available for https://unknown.example.', {
         reason: 'no_snapshot_available',
       }),
     );
@@ -152,7 +145,7 @@ describe('iaGetSnapshot', () => {
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
     const input = iaGetSnapshot.input.parse({
       url: 'https://unknown.example',
-      timestamp: '20200101',
+      timestamp: '',
     });
 
     await expect(iaGetSnapshot.handler(input, ctx)).rejects.toThrow();
@@ -275,18 +268,20 @@ describe('iaGetSnapshot', () => {
 
     const recovery = iaGetSnapshot.errors?.find((e) => e.reason === 'no_snapshot_available')
       ?.recovery as string;
+    const expectedHint = `To read the error page itself, call ia_get_snapshot with url "https://httpstat.us/503", timestamp 20190419141856, and as_archived true. ${recovery}`;
     const message =
       'The capture of https://httpstat.us/503 at 20190419141856 is an archived HTTP 503 error page';
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
         message: expect.stringContaining(message),
-        data: { reason: 'no_snapshot_available', recovery: { hint: recovery } },
+        data: { reason: 'no_snapshot_available', recovery: { hint: expectedHint } },
       },
     });
     const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
     expect(text).toContain(message);
-    expect(text).toContain(`Recovery: ${recovery}`);
+    expect(text).toContain('as_archived true');
+    expect(text).toContain(recovery);
     expect(recovery).toContain('status_filter "200"');
   });
 
@@ -475,10 +470,10 @@ describe('iaGetSnapshot', () => {
         hint: 'The Availability API is rate-limiting requests; wait 120 seconds before retrying.',
       },
     });
-    mockService.findClosest.mockRejectedValue(limited);
+    mockService.findLatestAvailable.mockRejectedValue(limited);
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
-    const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '20200101' });
+    const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '' });
     const err = await Promise.resolve(iaGetSnapshot.handler(input, ctx)).catch((e: unknown) => e);
 
     expect(err).toMatchObject({
@@ -498,12 +493,12 @@ describe('iaGetSnapshot', () => {
       'The Availability API found no capture of example.com near 20200101, and the CDX closest-capture check did not complete: CDX API returned HTTP 503.';
     const hint =
       'List nearby captures with ia_find_snapshots in history mode, passing from and to around the timestamp.';
-    mockService.findClosest.mockRejectedValue(
+    mockService.findLatestAvailable.mockRejectedValue(
       serviceUnavailable(message, { reason: 'cdx_unavailable', recovery: { hint } }),
     );
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
-    const input = iaGetSnapshot.input.parse({ url: 'example.com', timestamp: '20200101' });
+    const input = iaGetSnapshot.input.parse({ url: 'example.com', timestamp: '' });
 
     await expect(iaGetSnapshot.handler(input, ctx)).rejects.toMatchObject({
       message,
@@ -516,10 +511,10 @@ describe('iaGetSnapshot', () => {
     const unavailable = serviceUnavailable('Wayback Availability API returned HTTP 503.', {
       reason: 'availability_unavailable',
     });
-    mockService.findClosest.mockRejectedValue(unavailable);
+    mockService.findLatestAvailable.mockRejectedValue(unavailable);
 
     const ctx = createMockContext({ errors: iaGetSnapshot.errors });
-    const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '20200101' });
+    const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '' });
     const err = await Promise.resolve(iaGetSnapshot.handler(input, ctx)).catch((e: unknown) => e);
 
     expect(err).toMatchObject({
@@ -532,14 +527,14 @@ describe('iaGetSnapshot', () => {
     expect(mockService.fetchContent).not.toHaveBeenCalled();
   });
 
-  it('propagates a closest-resolution miss and a cancellation unchanged', async () => {
+  it('propagates a latest-lookup miss and a cancellation unchanged', async () => {
     const { notFound, requestCancelled } = await import('@cyanheads/mcp-ts-core/errors');
-    const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '20200101' });
+    const input = iaGetSnapshot.input.parse({ url: 'https://example.com', timestamp: '' });
 
-    const miss = notFound('No snapshot available for https://example.com near 20200101.', {
+    const miss = notFound('No snapshot available for https://example.com.', {
       reason: 'no_snapshot_available',
     });
-    mockService.findClosest.mockRejectedValueOnce(miss);
+    mockService.findLatestAvailable.mockRejectedValueOnce(miss);
     await expect(
       iaGetSnapshot.handler(input, createMockContext({ errors: iaGetSnapshot.errors })),
     ).rejects.toBe(miss);
@@ -547,7 +542,7 @@ describe('iaGetSnapshot', () => {
     const cancelled = requestCancelled(
       'fetch GET https://archive.org/wayback/available was aborted.',
     );
-    mockService.findClosest.mockRejectedValueOnce(cancelled);
+    mockService.findLatestAvailable.mockRejectedValueOnce(cancelled);
     await expect(
       iaGetSnapshot.handler(input, createMockContext({ errors: iaGetSnapshot.errors })),
     ).rejects.toBe(cancelled);
@@ -556,14 +551,14 @@ describe('iaGetSnapshot', () => {
   describe('the call deadline (#55)', () => {
     it('starts one deadline and passes that same one to the lookup and the page fetch', async () => {
       const replayUrl = 'https://web.archive.org/web/20200101120000/https://example.com';
-      mockService.findClosest.mockResolvedValue({
+      mockService.findLatestAvailable.mockResolvedValue({
         snapshotUrl: replayUrl,
         timestamp: '20200101120000',
         status: '200',
       });
       mockService.fetchContent.mockResolvedValue({ text: 'page', replayUrl, status: '200' });
 
-      await runToolContract(iaGetSnapshot, { url: 'https://example.com', timestamp: '20200101' });
+      await runToolContract(iaGetSnapshot, { url: 'https://example.com', timestamp: '' });
 
       expect(mockService.fetchContent).toHaveBeenCalledWith(
         replayUrl,
@@ -572,7 +567,7 @@ describe('iaGetSnapshot', () => {
         { page: FIRST_PAGE },
       );
       expect(mockService.fetchContent.mock.calls[0]?.[2]).toBe(
-        mockService.findClosest.mock.calls[0]?.[3],
+        mockService.findLatestAvailable.mock.calls[0]?.[2],
       );
     });
 
@@ -695,10 +690,10 @@ describe('iaGetSnapshot', () => {
       ['empty', ''],
       ['whitespace-only', '  '],
     ])(
-      'resolves the %s timestamp to the latest capture, looking it up with no timestamp',
+      'resolves the %s timestamp to the latest capture, looking it up with findLatestAvailable',
       async (_label, timestamp) => {
         const replayUrl = 'https://web.archive.org/web/20260101000000/https://example.com';
-        mockService.findClosest.mockResolvedValue({
+        mockService.findLatestAvailable.mockResolvedValue({
           snapshotUrl: replayUrl,
           timestamp: '20260101000000',
           status: '200',
@@ -715,9 +710,8 @@ describe('iaGetSnapshot', () => {
         expect(result.content).toContainEqual(
           expect.objectContaining({ text: expect.stringContaining('latest') }),
         );
-        expect(mockService.findClosest).toHaveBeenCalledWith(
+        expect(mockService.findLatestAvailable).toHaveBeenCalledWith(
           'https://example.com',
-          undefined,
           expect.anything(),
           CALL_DEADLINE,
         );
@@ -737,11 +731,11 @@ describe('iaGetSnapshot', () => {
           expect(omitted.content).toContainEqual(
             expect.objectContaining({ text: expect.stringContaining('invalid_timestamp') }),
           );
-          expect(mockService.findClosest).not.toHaveBeenCalled();
+          expect(mockService.findLatestAvailable).not.toHaveBeenCalled();
           expect(mockService.fetchContent).not.toHaveBeenCalled();
 
           const replayUrl = 'https://web.archive.org/web/20260101000000/https://example.com';
-          mockService.findClosest.mockResolvedValue({
+          mockService.findLatestAvailable.mockResolvedValue({
             snapshotUrl: replayUrl,
             timestamp: '20260101000000',
             status: '200',
@@ -756,7 +750,7 @@ describe('iaGetSnapshot', () => {
     it('names the resolved latest capture, never an undefined timestamp, when its page fetch fails', async () => {
       const { notFound, serviceUnavailable } = await import('@cyanheads/mcp-ts-core/errors');
       const replayUrl = 'https://web.archive.org/web/20260101000000/https://example.com';
-      mockService.findClosest.mockResolvedValue({
+      mockService.findLatestAvailable.mockResolvedValue({
         snapshotUrl: replayUrl,
         timestamp: '20260101000000',
         status: '200',
@@ -828,26 +822,24 @@ describe('iaGetSnapshot', () => {
       },
     );
 
-    it('resolves a capture URL’s shorter timestamp through the closest lookup on the original', async () => {
+    it('reads a capture URL’s shorter timestamp directly through buildReplayUrl on the original (#111)', async () => {
+      const shortReplay = `https://web.archive.org/web/2024/${ORIGINAL}`;
       const replayUrl = `https://web.archive.org/web/20250101010646/${ORIGINAL}`;
-      mockService.findClosest.mockResolvedValue({
-        snapshotUrl: replayUrl,
+      mockService.buildReplayUrl.mockReturnValue(shortReplay);
+      mockService.fetchContent.mockResolvedValue({
+        text: 'UCD',
+        replayUrl,
         timestamp: '20250101010646',
         status: '200',
       });
-      mockService.fetchContent.mockResolvedValue({ text: 'UCD', replayUrl, status: '200' });
 
       await runToolContract(iaGetSnapshot, {
-        url: `https://web.archive.org/web/2024/${ORIGINAL}`,
+        url: shortReplay,
         timestamp: '',
       });
 
-      expect(mockService.findClosest).toHaveBeenCalledWith(
-        ORIGINAL,
-        '2024',
-        expect.anything(),
-        CALL_DEADLINE,
-      );
+      expect(mockService.buildReplayUrl).toHaveBeenCalledWith('2024', ORIGINAL);
+      expect(mockService.findLatestAvailable).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -1103,7 +1095,7 @@ describe('iaGetSnapshot', () => {
 
     it('looks up a url with a * inside it unchanged when the timestamp is blank', async () => {
       const replayUrl = 'https://web.archive.org/web/20200101000000/https://example.com/*/page';
-      mockService.findClosest.mockResolvedValue({
+      mockService.findLatestAvailable.mockResolvedValue({
         snapshotUrl: replayUrl,
         timestamp: '20200101000000',
         status: '200',
@@ -1116,9 +1108,8 @@ describe('iaGetSnapshot', () => {
       });
 
       expect(result.isError).toBeFalsy();
-      expect(mockService.findClosest).toHaveBeenCalledWith(
+      expect(mockService.findLatestAvailable).toHaveBeenCalledWith(
         'https://example.com/*/page',
-        undefined,
         expect.anything(),
         CALL_DEADLINE,
       );
@@ -1126,25 +1117,23 @@ describe('iaGetSnapshot', () => {
   });
 
   describe('Wayback URLs that name no single capture', () => {
-    it('looks up a timegate URL itself, unchanged', async () => {
+    it('passes a timegate URL itself unchanged to buildReplayUrl (#111)', async () => {
       const url = 'https://web.archive.org/web/https://digital.ucd.ie/';
+      const shortReplay = `https://web.archive.org/web/20200101/${url}`;
       const replayUrl = `https://web.archive.org/web/20200101000000/${url}`;
-      mockService.findClosest.mockResolvedValue({
-        snapshotUrl: replayUrl,
+      mockService.buildReplayUrl.mockReturnValue(shortReplay);
+      mockService.fetchContent.mockResolvedValue({
+        text: 'page',
+        replayUrl,
         timestamp: '20200101000000',
         status: '200',
       });
-      mockService.fetchContent.mockResolvedValue({ text: 'page', replayUrl, status: '200' });
 
       const result = await runToolContract(iaGetSnapshot, { url, timestamp: '20200101' });
 
       expect(result.isError).toBeFalsy();
-      expect(mockService.findClosest).toHaveBeenCalledWith(
-        url,
-        '20200101',
-        expect.anything(),
-        CALL_DEADLINE,
-      );
+      expect(mockService.buildReplayUrl).toHaveBeenCalledWith('20200101', url);
+      expect(mockService.findLatestAvailable).not.toHaveBeenCalled();
     });
   });
 
@@ -1164,29 +1153,27 @@ describe('iaGetSnapshot', () => {
         '20200615123456',
         'https://example.com',
       );
-      expect(mockService.findClosest).not.toHaveBeenCalled();
+      expect(mockService.findLatestAvailable).not.toHaveBeenCalled();
     });
 
-    it('resolves an ISO date through the closest lookup as its digits', async () => {
+    it('passes an ISO date as its digits straight to buildReplayUrl (#111)', async () => {
+      const shortReplay = 'https://web.archive.org/web/20200615/https://www.nasa.gov/';
       const replayUrl = 'https://web.archive.org/web/20200615000524/https://www.nasa.gov/';
-      mockService.findClosest.mockResolvedValue({
-        snapshotUrl: replayUrl,
+      mockService.buildReplayUrl.mockReturnValue(shortReplay);
+      mockService.fetchContent.mockResolvedValue({
+        text: 'page',
+        replayUrl,
         timestamp: '20200615000524',
         status: '200',
       });
-      mockService.fetchContent.mockResolvedValue({ text: 'page', replayUrl, status: '200' });
 
       await runToolContract(iaGetSnapshot, {
         url: 'https://www.nasa.gov/',
         timestamp: '2020-06-15',
       });
 
-      expect(mockService.findClosest).toHaveBeenCalledWith(
-        'https://www.nasa.gov/',
-        '20200615',
-        expect.anything(),
-        CALL_DEADLINE,
-      );
+      expect(mockService.buildReplayUrl).toHaveBeenCalledWith('20200615', 'https://www.nasa.gov/');
+      expect(mockService.findLatestAvailable).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -1769,16 +1756,22 @@ describe('iaGetSnapshot', () => {
 
         const result = await read();
 
+        const end = data.deadEnd as { kind: string; captureTimestamp?: string; replayUrl?: string };
+        const expectedHint =
+          end.kind === 'archived_error' && end.captureTimestamp
+            ? `To read the error page itself, call ia_get_snapshot with url "http://redirected.example.org/", timestamp ${end.captureTimestamp}, and as_archived true. ${recovery()}`
+            : recovery();
         expect(result.structuredContent).toMatchObject({
           error: {
             code: JsonRpcErrorCode.NotFound,
             message,
-            data: { reason: 'no_snapshot_available', recovery: { hint: recovery() } },
+            data: { reason: 'no_snapshot_available', recovery: { hint: expectedHint } },
           },
         });
         const text = textOf(result);
         expect(text).toContain(message);
-        expect(text).toContain(`Recovery: ${recovery()}`);
+        expect(text).toContain(recovery());
+        if (end.kind === 'archived_error') expect(text).toContain('as_archived true');
       },
     );
   });
@@ -2128,7 +2121,7 @@ describe('iaGetSnapshot', () => {
 
     /** The notice of a miss from `from` in the capture of `url` at `timestamp`. */
     const miss = (from: number, url = PAGE_URL, timestamp = TIMESTAMP) =>
-      `No match for find in the capture of \`${url}\` at ${timestamp} (resolved_timestamp) from char_offset ${from} to the end of its text.`;
+      `No match for find in the capture of \`${url}\` at ${timestamp} (resolved_timestamp) from char_offset ${from} to the end of its text. Straight and curly quotes and dash variants match each other; other punctuation must match exactly.`;
 
     it('starts the page at the first match, reading it as the call at that offset without find does, with match_offset, on both surfaces', async () => {
       serve();
@@ -2729,7 +2722,7 @@ describe('iaGetSnapshot', () => {
 
       const { page, content } = await read({ as_archived: true, find: 'not there' });
 
-      const notice = `No match for find in the capture of \`${PAGE_URL}\` at ${TIMESTAMP} (resolved_timestamp), read with as_archived true, from char_offset 0 to the end of its text.`;
+      const notice = `No match for find in the capture of \`${PAGE_URL}\` at ${TIMESTAMP} (resolved_timestamp), read with as_archived true, from char_offset 0 to the end of its text. Straight and curly quotes and dash variants match each other; other punctuation must match exactly.`;
       expect(page).toMatchObject({ text: '', has_more: false, notice });
       expect(content).toContain(`> ${notice}`);
     });
@@ -2754,7 +2747,7 @@ describe('iaGetSnapshot', () => {
         `More text follows: call ia_get_snapshot again with url \`${PAGE_URL}\`, timestamp ${TIMESTAMP} (resolved_timestamp), and char_offset 10 for the next page.`,
       );
       expect(missed.page.notice).toBe(
-        `No match for find in the capture of \`${PAGE_URL}\` at ${TIMESTAMP} (resolved_timestamp) from char_offset 0 to the end of its text.`,
+        `No match for find in the capture of \`${PAGE_URL}\` at ${TIMESTAMP} (resolved_timestamp) from char_offset 0 to the end of its text. Straight and curly quotes and dash variants match each other; other punctuation must match exactly.`,
       );
       expect(next.page).not.toHaveProperty('redirect_target');
     });
@@ -2892,5 +2885,38 @@ describe('iaGetSnapshot', () => {
       },
       0,
     );
+  });
+
+  describe('as_archived error-page notice gating (#123)', () => {
+    const REPLAY = 'https://web.archive.org/web/20250126161946id_/https://example.com/';
+
+    it.each([
+      ['400', true],
+      ['403', true],
+      ['500', true],
+      ['599', true],
+      ['200', false],
+      ['301', false],
+      ['302', false],
+    ])('status %s with as_archived true -> error-page notice=%s', async (status, hasNotice) => {
+      mockService.buildReplayUrl.mockReturnValue(REPLAY.replace('id_/', '/'));
+      mockService.fetchContent.mockResolvedValue({
+        text: status.startsWith('3') ? '' : 'body',
+        replayUrl: REPLAY,
+        timestamp: '20250126161946',
+        status,
+        ...(status.startsWith('3') && { redirectTarget: 'https://example.com/next' }),
+      });
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: 'https://example.com/',
+        timestamp: '20250126161946',
+        as_archived: true,
+      });
+
+      const sc = result.structuredContent as { notice?: string };
+      if (hasNotice) expect(sc.notice).toContain(`HTTP ${status} error page`);
+      else expect(sc.notice).toBeUndefined();
+    });
   });
 });

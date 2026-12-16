@@ -28,7 +28,7 @@
 
 import type { StatementSync } from 'node:sqlite';
 import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-import { NAMED_CHARACTER_REFERENCES } from './html-entities.js';
+import { LEGACY_NAMED_CHARACTER_REFERENCES, NAMED_CHARACTER_REFERENCES } from './html-entities.js';
 import type { ScanStorage } from './scan-storage.js';
 
 /** Elements whose body is raw text: nothing inside is markup until their end tag. */
@@ -554,7 +554,7 @@ class MarkupStream {
       const end = prefix + (digits?.[0].length ?? 0);
       const ref = run.slice(0, end);
       if (partial && end === run.length && this.defer(ref)) return;
-      if (run[end] !== ';' || decodeReferences(`${ref};`) === `${ref};`) {
+      if (decodeReferences(`${ref};`) === `${ref};`) {
         this.text(run.slice(0, prefix));
         for (let i = 0; i < this.zeros; i += 65536)
           this.text('0'.repeat(Math.min(65536, this.zeros - i)));
@@ -663,9 +663,50 @@ class MarkupStream {
   }
 }
 
+/** Numeric value of an ASCII hexadecimal digit, or `-1` for any other code unit. */
+function hexDigit(code: number): number {
+  if (code >= 0x30 && code <= 0x39) return code - 0x30;
+  if (code >= 0x41 && code <= 0x46) return code - 0x37;
+  if (code >= 0x61 && code <= 0x66) return code - 0x57;
+  return -1;
+}
+
+/** Whether `code` is an ASCII letter or digit. */
+const isAsciiAlnum = (code: number): boolean =>
+  isAsciiLetter(code) || (code >= 0x30 && code <= 0x39);
+
+/** Key-length bounds of a non-empty `ReadonlyMap`. */
+function keyLengthBounds(map: ReadonlyMap<string, string>): { min: number; max: number } {
+  let min = Number.POSITIVE_INFINITY;
+  let max = 0;
+  for (const key of map.keys()) {
+    if (key.length < min) min = key.length;
+    if (key.length > max) max = key.length;
+  }
+  return { min, max };
+}
+
+const LONGEST_NAMED_REFERENCE = keyLengthBounds(NAMED_CHARACTER_REFERENCES).max;
+const { min: SHORTEST_LEGACY_REFERENCE, max: LONGEST_LEGACY_REFERENCE } = keyLengthBounds(
+  LEGACY_NAMED_CHARACTER_REFERENCES,
+);
+
 /**
- * The text a reference stands for, or the reference itself when it names nothing: an
- * unknown name, U+0000, a surrogate, or a code point beyond U+10FFFF.
+ * The character `codePoint` stands for, with Windows-1252 remapping for 0x80–0x9F, or
+ * `undefined` when it is U+0000, a surrogate, or above U+10FFFF.
+ */
+function decodeCodePoint(codePoint: number): string | undefined {
+  if (codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
+    return undefined;
+  }
+  const remapped =
+    codePoint >= 0x80 && codePoint <= 0x9f ? WINDOWS_1252_C1[codePoint - 0x80] : undefined;
+  return String.fromCodePoint(remapped ?? codePoint);
+}
+
+/**
+ * The text a `;`-terminated reference stands for, or the reference itself when it names
+ * nothing: an unknown name, U+0000, a surrogate, or a code point beyond U+10FFFF.
  */
 function decodeReference(
   reference: string,
@@ -676,16 +717,93 @@ function decodeReference(
   if (name !== undefined) return NAMED_CHARACTER_REFERENCES.get(name) ?? reference;
   const codePoint =
     decimal !== undefined ? Number.parseInt(decimal, 10) : Number.parseInt(hex ?? '', 16);
-  if (codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)) {
-    return reference;
-  }
-  const remapped =
-    codePoint >= 0x80 && codePoint <= 0x9f ? WINDOWS_1252_C1[codePoint - 0x80] : undefined;
-  return String.fromCodePoint(remapped ?? codePoint);
+  return decodeCodePoint(codePoint) ?? reference;
 }
 
-/** `text` with each character reference in it decoded once. */
+/** `text` with each `;`-terminated character reference in it decoded once (attributes and descriptions). */
 const decodeReferences = (text: string): string => text.replace(REFERENCE, decodeReference);
+
+/**
+ * `text` with each HTML page-text character reference decoded once in a single linear pass:
+ * `;`-terminated names from `NAMED_CHARACTER_REFERENCES`, the 106 legacy names from
+ * `LEGACY_NAMED_CHARACTER_REFERENCES` without a `;` (longest match wins, so `&notin;` reads
+ * `∉`, `&notit;` reads `¬it;`, `&noti;` reads `¬i;`, and `&notin` reads `¬in`), and valid
+ * decimal or hexadecimal numeric references with or without a `;` (keeping U+0000, surrogates,
+ * code points past U+10FFFF, overflow, and empty `&#`/`&#x` verbatim). Uses index arithmetic
+ * rather than a regex so runtime stays strictly linear across engines.
+ */
+function decodePageReferences(text: string): string {
+  let amp = text.indexOf('&');
+  if (amp < 0) return text;
+  let out = '';
+  let cursor = 0;
+  const len = text.length;
+  while (amp >= 0) {
+    const next = text.charCodeAt(amp + 1);
+    if (next === 0x23) {
+      let pos = amp + 2;
+      const after = text.charCodeAt(pos);
+      const isHex = after === 0x78 || after === 0x58;
+      if (isHex) pos++;
+      const digitStart = pos;
+      const base = isHex ? 16 : 10;
+      let codePoint = 0;
+      while (pos < len) {
+        const code = text.charCodeAt(pos);
+        const digit = isHex ? hexDigit(code) : code >= 0x30 && code <= 0x39 ? code - 0x30 : -1;
+        if (digit < 0) break;
+        if (codePoint <= 0x10ffff) codePoint = codePoint * base + digit;
+        pos++;
+      }
+      if (pos > digitStart) {
+        const end = text.charCodeAt(pos) === 0x3b ? pos + 1 : pos;
+        const decoded = decodeCodePoint(codePoint);
+        if (decoded !== undefined) {
+          out += `${text.slice(cursor, amp)}${decoded}`;
+          cursor = end;
+        }
+        amp = text.indexOf('&', end);
+      } else {
+        amp = text.indexOf('&', pos);
+      }
+      continue;
+    }
+    if (isAsciiLetter(next)) {
+      const nameStart = amp + 1;
+      let pos = nameStart + 1;
+      const limit = Math.min(len, nameStart + LONGEST_NAMED_REFERENCE + 1);
+      while (pos < limit && isAsciiAlnum(text.charCodeAt(pos))) pos++;
+      const nameLen = pos - nameStart;
+      if (nameLen <= LONGEST_NAMED_REFERENCE && text.charCodeAt(pos) === 0x3b) {
+        const exact = NAMED_CHARACTER_REFERENCES.get(text.slice(nameStart, pos));
+        if (exact !== undefined) {
+          out += `${text.slice(cursor, amp)}${exact}`;
+          cursor = pos + 1;
+          amp = text.indexOf('&', pos + 1);
+          continue;
+        }
+      }
+      for (
+        let prefixLen = Math.min(nameLen, LONGEST_LEGACY_REFERENCE);
+        prefixLen >= SHORTEST_LEGACY_REFERENCE;
+        prefixLen--
+      ) {
+        const legacy = LEGACY_NAMED_CHARACTER_REFERENCES.get(
+          text.slice(nameStart, nameStart + prefixLen),
+        );
+        if (legacy !== undefined) {
+          out += `${text.slice(cursor, amp)}${legacy}`;
+          cursor = nameStart + prefixLen;
+          break;
+        }
+      }
+      amp = text.indexOf('&', pos);
+      continue;
+    }
+    amp = text.indexOf('&', amp + 1);
+  }
+  return cursor === 0 ? text : `${out}${text.slice(cursor)}`;
+}
 
 /** `text` with each whitespace run made one space, trimmed. */
 const collapseSpace = (text: string): string => text.replace(/\s+/g, ' ').trim();
@@ -742,7 +860,7 @@ class PageLines {
 
   text(run: string): void {
     if (run === '') return;
-    const text = decodeReferences(run);
+    const text = decodePageReferences(run);
     if (this.preDepth > 0) {
       this.preText(this.afterCR && text.startsWith('\n') ? text.slice(1) : text);
       this.afterCR = text.endsWith('\r');
@@ -1304,7 +1422,9 @@ export class HtmlPage {
 
 /**
  * Readable plain text of an HTML page, as lines: markup removed by one scan, and each
- * character reference decoded once within its text run. The start or end tag of a block
+ * character reference decoded once within its text run (including valid numeric references and
+ * the 106 WHATWG legacy named references without a trailing `;`; attribute values and
+ * `descriptionToText` remain strictly `;`-terminated). The start or end tag of a block
  * element starts a new line and a `<br>` breaks one; outside `<pre>`, blank lines collapse
  * to one. Each `<td>` or `<th>` after its row's first starts with a tab, empty cells
  * included. Inside `<pre>`, text keeps its spacing and line breaks (as line feeds), except

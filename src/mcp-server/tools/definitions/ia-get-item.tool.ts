@@ -9,7 +9,11 @@ import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils
 import { pageSizeInput } from '@/config/server-config.js';
 import { pushItemHeading, pushLabelledField } from '@/mcp-server/tools/labelled-field.js';
 import { pageSize } from '@/mcp-server/tools/page-size.js';
-import { getArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
+import {
+  classifyMetadataFields,
+  getArchiveMetadataService,
+  normalizeMetadataFields,
+} from '@/services/archive-metadata/archive-metadata-service.js';
 import { requireItemReference } from '@/services/archive-metadata/item-reference.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
 
@@ -31,7 +35,7 @@ const urlLink = (url: string): string => {
 export const iaGetItem = tool('ia_get_item', {
   title: 'Get Internet Archive Item',
   description:
-    'Retrieve metadata and the file manifest for an Internet Archive item by identifier. Returns title, creator, description (as plain text), the publication date, when the item was made public and when it was added to the Archive, subjects, collections, license, language, publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier, Open Library edition and work IDs, volume, the running time of an audio or video item, the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted, the last item update in UTC, the file count, and a page of files, each with its format, size, file role (source), parent filename (original) when recorded, and direct download URL, and for an audio or video file the track title, track number, and duration it is catalogued with; a file marked private cannot be downloaded. Pages hold up to max_files files (default 50, at most 3,000 per call) starting at file_offset; set format to keep a single file type (e.g. "DjVuTXT", "Text PDF", "VBR MP3"). The primary tool to act on a search result from ia_search_items. Use ia_get_text to retrieve the readable text of a text item.',
+    'Retrieve metadata and the file manifest for an Internet Archive item by identifier. Returns title, creator, description (as plain text), the publication date, when the item was made public and when it was added to the Archive, subjects, collections, license, rights, possible_copyright_status, language, publisher, contributor (such as the library holding a scanned book), ISBN, OCLC and LCCN numbers, ARK identifier, Open Library edition and work IDs, volume, the running time of an audio or video item, the page-image count of a text item, coverage (a place or period), source and notes (free text, as stored), the venue, lineage, taper, and transferer of a recording, whether the item is access-restricted, the last item update in UTC, other_fields (sorted names of additional readable metadata keys not mapped directly, fetchable via metadata_fields into other_metadata), num_reviews when readable user reviews exist, the file count, and a page of files, each with its format, size, file role (source), parent filename (original) when recorded, and direct download URL, and for an audio or video file the track title, track number, and duration it is catalogued with; a file marked private cannot be downloaded. Pages hold up to max_files files (default 50, at most 3,000 per call) starting at file_offset; set format to keep a single file type (e.g. "DjVuTXT", "Text PDF", "VBR MP3"). Set metadata_fields to retrieve specific unmapped keys from other_fields, and set max_reviews (default 0, uncapped) with review_offset to retrieve user reviews. The primary tool to act on a search result from ia_search_items. Use ia_get_text to retrieve the readable text of a text item.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -40,7 +44,7 @@ export const iaGetItem = tool('ia_get_item', {
       .trim()
       .min(1, 'Must not be blank — provide an item identifier from ia_search_items.')
       .describe(
-        'Internet Archive item identifier, e.g. "prideprejudice00aust" (Pride and Prejudice), from ia_search_items results; or an archive.org item URL, such as https://archive.org/details/prideprejudice00aust or its download, stream, metadata, or embed form, read as the identifier it names.',
+        'Internet Archive item identifier, e.g. "prideprejudice00aust" (Pride and Prejudice), from ia_search_items results; or an archive.org item URL, such as https://archive.org/details/prideprejudice00aust or its download, stream, metadata, or embed form, read as the identifier it names. Identifiers are case-sensitive; when an item is not found and not dark, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (returning the stored identifier with a notice), or lists candidates in the error recovery hint when several match.',
       ),
     format: z
       .string()
@@ -60,6 +64,28 @@ export const iaGetItem = tool('ia_get_item', {
       .default(0)
       .describe(
         'Zero-based position in the (format-filtered) file list to start from (default 0). To read the next page, add the number of files returned to the previous file_offset, or pass the file_offset the notice names.',
+      ),
+    metadata_fields: z
+      .array(z.string().describe('Exact unmapped metadata key name from other_fields.'))
+      .optional()
+      .describe(
+        'Additional metadata key names to return in other_metadata (typically chosen from other_fields). Entries are trimmed, blanks dropped, deduplicated preserving first-seen order, and matched with exact case. Regular fields and absent names are omitted from other_metadata and reported in notice.',
+      ),
+    max_reviews: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        'Maximum number of user reviews to return (default 0, omitting reviews because popular items can hold hundreds of kilobytes of review text). Uncapped per call. Follow review_offset when more reviews remain.',
+      ),
+    review_offset: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        'Zero-based position in the item’s review list to start from (default 0). Ignored with a notice when max_reviews is 0. Pass the review_offset the notice names to read the next page.',
       ),
   }),
 
@@ -160,6 +186,17 @@ export const iaGetItem = tool('ia_get_item', {
       ])
       .optional()
       .describe('Rights statement when provided; a few records carry a list, relayed as received.'),
+    possible_copyright_status: z
+      .union([
+        z.string().describe('Single possible copyright status statement.'),
+        z
+          .array(z.string().describe('Possible copyright status statement.'))
+          .describe('Multiple possible copyright status statements.'),
+      ])
+      .optional()
+      .describe(
+        'Possible copyright status from the Archive’s possible-copyright-status field when provided (e.g. "NOT_IN_COPYRIGHT"); a list is relayed as received.',
+      ),
     language: z
       .union([
         z.string().describe('Single language.'),
@@ -332,6 +369,23 @@ export const iaGetItem = tool('ia_get_item', {
       .describe(
         'Present when the item is in an access-restricted collection, such as a lending library. Whether a download is refused is per file: see each file’s private.',
       ),
+    other_fields: z
+      .array(z.string().describe('Unmapped metadata key name.'))
+      .describe(
+        'Own keys in the Archive metadata record outside the mapped regular fields (excluding __proto__) whose value is a non-empty string or list of strings, sorted ascending by UTF-16 code unit. Always returned ([] when none). Pass names in metadata_fields to fetch their values in other_metadata.',
+      ),
+    other_metadata: z
+      .record(
+        z.string(),
+        z.union([
+          z.string().describe('Single metadata value.'),
+          z.array(z.string().describe('Metadata value.')).describe('Multiple metadata values.'),
+        ]),
+      )
+      .optional()
+      .describe(
+        'Values of the unmapped keys requested via metadata_fields, keyed by exact stored name and relayed as stored (any HTML and line breaks included). Omitted when metadata_fields is omitted, empty, or matches nothing.',
+      ),
     file_count: z
       .number()
       .describe(
@@ -388,6 +442,44 @@ export const iaGetItem = tool('ia_get_item', {
       .describe(
         'This page of the manifest in upstream order — up to max_files files (at most 3,000) from file_offset, after the format filter.',
       ),
+    num_reviews: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe(
+        'Total number of readable user reviews on the item, including unrated reviews (stars omitted). Present whenever at least one readable review exists (even when max_reviews is 0); omitted when 0.',
+      ),
+    reviews: z
+      .array(
+        z
+          .object({
+            reviewer: z.string().optional().describe('Reviewer name when provided.'),
+            title: z.string().optional().describe('Review title when provided.'),
+            stars: z
+              .number()
+              .int()
+              .min(1)
+              .max(5)
+              .optional()
+              .describe(
+                'Star rating from 1 to 5. Omitted when unrated (upstream "0"), absent, or outside 1–5.',
+              ),
+            date: z
+              .string()
+              .optional()
+              .describe('Review date as stored in reviewdate (createdate omitted).'),
+            body: z
+              .string()
+              .optional()
+              .describe('Full review text relayed as stored, any HTML and line breaks included.'),
+          })
+          .describe('A single user review.'),
+      )
+      .optional()
+      .describe(
+        'Requested page of user reviews in upstream order — up to max_reviews starting at review_offset. Omitted when max_reviews is 0.',
+      ),
   }),
 
   enrichment: {
@@ -405,7 +497,7 @@ export const iaGetItem = tool('ia_get_item', {
       .string()
       .optional()
       .describe(
-        'Declared and readable counts for a partial manifest, cap and paging guidance, or available formats when the filter matched nothing.',
+        'An identifier matched under a different letter case (naming both spellings), declared and readable counts for a partial manifest or skipped review entries, cap and paging guidance for files and reviews, available formats when the filter matched nothing, and any regular or absent names requested in metadata_fields.',
       ),
   },
 
@@ -446,7 +538,13 @@ export const iaGetItem = tool('ia_get_item', {
     const deadline = startCallDeadline(ctx.signal);
     const svc = getArchiveMetadataService();
     const { identifier } = requireItemReference(input.identifier, ctx);
-    const item = await svc.getItem(identifier, ctx, deadline);
+    const requestedFields = input.metadata_fields
+      ? normalizeMetadataFields(input.metadata_fields)
+      : [];
+    const item =
+      requestedFields.length > 0
+        ? await svc.getItem(identifier, ctx, deadline, requestedFields)
+        : await svc.getItem(identifier, ctx, deadline);
 
     const format = input.format?.trim();
     const matched = format
@@ -457,7 +555,13 @@ export const iaGetItem = tool('ia_get_item', {
     const nextOffset = input.file_offset + page.length;
 
     /** Notice segments from every source, flushed once — `notice` is last-wins. */
-    const notices = notice ? [notice] : [];
+    const notices: string[] = [];
+    if (item.metadata.identifier !== identifier) {
+      notices.push(
+        `No item is named "${identifier}"; identifiers are case-sensitive, so this returned "${item.metadata.identifier}".`,
+      );
+    }
+    if (notice) notices.push(notice);
     if (item.declaredFileCount !== undefined) {
       notices.push(
         `The manifest is incomplete. Only ${item.files.length} of ${item.declaredFileCount} declared files have readable entries. Filtering and paging cover those entries only.`,
@@ -483,6 +587,59 @@ export const iaGetItem = tool('ia_get_item', {
       notices.push(
         `Showing files ${input.file_offset + 1}–${nextOffset} of ${matched.length}${format ? ' matching' : ''}. Pass file_offset: ${nextOffset} for the next page${format ? '.' : ', or set format to keep one file type.'}`,
       );
+    }
+    if (requestedFields.length > 0) {
+      const { regular, absent } = classifyMetadataFields(
+        requestedFields,
+        item.metadata.other_fields,
+      );
+      if (regular.length > 0) {
+        const list = regular
+          .map((entry) =>
+            entry.output ? `${entry.requested} (as ${entry.output})` : entry.requested,
+          )
+          .join(', ');
+        notices.push(
+          `Regular ${regular.length === 1 ? 'field' : 'fields'} omitted from other_metadata (already returned directly): ${list}.`,
+        );
+      }
+      if (absent.length > 0) {
+        notices.push(
+          `Absent metadata ${absent.length === 1 ? 'field' : 'fields'} (not present with that exact name as a string or list): ${absent.join(', ')}.`,
+        );
+      }
+    }
+    const reviews = item.reviews ?? [];
+    if (item.declaredReviewCount !== undefined) {
+      notices.push(
+        `The review list contains unreadable entries. Only ${reviews.length} of ${item.declaredReviewCount} review entries are readable objects; non-object entries were skipped.`,
+      );
+    }
+    let reviewPage: typeof reviews | undefined;
+    if (input.max_reviews === 0) {
+      if (input.review_offset > 0) {
+        notices.push(
+          `review_offset ${input.review_offset} is ignored when max_reviews is 0; set max_reviews above 0 to return reviews.`,
+        );
+      }
+    } else if (reviews.length === 0) {
+      reviewPage = [];
+      notices.push('This item has no reviews.');
+    } else if (input.review_offset >= reviews.length) {
+      reviewPage = [];
+      notices.push(
+        `review_offset ${input.review_offset} is past the last of ${reviews.length} ${reviews.length === 1 ? 'review' : 'reviews'}; the last valid review_offset is ${reviews.length - 1}.`,
+      );
+    } else {
+      reviewPage = reviews.slice(input.review_offset, input.review_offset + input.max_reviews);
+      const nextReviewOffset = input.review_offset + reviewPage.length;
+      if (nextReviewOffset < reviews.length) {
+        notices.push(
+          `Showing reviews ${input.review_offset + 1}–${nextReviewOffset} of ${reviews.length}. Pass review_offset: ${nextReviewOffset} for the next page.`,
+        );
+      }
+    }
+    if (nextOffset < matched.length) {
       ctx.enrich.truncated({
         shown: page.length,
         cap: maxFiles,
@@ -493,18 +650,26 @@ export const iaGetItem = tool('ia_get_item', {
     }
 
     ctx.log.info('Item retrieved', {
-      identifier,
+      identifier: item.metadata.identifier,
       fileCount: item.files.length,
       matched: matched.length,
       returned: page.length,
     });
 
+    const otherMetadata =
+      item.otherMetadata && Object.keys(item.otherMetadata).length > 0
+        ? item.otherMetadata
+        : undefined;
+
     // The service maps exactly the metadata and file fields the output declares, each omitted
     // when absent; only the download URL is renamed.
     return {
       ...item.metadata,
+      ...(otherMetadata && { other_metadata: otherMetadata }),
       file_count: item.declaredFileCount ?? item.files.length,
       files: page.map(({ downloadUrl, ...file }) => ({ ...file, download_url: downloadUrl })),
+      ...(reviews.length > 0 && { num_reviews: reviews.length }),
+      ...(reviewPage !== undefined && { reviews: reviewPage }),
     };
   },
 
@@ -545,6 +710,9 @@ export const iaGetItem = tool('ia_get_item', {
     if (result.image_count !== undefined) lines.push(`**Page Images:** ${result.image_count}`);
     if (result.licenseurl) pushLabelledField(lines, 'License', result.licenseurl, '', urlLink);
     if (result.rights) pushLabelledField(lines, 'Rights', result.rights);
+    if (result.possible_copyright_status) {
+      pushLabelledField(lines, 'Possible Copyright Status', result.possible_copyright_status);
+    }
     if (result.access_restricted) lines.push('**Access Restricted:** true');
     /**
      * Description and notes, each its own block. A list of two or more values already ends with
@@ -557,6 +725,19 @@ export const iaGetItem = tool('ia_get_item', {
     if (result.notes) {
       if (lines.at(-1) !== '') lines.push('');
       pushLabelledField(lines, 'Notes', result.notes);
+    }
+    if (result.other_fields.length > 0) {
+      if (lines.at(-1) !== '') lines.push('');
+      pushLabelledField(lines, 'Other Fields', result.other_fields);
+    }
+    if (result.other_metadata) {
+      const entries = Object.entries(result.other_metadata);
+      if (entries.length > 0) {
+        if (lines.at(-1) !== '') lines.push('');
+        for (const [key, value] of entries) {
+          pushLabelledField(lines, escapeMarkdownInline(key), value);
+        }
+      }
     }
     if (lines.at(-1) !== '') lines.push('');
     const count =
@@ -589,6 +770,36 @@ export const iaGetItem = tool('ia_get_item', {
         const value = f[key];
         if (value) lines.push(`  - **${label}:** ${escapeMarkdownInline(value)}`);
       }
+    }
+    if (result.reviews !== undefined) {
+      if (lines.at(-1) !== '') lines.push('');
+      const total = result.num_reviews ?? result.reviews.length;
+      const reviewCount =
+        result.reviews.length === total
+          ? `${total}`
+          : `showing ${result.reviews.length} of ${total}`;
+      lines.push(`**Reviews (${reviewCount}):**`);
+      for (const review of result.reviews) {
+        lines.push('');
+        const parts: string[] = [];
+        if (review.title !== undefined) {
+          parts.push(`**Title:** ${escapeMarkdownInline(review.title)}`);
+        }
+        if (review.reviewer !== undefined) {
+          parts.push(`**Reviewer:** ${escapeMarkdownInline(review.reviewer)}`);
+        }
+        if (review.stars !== undefined) parts.push(`**Stars:** ${review.stars}/5`);
+        if (review.date !== undefined) {
+          parts.push(`**Date:** ${escapeMarkdownInline(review.date)}`);
+        }
+        if (review.body !== undefined) {
+          parts.push(`**Body:** ${escapeMarkdownInline(review.body)}`);
+        }
+        lines.push(...(parts.length > 0 ? parts : ['(empty review)']));
+      }
+    } else if (result.num_reviews !== undefined) {
+      if (lines.at(-1) !== '') lines.push('');
+      lines.push(`**Reviews:** ${result.num_reviews}`);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

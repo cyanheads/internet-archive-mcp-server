@@ -46,6 +46,7 @@ const contentText = (result: Awaited<ReturnType<typeof runToolContract>>): strin
 describe('iaGetText', () => {
   it('returns the text slice and has_more=false for a short document', async () => {
     mockService.getTextContent.mockResolvedValue({
+      identifier: 'pg1342',
       text: 'Chapter 1. It is a truth universally acknowledged...',
       hasMore: false,
       charOffset: 0,
@@ -66,6 +67,7 @@ describe('iaGetText', () => {
 
   it('passes the service has_more through when more text follows', async () => {
     mockService.getTextContent.mockResolvedValue({
+      identifier: 'long-book',
       text: 'A'.repeat(50_000),
       hasMore: true,
       charOffset: 0,
@@ -82,6 +84,7 @@ describe('iaGetText', () => {
 
   it('forwards custom max_chars and char_offset to the service, sets has_more correctly', async () => {
     mockService.getTextContent.mockResolvedValue({
+      identifier: 'paged-doc',
       text: 'page2text',
       hasMore: true,
       charOffset: 1000,
@@ -114,6 +117,7 @@ describe('iaGetText', () => {
 
     it('serves a max_chars above IA_MAX_SNAPSHOT_CHARS at the maximum, with a notice on both surfaces', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'big-volume',
         text: 'A'.repeat(50_000),
         hasMore: true,
         charOffset: 0,
@@ -153,6 +157,7 @@ describe('iaGetText', () => {
       'serves a max_chars %s the maximum as requested, without a notice',
       async (_label, maxChars) => {
         mockService.getTextContent.mockResolvedValue({
+          identifier: 'doc',
           text: 'short',
           hasMore: false,
           charOffset: 0,
@@ -177,6 +182,7 @@ describe('iaGetText', () => {
 
     it('ends the clamp notice at the clamp when the page reaches the end of the document', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'volume',
         text: 'C'.repeat(509),
         hasMore: false,
         charOffset: 40_000,
@@ -198,6 +204,7 @@ describe('iaGetText', () => {
 
     it('ends a find miss with the clamp sentence, not a second end-of-document sentence', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'prideprejudice00aust',
         text: '',
         hasMore: false,
         charOffset: 0,
@@ -221,6 +228,7 @@ describe('iaGetText', () => {
 
     it('names char_offset once, from the service, when no cursor could be issued', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'volume',
         text: 'D'.repeat(50_000),
         hasMore: true,
         charOffset: 0,
@@ -242,6 +250,7 @@ describe('iaGetText', () => {
 
     it('keeps the requested char_offset when the clamp applies', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'big-volume',
         text: 'B'.repeat(50_000),
         hasMore: true,
         charOffset: 250_000,
@@ -275,6 +284,7 @@ describe('iaGetText', () => {
   describe('output fields', () => {
     it('forwards an opaque continuation and reports its resumed offset and next token on both surfaces', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'book',
         text: 'page',
         hasMore: true,
         charOffset: 120,
@@ -307,6 +317,7 @@ describe('iaGetText', () => {
 
     it('reports source_file_bytes from the manifest size on both surfaces, and no total_chars', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'volume',
         text: 'Volume text.',
         hasMore: true,
         charOffset: 0,
@@ -326,6 +337,7 @@ describe('iaGetText', () => {
 
     it('omits source_file_bytes when the manifest lists no size', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'volume',
         text: 'Volume text.',
         hasMore: false,
         charOffset: 0,
@@ -341,6 +353,7 @@ describe('iaGetText', () => {
 
     it('serves empty text with has_more=false for an offset past the end', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'volume',
         text: '',
         hasMore: false,
         charOffset: 9_999_999,
@@ -369,6 +382,7 @@ describe('iaGetText', () => {
       (result.structuredContent as { notice?: string }).notice;
     /** The service's last page of prideprejudice00aust_djvu.txt, 873,518 characters, read at `charOffset`. */
     const lastPage = (charOffset: number, extra: Record<string, unknown> = {}) => ({
+      identifier: 'prideprejudice00aust',
       text: charOffset === 873_517 ? '\n' : '',
       hasMore: false,
       charOffset,
@@ -441,6 +455,7 @@ describe('iaGetText', () => {
       'answers an empty file read at char_offset %i with notice %j',
       async (char_offset, notice) => {
         mockService.getTextContent.mockResolvedValue({
+          identifier: 'empty',
           text: '',
           hasMore: false,
           charOffset: char_offset,
@@ -475,7 +490,7 @@ describe('iaGetText', () => {
 
     it('keeps a file name raw in structuredContent and escapes it in content[]', async () => {
       mockService.getTextContent.mockResolvedValue(
-        lastPage(900_000, { sourceFile: '*draft*.txt', totalChars: 12 }),
+        lastPage(900_000, { identifier: 'drafts', sourceFile: '*draft*.txt', totalChars: 12 }),
       );
 
       const result = await runToolContract(iaGetText, {
@@ -492,6 +507,7 @@ describe('iaGetText', () => {
 
     it('keeps the miss notice alone for a find from a char_offset past the end', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'prideprejudice00aust',
         text: '',
         hasMore: false,
         charOffset: 99_999_999,
@@ -507,7 +523,7 @@ describe('iaGetText', () => {
       });
 
       expect(noticeOf(result)).toBe(
-        `No match for find in "${FILE}" from char_offset 99,999,999 to its end. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`,
+        `No match for find in "${FILE}" from char_offset 99,999,999 to its end. Straight and curly quotes and dash variants match each other; other punctuation must match exactly. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`,
       );
     });
   });
@@ -516,6 +532,7 @@ describe('iaGetText', () => {
     const noticeOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
       (result.structuredContent as { notice?: string }).notice;
     const page = (extra: Record<string, unknown> = {}) => ({
+      identifier: 'Strabo08Geography17AndIndex',
       text: 'Book I.',
       hasMore: true,
       charOffset: 0,
@@ -546,7 +563,7 @@ describe('iaGetText', () => {
       ['empty', ''],
       ['whitespace-only', '  '],
     ])('treats an %s file as omitted', async (_label, file) => {
-      mockService.getTextContent.mockResolvedValue(page());
+      mockService.getTextContent.mockResolvedValue(page({ identifier: 'strabo' }));
 
       await runToolContract(iaGetText, { identifier: 'strabo', file });
 
@@ -591,7 +608,7 @@ describe('iaGetText', () => {
         'The unfiltered ia_get_item manifest lists them.',
       ],
     ])('says how to list the files for %s', async (_label, textFiles, expected) => {
-      mockService.getTextContent.mockResolvedValue(page({ textFiles }));
+      mockService.getTextContent.mockResolvedValue(page({ identifier: 'item', textFiles }));
 
       const result = await runToolContract(iaGetText, { identifier: 'item' });
 
@@ -601,7 +618,7 @@ describe('iaGetText', () => {
 
     it('keeps an upstream format raw in structuredContent and escapes it in content[]', async () => {
       mockService.getTextContent.mockResolvedValue(
-        page({ textFiles: { count: 2, formats: ['*Text*'], unformatted: 0 } }),
+        page({ identifier: 'item', textFiles: { count: 2, formats: ['*Text*'], unformatted: 0 } }),
       );
 
       const result = await runToolContract(iaGetText, { identifier: 'item' });
@@ -613,7 +630,7 @@ describe('iaGetText', () => {
 
     it('sends the clamp and file-count notices together', async () => {
       mockService.getTextContent.mockResolvedValue(
-        page({ textFiles: { count: 8, formats: ['DjVuTXT'], unformatted: 0 } }),
+        page({ identifier: 'item', textFiles: { count: 8, formats: ['DjVuTXT'], unformatted: 0 } }),
       );
 
       const result = await runToolContract(iaGetText, { identifier: 'item', max_chars: 60_000 });
@@ -627,7 +644,7 @@ describe('iaGetText', () => {
     });
 
     it('adds no file-count notice when the service reports no textFiles', async () => {
-      mockService.getTextContent.mockResolvedValue(page());
+      mockService.getTextContent.mockResolvedValue(page({ identifier: 'prideprejudice00aust' }));
 
       const result = await runToolContract(iaGetText, { identifier: 'prideprejudice00aust' });
 
@@ -666,7 +683,7 @@ describe('iaGetText', () => {
     });
 
     it('reads a details URL as its identifier with the default file', async () => {
-      mockService.getTextContent.mockResolvedValue(page());
+      mockService.getTextContent.mockResolvedValue(page({ identifier: 'prideprejudice00aust' }));
 
       await runToolContract(iaGetText, {
         identifier: 'archive.org/details/prideprejudice00aust/page/n5/mode/2up',
@@ -718,6 +735,7 @@ describe('iaGetText', () => {
       ).error;
     /** The service's answer to a search whose first match begins at 29,475. */
     const hit = (extra: Record<string, unknown> = {}) => ({
+      identifier: 'pp',
       text: 'Pemberley  as  with  it,',
       hasMore: true,
       charOffset: 29_475,
@@ -730,6 +748,7 @@ describe('iaGetText', () => {
     });
     /** The service's answer to a search from 29,476 that found nothing. */
     const miss = (extra: Record<string, unknown> = {}) => ({
+      identifier: 'pp',
       text: '',
       hasMore: false,
       charOffset: 29_476,
@@ -739,10 +758,10 @@ describe('iaGetText', () => {
       ...extra,
     });
     const missNotice = (file: string, offset: string) =>
-      `No match for find in "${file}" from char_offset ${offset} to its end. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`;
+      `No match for find in "${file}" from char_offset ${offset} to its end. Straight and curly quotes and dash variants match each other; other punctuation must match exactly. OCR misreads and words hyphenated across line ends break a phrase; a shorter or different phrase may still match.`;
 
     it('forwards find trimmed and reports a hit as match_offset and char_offset on both surfaces', async () => {
-      mockService.getTextContent.mockResolvedValue(hit());
+      mockService.getTextContent.mockResolvedValue(hit({ identifier: 'prideprejudice00aust' }));
 
       const result = await runToolContract(iaGetText, {
         identifier: 'prideprejudice00aust',
@@ -850,6 +869,7 @@ describe('iaGetText', () => {
       ['U+FEFF, which String#trim strips', String.fromCodePoint(0xfeff)],
     ])('answers a find of only %s exactly as the call without find', async (_label, find) => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'pp',
         text: 'Chapter 1.',
         hasMore: true,
         charOffset: 0,
@@ -901,6 +921,7 @@ describe('iaGetText', () => {
       const volume = 'Strabo 01 Geography 1-2_djvu.txt';
       mockService.getTextContent.mockResolvedValue(
         miss({
+          identifier: 'Strabo08Geography17AndIndex',
           charOffset: 0,
           sourceFile: volume,
           textFiles: { count: 8, formats: ['DjVuTXT'], unformatted: 0 },
@@ -1082,6 +1103,7 @@ describe('iaGetText', () => {
 
     it('trims surrounding whitespace from the identifier before the lookup', async () => {
       mockService.getTextContent.mockResolvedValue({
+        identifier: 'pg1342',
         text: 'Chapter 1.',
         hasMore: false,
         charOffset: 0,
@@ -1174,6 +1196,74 @@ describe('iaGetText', () => {
         '**Max Chars:** 50,000 | **Offset:** 29,476 — end of document',
       );
       expect(block.text).not.toContain('Match Offset');
+    });
+  });
+
+  describe('case-insensitive identifier lookup (#117)', () => {
+    it('omits identifier from output, logs stored identifier, prepends correction notice ahead of other notices, and escapes Markdown', async () => {
+      mockService.getTextContent.mockResolvedValue({
+        identifier: '*Foo_Bar*',
+        text: '',
+        hasMore: false,
+        charOffset: 0,
+        maxChars: 50_000,
+        sourceFile: 'book_djvu.txt',
+        textFiles: { count: 2, formats: ['DjVuTXT'], unformatted: 0 },
+      });
+
+      const result = await runToolContract(iaGetText, {
+        identifier: 'https://archive.org/download/*foo_bar*/book_djvu.txt',
+        find: 'missing',
+        max_chars: 60_000,
+      });
+      const sc = result.structuredContent as Record<string, unknown>;
+      expect(sc).not.toHaveProperty('identifier');
+      const notice = String(sc.notice ?? '');
+      const prefix =
+        'No item is named "*foo_bar*"; identifiers are case-sensitive, so this read "*Foo_Bar*".';
+      expect(notice.startsWith(`${prefix} No match for find in "book_djvu.txt"`)).toBe(true);
+      expect(notice).toContain('max_chars 60,000 is above');
+      expect(contentText(result)).toContain(
+        'No item is named "\\*foo_bar\\*"; identifiers are case-sensitive, so this read "\\*Foo_Bar\\*".',
+      );
+
+      const ctx = createMockContext({ errors: iaGetText.errors });
+      const infoSpy = vi.spyOn(ctx.log, 'info');
+      await iaGetText.handler(iaGetText.input.parse({ identifier: '*foo_bar*' }), ctx);
+      expect(infoSpy).toHaveBeenCalledWith(
+        'Text content retrieved',
+        expect.objectContaining({ identifier: '*Foo_Bar*' }),
+      );
+    });
+
+    it('emits correction notice on continuation with requested spelling and omits it on stored spelling', async () => {
+      mockService.getTextContent.mockResolvedValue({
+        identifier: 'GratefulDead',
+        text: 'next page',
+        hasMore: false,
+        charOffset: 10,
+        maxChars: 50_000,
+        sourceFile: 'book_djvu.txt',
+      });
+
+      const withRequested = await runToolContract(iaGetText, {
+        identifier: 'gratefuldead',
+        continuation: '3f2a1b9c-0d4e-4f5a-8b6c-7d8e9f0a1b2c',
+      });
+      expect((withRequested.structuredContent as { notice?: string }).notice).toBe(
+        'No item is named "gratefuldead"; identifiers are case-sensitive, so this read "GratefulDead".',
+      );
+
+      const withStored = await runToolContract(iaGetText, {
+        identifier: 'GratefulDead',
+        continuation: '3f2a1b9c-0d4e-4f5a-8b6c-7d8e9f0a1b2c',
+      });
+      expect((withStored.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it('documents case-sensitive lookup in identifier and enrichment.notice descriptions', () => {
+      expect(iaGetText.input.shape.identifier.description).toContain('case-sensitive');
+      expect(iaGetText.enrichment?.notice.description).toContain('letter case');
     });
   });
 });

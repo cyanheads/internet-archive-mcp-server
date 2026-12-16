@@ -18,7 +18,7 @@ const MAX_MATCHES = 2_000;
 export const iaSearchInside = tool('ia_search_inside', {
   title: 'Search Inside an Internet Archive Book',
   description:
-    'Find passages in one volume’s BookReader OCR index and open the scans to check or cite them. Returns snippets, scan leaves, reader links and printed page labels where available. Matches can share a leaf. For a literal phrase in the downloaded text and character offsets, use ia_get_text with find.',
+    'Find passages in one volume’s BookReader OCR index and open the scans to check or cite them. Each call searches one volume only; when an item has several DjVuTXT files and no file is named, the first is searched with a notice giving the count. Returns snippets, scan leaves, reader links and printed page labels where available. Matches can share a leaf. For a literal phrase in the downloaded text and character offsets, use ia_get_text with find.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     identifier: z
@@ -26,18 +26,20 @@ export const iaSearchInside = tool('ia_search_inside', {
       .trim()
       .min(1)
       .describe(
-        'Item identifier from ia_search_items, e.g. prideprejudice00aust, or an archive.org item URL such as https://archive.org/details/prideprejudice00aust.',
+        'Item identifier from ia_search_items, e.g. prideprejudice00aust, or an archive.org item URL such as https://archive.org/details/prideprejudice00aust. Identifiers are case-sensitive; when an item is not found and not dark, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (returning the stored identifier with a notice), or lists candidates in the error recovery hint when several match.',
       ),
     query: z
       .string()
       .trim()
       .min(1)
-      .describe('Nonblank terms to search for in the BookReader index, e.g. Abrahamsen.'),
+      .describe(
+        'Nonblank terms to search for in the BookReader index, e.g. Abrahamsen. Every word or quoted phrase must occur somewhere in the volume (volume-level AND), then each passage holding any one of them is a match (passage-level OR). Use double quotes for a phrase, e.g. "Pemberley House"; AND is searched literally as the word "and". Matched typographic double quotes (curly quotes, guillemets, fullwidth double quotes) outside straight-quoted phrases are normalized to straight quotes.',
+      ),
     file: z
       .string()
       .optional()
       .describe(
-        'Exact DjVuTXT filename from ia_get_item, e.g. "Strabo 02 Geography 3-5_djvu.txt". When omitted or blank, use the file named by a download, stream or storage URL, otherwise the first DjVuTXT.',
+        'Exact DjVuTXT filename from ia_get_item, e.g. "Strabo 02 Geography 3-5_djvu.txt". Each call searches one volume only. When omitted or blank, uses the file named by a download, stream or storage URL; otherwise searches the first DjVuTXT and, when several are listed, adds a notice giving the count.',
       ),
     limit: pageSizeInput(MAX_MATCHES)
       .default(20)
@@ -81,7 +83,9 @@ export const iaSearchInside = tool('ia_search_inside', {
     notice: z
       .string()
       .optional()
-      .describe('Page limit, next offset, or guidance when this page is empty.'),
+      .describe(
+        'An identifier matched under a different letter case (naming both spellings), page limit clamp, outcome guidance (no-match, past-end offset, or next offset), phrase-quoting guidance when an unquoted multi-word query returns matches, and — when no file was named on an item with several DjVuTXT files (one call covers one volume) — the count of listed DjVuTXT files, the searched filename, and how to list and search another.',
+      ),
   },
   enrichmentTrailer: { notice: { render: (value) => escapeMarkdownInline(String(value)) } },
   errors: [
@@ -139,7 +143,11 @@ export const iaSearchInside = tool('ia_search_inside', {
     const deadline = startCallDeadline(ctx.signal);
     const { identifier, file } = requireItemReference(input.identifier, ctx);
     const { size, notice } = pageSize(ctx, 'limit', input.limit, MAX_MATCHES);
-    const page = await getArchiveMetadataService().searchInside(
+    const {
+      query: normalizedQuery,
+      volumeCount,
+      ...page
+    } = await getArchiveMetadataService().searchInside(
       {
         identifier,
         file: input.file?.trim() ? input.file : file,
@@ -151,18 +159,39 @@ export const iaSearchInside = tool('ia_search_inside', {
       deadline,
     );
     const next = input.offset + page.matches.length;
-    const notices = notice ? [notice] : [];
-    if (!page.total_matches)
+    const notices: string[] = [];
+    if (page.identifier !== identifier) {
       notices.push(
-        'No matches in this volume’s index. Try fewer terms or check the OCR with ia_get_text.',
+        `No item is named "${identifier}"; identifiers are case-sensitive, so this searched "${page.identifier}".`,
       );
-    else if (!page.matches.length)
+    }
+    if (notice) notices.push(notice);
+    if (!page.total_matches) {
+      notices.push(
+        'No matches in this volume’s index. Drop a word the volume may not contain, check the spelling, or check the OCR with ia_get_text.',
+      );
+    } else if (!page.matches.length) {
       notices.push(
         `Offset ${input.offset} is past the last match. Use an offset below ${page.total_matches}.`,
       );
-    else if (next < page.total_matches) notices.push(`Pass offset ${next} for the next page.`);
+    } else if (next < page.total_matches) {
+      notices.push(`Pass offset ${next} for the next page.`);
+    }
+    if (page.matches.length > 0) {
+      const trimmed = normalizedQuery.trim();
+      if (/\s/.test(trimmed) && !trimmed.includes('"')) {
+        notices.push(
+          'Each match can hold just one of the words; use double quotes to search for the phrase.',
+        );
+      }
+    }
+    if (volumeCount !== undefined) {
+      notices.push(
+        `This item lists ${volumeCount} DjVuTXT files; only "${page.source_file}" was searched. Call ia_get_item with format "DjVuTXT" to list them, then pass another filename as file to search it.`,
+      );
+    }
     if (notices.length) ctx.enrich.notice(notices.join(' '));
-    return { identifier, ...page, ...(next < page.total_matches && { next_offset: next }) };
+    return { ...page, ...(next < page.total_matches && { next_offset: next }) };
   },
   format(result) {
     const lines = [

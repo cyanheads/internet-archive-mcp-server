@@ -419,6 +419,137 @@ const http = createFetchMock([
     match: `${METADATA}/30081000007843`,
     respond: Response.json({ metadata: LIST_PROVENANCE_RECORD, files: [] }),
   },
+  {
+    match: `${METADATA}/AboutBan1935`,
+    respond: Response.json({
+      metadata: {
+        identifier: 'AboutBan1935',
+        title: 'About Bananas',
+        mediatype: 'movies',
+        licenseurl: 'http://creativecommons.org/licenses/publicdomain/',
+        sponsor: 'United Fruit Company',
+        color: 'B&W',
+        sound: 'silent',
+        country: 'USA',
+        shotlist: 'Aerial shot of banana boat.\nbananas Central America\n<BR>',
+      },
+      files: [],
+    }),
+  },
+  {
+    match: `${METADATA}/copyright-single`,
+    respond: Response.json({
+      metadata: {
+        identifier: 'copyright-single',
+        'possible-copyright-status': 'NOT_IN_COPYRIGHT',
+      },
+      files: [],
+    }),
+  },
+  {
+    match: `${METADATA}/copyright-list`,
+    respond: Response.json({
+      metadata: {
+        identifier: 'copyright-list',
+        'possible-copyright-status': ['NOT_IN_COPYRIGHT', 'NO_KNOWN_RESTRICTIONS'],
+      },
+      files: [],
+    }),
+  },
+  {
+    match: `${METADATA}/raw-ark`,
+    respond: Response.json({
+      metadata: {
+        identifier: 'raw-ark',
+        title: 'Raw ARK',
+        identifier_ark: 'ark:/13960/raw',
+      },
+      files: [],
+    }),
+  },
+  {
+    match: `${METADATA}/wrc-unmapped`,
+    respond: Response.json({
+      metadata: {
+        identifier: 'wrc-unmapped',
+        mediatype: 'movies',
+        imagecount: '10799',
+        'access-restricted-item': 'false',
+        program: 'Today',
+      },
+      files: [],
+    }),
+  },
+  {
+    match: `${METADATA}/proto-keys`,
+    respond: Response.json({
+      metadata: {
+        identifier: 'proto-keys',
+        constructor: 'own-ctor',
+        toString: 'own-str',
+      },
+      files: [],
+    }),
+  },
+  {
+    match: `${METADATA}/reviewed-item`,
+    respond: Response.json({
+      metadata: { identifier: 'reviewed-item', title: 'Reviewed Show', mediatype: 'etree' },
+      files: [
+        { name: 'a.mp3', format: 'VBR MP3' },
+        { name: 'b.mp3', format: 'VBR MP3' },
+      ],
+      reviews: [
+        {
+          review_id: '101',
+          reviewer: 'fan_a',
+          reviewer_itemname: '@fan_a',
+          reviewtitle: 'first *review*',
+          stars: '5',
+          reviewdate: '2004-04-09 16:57:46',
+          createdate: '2004-04-09 16:57:00',
+          reviewbody: 'Great show.\n<b>Encore</b> rocked.',
+          editedby: 'mod',
+        },
+        {
+          reviewer: 'fan_b',
+          stars: '0',
+          reviewdate: '2004-04-10 07:32:35',
+          reviewbody: 'Unrated note.',
+        },
+        {
+          reviewer: 'fan_c',
+          reviewtitle: 'third',
+          stars: '1',
+          reviewdate: '2004-04-01 00:00:00',
+          reviewbody: 'Rough tape.',
+        },
+      ],
+    }),
+  },
+  {
+    match: `${METADATA}/reviewed-partial`,
+    respond: Response.json({
+      metadata: { identifier: 'reviewed-partial' },
+      files: [],
+      reviews: [{ reviewtitle: 'one' }, null, { reviewtitle: 'two' }, 'bad'],
+    }),
+  },
+  {
+    match: `${METADATA}/reviewed-all-bad`,
+    respond: Response.json({
+      metadata: { identifier: 'reviewed-all-bad' },
+      files: [],
+      reviews: [null, []],
+    }),
+  },
+  {
+    match: `${METADATA}/no-reviews`,
+    respond: Response.json({
+      metadata: { identifier: 'no-reviews', title: 'Quiet' },
+      files: [],
+    }),
+  },
 ]);
 
 beforeAll(() => {
@@ -524,7 +655,7 @@ describe('ia_get_item on a record whose every field is a string', () => {
 
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result.structuredContent)).toBe(
-      '{"identifier":"all-string-record","title":"Pride and prejudice","creator":"Austen, Jane, 1775-1817","description":"A *novel*.","mediatype":"texts","date":"1894","subject":"Fiction","collection":"americana","licenseurl":"http://creativecommons.org/publicdomain/mark/1.0/","rights":"Public domain <b>in the US</b>.","language":"eng","publisher":"London : George Allen","volume":"v.6","isbn":"0313328773","oclc_id":"85792390","lccn":"35008545","openlibrary_edition":"OL7173379M","openlibrary_work":"OL66554W","image_count":518,"access_restricted":true,"file_count":1,"files":[{"name":"all-string-record_djvu.txt","format":"DjVuTXT","size":"874482","md5":"abc","download_url":"https://archive.org/download/all-string-record/all-string-record_djvu.txt"}]}',
+      '{"identifier":"all-string-record","title":"Pride and prejudice","creator":"Austen, Jane, 1775-1817","description":"A *novel*.","mediatype":"texts","date":"1894","subject":"Fiction","collection":"americana","licenseurl":"http://creativecommons.org/publicdomain/mark/1.0/","rights":"Public domain <b>in the US</b>.","language":"eng","publisher":"London : George Allen","volume":"v.6","isbn":"0313328773","oclc_id":"85792390","lccn":"35008545","openlibrary_edition":"OL7173379M","openlibrary_work":"OL66554W","image_count":518,"access_restricted":true,"other_fields":[],"file_count":1,"files":[{"name":"all-string-record_djvu.txt","format":"DjVuTXT","size":"874482","md5":"abc","download_url":"https://archive.org/download/all-string-record/all-string-record_djvu.txt"}]}',
     );
     expect(contentText(result)).toBe(
       '# Pride and prejudice\n**Identifier:** all-string-record\n**Media Type:** texts\n**Creator:** Austen, Jane, 1775-1817\n**Date:** 1894\n**Publisher:** London : George Allen\n**Volume:** v.6\n**Language:** eng\n**Subjects:** Fiction\n**Collection:** americana\n**ISBN:** 0313328773\n**OCLC ID:** 85792390\n**LCCN:** 35008545\n**Open Library Edition:** OL7173379M\n**Open Library Work:** OL66554W\n**Page Images:** 518\n**License:** [http://creativecommons.org/publicdomain/mark/1.0/](<http://creativecommons.org/publicdomain/mark/1.0/>)\n**Rights:** Public domain \\<b>in the US\\</b>.\n**Access Restricted:** true\n\n**Description:** A \\*novel\\*.\n\n**Files (1):**\n- **all-string-record_djvu.txt** (DjVuTXT, 874482 bytes, md5:abc): [https://archive.org/download/all-string-record/all-string-record_djvu.txt](<https://archive.org/download/all-string-record/all-string-record_djvu.txt>)',
@@ -628,7 +759,7 @@ describe('ia_get_item track details and runtime', () => {
 
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result.structuredContent)).toBe(
-      `{"identifier":"${id}","title":"Grateful Dead Live at Barton Hall, Cornell University on 1977-05-08","mediatype":"etree","file_count":3,"files":[{"name":"gd77-05-08eaton-d1t01.mp3","title":"Minglewood Blues","track":"1","length":"06:21","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"VBR MP3","size":"8838656","md5":"96d1fc48cae5e3bdd62c383d5b458a43","download_url":"${download(id, 'gd77-05-08eaton-d1t01.mp3')}"},{"name":"gd77-05-08eaton-d1t01.ogg","length":"381.1","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"Ogg Vorbis","size":"4267995","md5":"a0de3951d73f67c0e3fb6d7384592ac1","download_url":"${download(id, 'gd77-05-08eaton-d1t01.ogg')}"},{"name":"gd77-05-08eaton-d1t01.png","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"PNG","size":"9430","md5":"d105252abdee7b86d91d5d55631c8811","download_url":"${download(id, 'gd77-05-08eaton-d1t01.png')}"}]}`,
+      `{"identifier":"${id}","title":"Grateful Dead Live at Barton Hall, Cornell University on 1977-05-08","mediatype":"etree","other_fields":[],"file_count":3,"files":[{"name":"gd77-05-08eaton-d1t01.mp3","title":"Minglewood Blues","track":"1","length":"06:21","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"VBR MP3","size":"8838656","md5":"96d1fc48cae5e3bdd62c383d5b458a43","download_url":"${download(id, 'gd77-05-08eaton-d1t01.mp3')}"},{"name":"gd77-05-08eaton-d1t01.ogg","length":"381.1","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"Ogg Vorbis","size":"4267995","md5":"a0de3951d73f67c0e3fb6d7384592ac1","download_url":"${download(id, 'gd77-05-08eaton-d1t01.ogg')}"},{"name":"gd77-05-08eaton-d1t01.png","source":"derivative","original":"gd77-05-08eaton-d1t01.shn","format":"PNG","size":"9430","md5":"d105252abdee7b86d91d5d55631c8811","download_url":"${download(id, 'gd77-05-08eaton-d1t01.png')}"}]}`,
     );
     expect(contentText(result)).toBe(
       `# Grateful Dead Live at Barton Hall, Cornell University on 1977-05-08\n**Identifier:** ${id}\n**Media Type:** etree\n\n**Files (3):**\n- **gd77-05-08eaton-d1t01.mp3** (VBR MP3, 8838656 bytes, md5:96d1fc48cae5e3bdd62c383d5b458a43): ${link(id, 'gd77-05-08eaton-d1t01.mp3')}\n  - **Title:** Minglewood Blues\n  - **Track:** 1\n  - **Length:** 06:21\n  - **Source:** derivative\n  - **Original:** gd77-05-08eaton-d1t01.shn\n- **gd77-05-08eaton-d1t01.ogg** (Ogg Vorbis, 4267995 bytes, md5:a0de3951d73f67c0e3fb6d7384592ac1): ${link(id, 'gd77-05-08eaton-d1t01.ogg')}\n  - **Length:** 381.1\n  - **Source:** derivative\n  - **Original:** gd77-05-08eaton-d1t01.shn\n- **gd77-05-08eaton-d1t01.png** (PNG, 9430 bytes, md5:d105252abdee7b86d91d5d55631c8811): ${link(id, 'gd77-05-08eaton-d1t01.png')}\n  - **Source:** derivative\n  - **Original:** gd77-05-08eaton-d1t01.shn`,
@@ -868,7 +999,7 @@ describe('ia_get_item provenance and citation fields (#83)', () => {
 
     expect(result.isError).toBeFalsy();
     expect(JSON.stringify(result.structuredContent)).toBe(
-      '{"identifier":"provenance-markup","source":"Mics <b>AKG</b> &gt; DAT  (2 runs)   x","lineage":["DAT > CDR","CDR > FLAC"],"notes":"Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.\\n  Indented  line \\n\\nlast","file_count":0,"files":[]}',
+      '{"identifier":"provenance-markup","source":"Mics <b>AKG</b> &gt; DAT  (2 runs)   x","lineage":["DAT > CDR","CDR > FLAC"],"notes":"Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.\\n  Indented  line \\n\\nlast","other_fields":[],"file_count":0,"files":[]}',
     );
     expect(contentText(result)).toBe(
       '# provenance-markup\n**Identifier:** provenance-markup\n**Source:** Mics \\<b>AKG\\</b> \\&gt; DAT  (2 runs)   x\n**Lineage:**\n\n- DAT > CDR\n- CDR > FLAC\n\n**Notes:** Issued as \\&lt;i\\&gt;Carlstadt progress\\&lt;/i\\&gt;.\\\n&#32;&#32;Indented  line&#32;\\\n\\\nlast\n\n**Files (0):**',
@@ -887,5 +1018,306 @@ describe('ia_get_item provenance and citation fields (#83)', () => {
     expect(contentText(result)).toBe(
       '# 30081000007843\n**Identifier:** 30081000007843\n**Media Type:** texts\n**Contributor:**\n\n- Spencer, Theodore, 1902-1949\n- Savitsky, Ludmila, 1881-\n\n**ARK:** ark:/13960/s20znvc59g1\n\n**Notes:**\n\n- Translation of Stephen hero, a part of the first draft of A portrait of the artist as a young man, ed. by Theodore Spencer.\n- "Il a été tiré de cet ouvrage mille quarante exemplaires sur vélin alfa des Papeteries Navarre."\n- Uploaded from Google Books digitization package via upload_books.py\n\n**Files (0):**',
     );
+  });
+});
+
+describe('ia_get_item unmapped metadata and possible_copyright_status (#118)', () => {
+  it('lists sorted other_fields and returns requested AboutBan1935 fields in one request with deduplicated notices', async () => {
+    const before = http.calls.length;
+    const result = await runToolContract(iaGetItem, {
+      identifier: 'AboutBan1935',
+      metadata_fields: [
+        ' shotlist ',
+        '',
+        'sponsor',
+        'shotlist',
+        'licenseurl',
+        'licenseurl',
+        'oclc-id',
+        'oclc-id',
+        'imagecount',
+        'access-restricted-item',
+        'possible-copyright-status',
+        'identifier-ark',
+        'identifier_ark',
+        'item_last_updated',
+        'Shotlist',
+        'nonexistent',
+        'nonexistent',
+        '__proto__',
+        'constructor',
+        'toString',
+      ],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(http.calls.length - before).toBe(1);
+    const sc = result.structuredContent as Record<string, unknown>;
+    expect(sc.other_fields).toEqual(['color', 'country', 'shotlist', 'sound', 'sponsor']);
+    const otherMeta = sc.other_metadata as Record<string, unknown>;
+    expect(Object.entries(otherMeta)).toEqual([
+      ['shotlist', 'Aerial shot of banana boat.\nbananas Central America\n<BR>'],
+      ['sponsor', 'United Fruit Company'],
+    ]);
+    expect(Object.hasOwn(otherMeta, '__proto__')).toBe(false);
+    expect(Object.hasOwn(otherMeta, 'constructor')).toBe(false);
+    expect(Object.hasOwn(otherMeta, 'toString')).toBe(false);
+    const notice = sc.notice as string;
+    for (const token of [
+      'licenseurl',
+      'oclc-id',
+      'oclc_id',
+      'imagecount',
+      'image_count',
+      'access-restricted-item',
+      'access_restricted',
+      'possible-copyright-status',
+      'possible_copyright_status',
+      'identifier-ark',
+      'identifier_ark',
+      'item_last_updated',
+      'Shotlist',
+      'nonexistent',
+      '__proto__',
+      'constructor',
+      'toString',
+    ]) {
+      expect(notice).toContain(token);
+    }
+    expect(notice.split('nonexistent')).toHaveLength(2);
+    expect(notice.split('licenseurl')).toHaveLength(2);
+    expect(notice.split('oclc-id')).toHaveLength(2);
+    const text = contentText(result);
+    expect(text).toContain(
+      '**Other Fields:**\n\n- color\n- country\n- shotlist\n- sound\n- sponsor',
+    );
+    expect(text).toContain(
+      '**shotlist:** Aerial shot of banana boat.\\\nbananas Central America\\\n\\<BR>',
+    );
+    expect(text).toContain('**sponsor:** United Fruit Company');
+  });
+
+  it('returns possible_copyright_status for string and list values on both surfaces', async () => {
+    const single = await runToolContract(iaGetItem, { identifier: 'copyright-single' });
+    expect(single.isError).toBeFalsy();
+    expect(single.structuredContent).toMatchObject({
+      possible_copyright_status: 'NOT_IN_COPYRIGHT',
+      other_fields: [],
+    });
+    expect(contentText(single)).toContain('**Possible Copyright Status:** NOT_IN_COPYRIGHT');
+
+    const list = await runToolContract(iaGetItem, { identifier: 'copyright-list' });
+    expect(list.isError).toBeFalsy();
+    expect(list.structuredContent).toMatchObject({
+      possible_copyright_status: ['NOT_IN_COPYRIGHT', 'NO_KNOWN_RESTRICTIONS'],
+      other_fields: [],
+    });
+    expect(contentText(list)).toContain(
+      '**Possible Copyright Status:**\n\n- NOT_IN_COPYRIGHT\n- NO_KNOWN_RESTRICTIONS',
+    );
+  });
+
+  it('retrieves a literal unmapped identifier_ark raw key and omits other_metadata when nothing matches', async () => {
+    const hit = await runToolContract(iaGetItem, {
+      identifier: 'raw-ark',
+      metadata_fields: ['identifier_ark'],
+    });
+    expect(hit.isError).toBeFalsy();
+    const sc = hit.structuredContent as Record<string, unknown>;
+    expect(sc).not.toHaveProperty('identifier_ark');
+    expect(sc.other_fields).toEqual(['identifier_ark']);
+    expect(Object.entries(sc.other_metadata as Record<string, unknown>)).toEqual([
+      ['identifier_ark', 'ark:/13960/raw'],
+    ]);
+    expect(sc).not.toHaveProperty('notice');
+
+    const blanks = await runToolContract(iaGetItem, {
+      identifier: 'raw-ark',
+      metadata_fields: ['', '   '],
+    });
+    expect(blanks.isError).toBeFalsy();
+    expect(blanks.structuredContent).not.toHaveProperty('other_metadata');
+    expect(blanks.structuredContent).not.toHaveProperty('notice');
+
+    const miss = await runToolContract(iaGetItem, {
+      identifier: 'raw-ark',
+      metadata_fields: ['missing', 'title'],
+    });
+    expect(miss.isError).toBeFalsy();
+    expect(miss.structuredContent).not.toHaveProperty('other_metadata');
+    expect(miss.structuredContent).toMatchObject({
+      notice: expect.stringContaining('missing'),
+    });
+    expect(miss.structuredContent).toMatchObject({
+      notice: expect.stringContaining('title'),
+    });
+  });
+
+  it('excludes non-texts imagecount and access-restricted-item "false" from other_fields', async () => {
+    const result = await runToolContract(iaGetItem, {
+      identifier: 'wrc-unmapped',
+      metadata_fields: ['imagecount', 'access-restricted-item'],
+    });
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as Record<string, unknown>;
+    expect(sc.other_fields).toEqual(['program']);
+    expect(sc).not.toHaveProperty('image_count');
+    expect(sc).not.toHaveProperty('access_restricted');
+    expect(sc).not.toHaveProperty('other_metadata');
+    expect(sc.notice).toContain('image_count');
+    expect(sc.notice).toContain('access_restricted');
+  });
+
+  it('returns own constructor and toString metadata values safely without polluting prototypes', async () => {
+    const result = await runToolContract(iaGetItem, {
+      identifier: 'proto-keys',
+      metadata_fields: ['__proto__', 'constructor', 'toString'],
+    });
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as Record<string, unknown>;
+    expect(sc.other_fields).toEqual(['constructor', 'toString']);
+    expect(Object.entries(sc.other_metadata as Record<string, unknown>)).toEqual([
+      ['constructor', 'own-ctor'],
+      ['toString', 'own-str'],
+    ]);
+    expect(sc.notice).toContain('__proto__');
+    expect(({} as Record<string, unknown>).constructor).toBe(Object);
+  });
+});
+
+describe('ia_get_item user reviews (#119)', () => {
+  it('returns num_reviews without reviews by default and emits an ignored-offset notice when review_offset > 0 at max_reviews 0', async () => {
+    const before = http.calls.length;
+    const def = await runToolContract(iaGetItem, { identifier: 'reviewed-item' });
+    expect(def.isError).toBeFalsy();
+    expect(http.calls.length - before).toBe(1);
+    const sc = def.structuredContent as Record<string, unknown>;
+    expect(sc.num_reviews).toBe(3);
+    expect(sc).not.toHaveProperty('reviews');
+    expect(sc).not.toHaveProperty('notice');
+    expect(contentText(def)).toContain('**Reviews:** 3');
+
+    const ignored = await runToolContract(iaGetItem, {
+      identifier: 'reviewed-item',
+      max_reviews: 0,
+      review_offset: 2,
+    });
+    expect(ignored.isError).toBeFalsy();
+    const isc = ignored.structuredContent as Record<string, unknown>;
+    expect(isc.num_reviews).toBe(3);
+    expect(isc).not.toHaveProperty('reviews');
+    expect(isc.notice).toContain('review_offset');
+    expect(isc.notice).toContain('max_reviews');
+  });
+
+  it('pages reviews in upstream order, escapes content[] while preserving structured body, and keeps truncation fields scoped to files', async () => {
+    const page1 = await runToolContract(iaGetItem, {
+      identifier: 'reviewed-item',
+      max_files: 1,
+      max_reviews: 2,
+    });
+    expect(page1.isError).toBeFalsy();
+    const sc1 = page1.structuredContent as Record<string, unknown>;
+    expect(sc1).toMatchObject({
+      num_reviews: 3,
+      truncated: true,
+      shown: 1,
+      cap: 1,
+      reviews: [
+        {
+          reviewer: 'fan_a',
+          title: 'first *review*',
+          stars: 5,
+          date: '2004-04-09 16:57:46',
+          body: 'Great show.\n<b>Encore</b> rocked.',
+        },
+        {
+          reviewer: 'fan_b',
+          date: '2004-04-10 07:32:35',
+          body: 'Unrated note.',
+        },
+      ],
+    });
+    expect(sc1).not.toHaveProperty('totalCount');
+    expect(sc1.notice).toContain('file_offset: 1');
+    expect(sc1.notice).toContain('review_offset: 2');
+    const text1 = contentText(page1);
+    expect(text1).toContain('**Reviews (showing 2 of 3):**');
+    expect(text1).toContain('**Title:** first \\*review\\*');
+    expect(text1).toContain('**Stars:** 5/5');
+    expect(text1).toContain('**Body:** Great show.\\\n\\<b>Encore\\</b> rocked.');
+
+    const noFileTrunc = await runToolContract(iaGetItem, {
+      identifier: 'reviewed-item',
+      max_reviews: 1,
+    });
+    const nft = noFileTrunc.structuredContent as Record<string, unknown>;
+    expect(nft).not.toHaveProperty('truncated');
+    expect(nft).not.toHaveProperty('shown');
+    expect(nft).not.toHaveProperty('cap');
+    expect(nft).not.toHaveProperty('totalCount');
+    expect(nft.notice).toContain('review_offset: 1');
+
+    const page2 = await runToolContract(iaGetItem, {
+      identifier: 'reviewed-item',
+      max_reviews: 2,
+      review_offset: 2,
+    });
+    const sc2 = page2.structuredContent as Record<string, unknown>;
+    expect(sc2.reviews).toEqual([
+      {
+        reviewer: 'fan_c',
+        title: 'third',
+        stars: 1,
+        date: '2004-04-01 00:00:00',
+        body: 'Rough tape.',
+      },
+    ]);
+    expect(sc2).not.toHaveProperty('notice');
+  });
+
+  it('handles 0-review items, past-end offsets naming num_reviews - 1, uncapped max_reviews > 3000, and skipped non-object entries', async () => {
+    const none = await runToolContract(iaGetItem, {
+      identifier: 'no-reviews',
+      max_reviews: 5,
+      review_offset: 4,
+    });
+    expect(none.isError).toBeFalsy();
+    const nsc = none.structuredContent as Record<string, unknown>;
+    expect(nsc).not.toHaveProperty('num_reviews');
+    expect(nsc.reviews).toEqual([]);
+    expect(nsc.notice).toMatch(/no reviews/i);
+    expect(nsc.notice).not.toContain('-1');
+    expect(contentText(none)).toContain('**Reviews (0):**');
+
+    const pastEnd = await runToolContract(iaGetItem, {
+      identifier: 'reviewed-item',
+      max_reviews: 2,
+      review_offset: 3,
+    });
+    expect(pastEnd.structuredContent).toMatchObject({ num_reviews: 3, reviews: [] });
+    expect((pastEnd.structuredContent as { notice?: string }).notice).toContain('2');
+
+    const uncapped = await runToolContract(iaGetItem, {
+      identifier: 'reviewed-item',
+      max_reviews: 5000,
+    });
+    expect(uncapped.isError).toBeFalsy();
+    expect((uncapped.structuredContent as { reviews?: unknown[] }).reviews).toHaveLength(3);
+    expect(uncapped.structuredContent).not.toHaveProperty('notice');
+
+    const partial = await runToolContract(iaGetItem, { identifier: 'reviewed-partial' });
+    expect(partial.structuredContent).toMatchObject({ num_reviews: 2 });
+    expect((partial.structuredContent as { notice?: string }).notice).toContain('2 of 4');
+
+    const allBad = await runToolContract(iaGetItem, {
+      identifier: 'reviewed-all-bad',
+      max_reviews: 1,
+    });
+    const absc = allBad.structuredContent as Record<string, unknown>;
+    expect(absc).not.toHaveProperty('num_reviews');
+    expect(absc.reviews).toEqual([]);
+    expect(absc.notice).toContain('0 of 2');
+    expect(absc.notice).toMatch(/no reviews/i);
   });
 });
