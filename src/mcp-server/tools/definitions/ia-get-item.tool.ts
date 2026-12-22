@@ -44,7 +44,7 @@ export const iaGetItem = tool('ia_get_item', {
       .trim()
       .min(1, 'Must not be blank — provide an item identifier from ia_search_items.')
       .describe(
-        'Internet Archive item identifier, e.g. "prideprejudice00aust" (Pride and Prejudice), from ia_search_items results; or an archive.org item URL, such as https://archive.org/details/prideprejudice00aust or its download, stream, metadata, or embed form, read as the identifier it names. Identifiers are case-sensitive; when an item is not found and not dark, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (returning the stored identifier with a notice), or lists candidates in the error recovery hint when several match.',
+        'Use a case-sensitive item identifier from ia_search_items, such as "prideprejudice00aust", or an Archive URL such as https://archive.org/details/prideprejudice00aust (also download, stream, metadata or embed). If an exact match is missing, a unique case variant returns the stored identifier with a notice. Multiple matches appear in the recovery hint. Dark items are excluded from correction.',
       ),
     format: z
       .string()
@@ -77,7 +77,7 @@ export const iaGetItem = tool('ia_get_item', {
       .min(0)
       .default(0)
       .describe(
-        'Maximum number of user reviews to return (default 0, omitting reviews because popular items can hold hundreds of kilobytes of review text). Uncapped per call. Follow review_offset when more reviews remain.',
+        'Maximum reviews per call, uncapped. The default 0 omits review text. Continue with review_offset.',
       ),
     review_offset: z
       .number()
@@ -114,7 +114,7 @@ export const iaGetItem = tool('ia_get_item', {
       ])
       .optional()
       .describe(
-        'Item description when provided, converted from the HTML the Archive stores to plain text: <br> and each paragraph, div, or list item start a new line, existing line breaks are kept, and a link reads as its label followed by its URL in parentheses.',
+        'Plain text with original line breaks, new lines for HTML breaks, paragraphs, divs and list items, and link URLs in parentheses after their labels.',
       ),
     mediatype: z
       .union([
@@ -323,7 +323,7 @@ export const iaGetItem = tool('ia_get_item', {
       ])
       .optional()
       .describe(
-        'Where the item came from, as free text relayed as stored (e.g. a recording chain such as "DFC>TC152>MC", an original medium, or an origin URL), when provided.',
+        'Recorded source, such as a recording chain ("DFC>TC152>MC"), original medium or URL.',
       ),
     lineage: z
       .union([
@@ -355,7 +355,7 @@ export const iaGetItem = tool('ia_get_item', {
       ])
       .optional()
       .describe(
-        'Free-text notes relayed as stored, line breaks and any HTML included (e.g. a recording’s transfer narrative or a book’s cataloguing notes), when provided.',
+        'Original notes, including HTML and line breaks, such as a transfer history or cataloguing notes.',
       ),
     image_count: z
       .number()
@@ -384,7 +384,7 @@ export const iaGetItem = tool('ia_get_item', {
       )
       .optional()
       .describe(
-        'Values of the unmapped keys requested via metadata_fields, keyed by exact stored name and relayed as stored (any HTML and line breaks included). Omitted when metadata_fields is omitted, empty, or matches nothing.',
+        'Requested extra metadata by exact stored name, preserving HTML and line breaks. Omitted if no names match or none were requested.',
       ),
     file_count: z
       .number()
@@ -448,7 +448,7 @@ export const iaGetItem = tool('ia_get_item', {
       .min(1)
       .optional()
       .describe(
-        'Total number of readable user reviews on the item, including unrated reviews (stars omitted). Present whenever at least one readable review exists (even when max_reviews is 0); omitted when 0.',
+        'Readable reviews including those without stars, even when max_reviews is 0. Omitted when none are readable.',
       ),
     reviews: z
       .array(
@@ -527,7 +527,7 @@ export const iaGetItem = tool('ia_get_item', {
     {
       reason: 'archive_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Internet Archive Metadata API did not answer within the request timeout or the call's 55 s deadline (the request timeout when that is longer), could not be reached, answered HTTP 5xx after retries, 429, or another 4xx, or sent an unreadable response.",
+      when: 'The Archive timed out, was unreachable, refused or rate-limited the request, or returned an error or unreadable metadata. The usual call deadline is 55 s.',
       recovery:
         'The Internet Archive is temporarily unavailable or overloaded; retry in a few minutes.',
       thrownBy: 'service',

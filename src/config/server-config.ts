@@ -25,7 +25,7 @@ const ServerConfigSchema = z.object({
     .positive()
     .default(30_000)
     .describe(
-      'Timeout for each upstream HTTP request, in milliseconds. A whole tool call or resource read ends within 55 s, or within this timeout when it is longer (ia_search_full_text uses the full call deadline when shorter).',
+      'Timeout for each upstream HTTP request, in milliseconds. A whole tool call or resource read ends within 55 s, or within this timeout when it is longer (ia_search_full_text and ia_find_snapshots history use the full call deadline).',
     ),
   maxSnapshotChars: z.coerce
     .number()

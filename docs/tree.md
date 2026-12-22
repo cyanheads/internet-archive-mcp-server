@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-12-16 21:39:19
+Generated on: 2026-12-22 14:19:35
 
 ```text
 internet-archive-mcp-server/
@@ -177,15 +177,18 @@ internet-archive-mcp-server/
 │   │   │   ├── item-reference.ts
 │   │   │   ├── manifest.ts
 │   │   │   ├── read-text-page.ts
+│   │   │   ├── scan-page.ts
 │   │   │   └── types.ts
 │   │   ├── archive-search/
 │   │   │   ├── archive-search-service.ts
 │   │   │   ├── full-text.ts
 │   │   │   ├── ignored-search-term.ts
 │   │   │   ├── language-spellings.ts
-│   │   │   └── types.ts
+│   │   │   ├── types.ts
+│   │   │   └── without-favorites.ts
 │   │   ├── wayback/
 │   │   │   ├── cdx-page.ts
+│   │   │   ├── cdx-path-filter.ts
 │   │   │   ├── html-charset.ts
 │   │   │   ├── read-replay.ts
 │   │   │   ├── replay-page.ts
@@ -215,10 +218,12 @@ internet-archive-mcp-server/
 │   │   ├── archive-metadata-failures.int.test.ts
 │   │   ├── call-deadline-config.int.test.ts
 │   │   ├── ia-get-item-contract.int.test.ts
+│   │   ├── ia-get-text-leaf.int.test.ts
 │   │   ├── ia-search-full-text-contract.int.test.ts
 │   │   ├── ia-search-inside-contract.int.test.ts
 │   │   ├── ia-search-items-contract.int.test.ts
-│   │   └── wayback-contract.int.test.ts
+│   │   ├── wayback-contract.int.test.ts
+│   │   └── wayback-history.int.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   │   └── ia-item.resource.test.ts
@@ -227,6 +232,7 @@ internet-archive-mcp-server/
 │   ├── services/
 │   │   ├── archive-metadata-service.test.ts
 │   │   ├── call-deadline.test.ts
+│   │   ├── cdx-path-filter.test.ts
 │   │   ├── html-text.test.ts
 │   │   ├── item-reference.test.ts
 │   │   ├── language-spellings.test.ts
@@ -241,6 +247,7 @@ internet-archive-mcp-server/
 │   ├── smoke/
 │   │   └── definitions.smoke.test.ts
 │   └── tools/
+│       ├── definition-language.test.ts
 │       ├── ia-find-snapshots.tool.test.ts
 │       ├── ia-get-item.tool.test.ts
 │       ├── ia-get-snapshot.tool.test.ts

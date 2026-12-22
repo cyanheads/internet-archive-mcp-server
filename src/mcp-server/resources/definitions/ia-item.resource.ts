@@ -17,7 +17,7 @@ export const iaItemResource = resource('ia://item/{identifier}', {
     identifier: z
       .string()
       .describe(
-        'Internet Archive item identifier, e.g. "prideprejudice00aust". Obtain from ia_search_items results. Identifiers are case-sensitive; when an item is not found and not dark, the server runs one lookup for an identifier differing only by letter case, reads it if a single match exists (returning the stored identifier), or lists candidates in the error recovery hint when several match.',
+        'Use a case-sensitive identifier from ia_search_items, such as "prideprejudice00aust". A unique case variant returns the stored spelling when the exact item is missing. The recovery hint lists multiple matches. Dark items are excluded from correction.',
       ),
   }),
 
@@ -32,7 +32,7 @@ export const iaItemResource = resource('ia://item/{identifier}', {
     {
       reason: 'archive_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Internet Archive Metadata API did not answer within the request timeout or the read's 55 s deadline (the request timeout when that is longer), could not be reached, answered HTTP 5xx after retries, 429, or another 4xx, or sent an unreadable response.",
+      when: 'The Archive timed out, was unreachable, refused or rate-limited the request, or returned an error or unreadable metadata. The usual read deadline is 55 s.',
       recovery:
         'The Internet Archive is temporarily unavailable or overloaded; read the resource again in a few minutes.',
       thrownBy: 'service',
