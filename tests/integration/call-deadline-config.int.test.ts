@@ -126,6 +126,26 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe.each([
+  [30_000, 31_000],
+  [10_000, 54_000],
+  [90_000, 89_000],
+])('CDX history with IA_REQUEST_TIMEOUT_MS=%i', (timeoutMs, delayMs) => {
+  withRequestTimeout(timeoutMs);
+  it('lets the page use the remaining call budget', async () => {
+    route(
+      isCdx,
+      answerAfter(delayMs, () => Response.json([])),
+    );
+    const { result, elapsedMs } = await runTimed(() =>
+      runToolContract(iaFindSnapshots, { url: 'example.com', mode: 'history' }),
+    );
+    expect(result.structuredContent).toMatchObject({ snapshots: [] });
+    expect(elapsedMs).toBe(delayMs);
+    expect(calls(isCdx)).toHaveLength(1);
+  });
+});
+
 describe('IA_REQUEST_TIMEOUT_MS=90000', () => {
   withRequestTimeout(90_000);
 

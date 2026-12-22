@@ -5,6 +5,7 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import type { CdxHistoryResult } from './types.js';
+import { waybackTimestamp } from './wayback-timestamp.js';
 
 /** Identity is required even for a revisit. The same record can travel in a wildcard cursor. */
 export const CdxRecord = z.object({
@@ -15,11 +16,18 @@ export const CdxRecord = z.object({
   digest: z.string().optional(),
   /** Compressed record size in bytes including headers, absent on some older records. */
   length: z.string().optional(),
+  first_timestamp: z.string().optional(),
+  last_timestamp: z.string().optional(),
+  capture_count: z.number().int().positive().optional(),
+  distinct_content_count: z.number().int().positive().optional(),
 });
 export type CdxRecord = z.infer<typeof CdxRecord>;
 
 /** Parse by the returned field order. Undefined means an unreadable listing, distinct from no hits. */
-export function readCdxPage(rows: string[][]): CdxHistoryResult | undefined {
+export function readCdxPage(
+  rows: string[][],
+  params: URLSearchParams,
+): CdxHistoryResult | undefined {
   const [header, ...body] = rows;
   if (!header) return { records: [] };
   const timestamp = header.indexOf('timestamp');
@@ -29,6 +37,13 @@ export function readCdxPage(rows: string[][]): CdxHistoryResult | undefined {
   const mime = header.indexOf('mimetype');
   const digest = header.indexOf('digest');
   const length = header.indexOf('length');
+  const grouped = params.get('collapse') === 'urlkey';
+  const reverse = params.get('sort') === 'reverse';
+  const end = header.indexOf('endtimestamp');
+  const countColumns = [
+    [header.indexOf('groupcount'), 'capture_count'],
+    [header.indexOf('uniqcount'), 'distinct_content_count'],
+  ] as const;
 
   // CDX puts a blank separator before its one-cell key. A final separator can also stand alone.
   let resumeKey: string | undefined;
@@ -51,6 +66,27 @@ export function readCdxPage(rows: string[][]): CdxHistoryResult | undefined {
       ...(row[length] && { length: row[length] }),
     });
     if (!record.success) return;
+    if (grouped) {
+      const data = record.data;
+      const opposite = row[end];
+      if (
+        opposite?.length === 14 &&
+        waybackTimestamp(opposite) === opposite &&
+        (reverse ? opposite <= data.timestamp : opposite >= data.timestamp)
+      ) {
+        data[reverse ? 'first_timestamp' : 'last_timestamp'] = opposite;
+      }
+      // A raw key may land inside the first group. Apply this before carrying any lookahead.
+      if (records.length || !params.has('resumeKey')) {
+        data[reverse ? 'last_timestamp' : 'first_timestamp'] = data.timestamp;
+        for (const [column, field] of countColumns) {
+          const value = row[column];
+          if (!value || !/^[1-9]\d{0,15}$/.test(value)) continue;
+          const count = Number(value);
+          if (Number.isSafeInteger(count)) data[field] = count;
+        }
+      }
+    }
     records.push(record.data);
   }
   return { records, ...(resumeKey && { resumeKey }) };

@@ -1,0 +1,373 @@
+/**
+ * @fileoverview Wayback direction, group completeness and replay instrumentation at the HTTP boundary.
+ * @module tests/integration/wayback-history.int.test
+ */
+import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import {
+  createFetchMock,
+  createInMemoryStorage,
+  createMockContext,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshots.tool.js';
+import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
+import { initWaybackService } from '@/services/wayback/wayback-service.js';
+
+const record = vi.hoisted(() => vi.fn());
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>();
+  return {
+    ...actual,
+    createHistogram: (name: string, _description: string, unit: string) => ({
+      record: (seconds: number, attrs: unknown) => record(name, unit, seconds, attrs),
+    }),
+  };
+});
+const http = createFetchMock();
+const url = 'https://example.com/';
+const timestamp = '20200101120000';
+const headers = {
+  'Memento-Datetime': 'Wed, 01 Jan 2020 12:00:00 GMT',
+  'Content-Type': 'text/html',
+};
+const history = (params: Record<string, unknown>, shared = createMockContext()) => {
+  const definition = {
+    ...iaFindSnapshots,
+    handler: (
+      input: Parameters<typeof iaFindSnapshots.handler>[0],
+      ctx: Parameters<typeof iaFindSnapshots.handler>[1],
+    ) => iaFindSnapshots.handler(input, { ...ctx, state: shared.state }),
+  };
+  return (args: Record<string, unknown>) =>
+    runToolContract(definition, { mode: 'history', url, ...params, ...args });
+};
+const text = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+  result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+beforeEach(() => {
+  http.reset();
+  http.install();
+  record.mockClear();
+  initWaybackService({ mcpServerVersion: '0.0.0-test' } as AppConfig, createInMemoryStorage());
+});
+afterEach(() => http.restore());
+
+it('keeps broad prefix, root, domain, query and literal stars unfiltered', async () => {
+  http.route({ match: () => true, respond: () => Response.json([]) });
+  for (const target of [
+    'host/docs*',
+    'host/*',
+    '*.example.org',
+    'host/docs/*?a=1',
+    'host/?a=/*',
+    'host/a*b',
+  ]) {
+    const result = await history({ url: target })({});
+    expect(result.structuredContent).toMatchObject({ snapshots: [] });
+    expect(new URL(http.calls.at(-1)!.request.url).searchParams.has('filter')).toBe(false);
+  }
+});
+
+it('records one duration per direct replay including redirects, method fallback and archived errors', async () => {
+  const replies = [
+    new Response(null, { status: 405 }),
+    new Response(null, {
+      status: 302,
+      headers: { location: 'https://web.archive.org/web/20200101120000/https://example.com/' },
+    }),
+    new Response('ok', { headers }),
+    new Response('oops', { status: 404, headers }),
+  ];
+  http.route({ match: () => true, respond: () => replies.shift()! });
+  const result = await runToolContract(iaFindSnapshots, {
+    url,
+    timestamp: '2020',
+    mode: 'closest',
+    order: 'newest',
+  });
+  const archived = await runToolContract(iaGetSnapshot, { url, timestamp, as_archived: true });
+  expect(archived.isError, text(archived)).toBeFalsy();
+  expect(record.mock.calls).toEqual(
+    [405, 302, 200, 404].map((status, i) => [
+      'http.client.request.duration',
+      's',
+      expect.any(Number),
+      {
+        'server.address': 'web.archive.org',
+        'http.request.method': i ? 'GET' : 'HEAD',
+        'http.response.status_code': status,
+      },
+    ]),
+  );
+  expect(result.structuredContent).toMatchObject({
+    notice: expect.stringContaining('ignores order'),
+  });
+  expect(text(result)).toContain('ignores order');
+});
+
+it.each([true, false])(
+  'records no status when no headers arrive (cancelled %s)',
+  async (cancel) => {
+    const controller = new AbortController();
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        if (request.method !== 'HEAD') return new Response(null, { status: 403 });
+        if (cancel) controller.abort();
+        throw new TypeError('offline');
+      },
+    });
+    const result = await runToolContract(
+      iaFindSnapshots,
+      { mode: 'closest', url },
+      { context: { signal: controller.signal } },
+    );
+    expect(result.isError).toBe(true);
+    expect(record.mock.calls).toEqual([
+      [
+        'http.client.request.duration',
+        's',
+        expect.any(Number),
+        { 'server.address': 'web.archive.org', 'http.request.method': 'HEAD' },
+      ],
+    ]);
+  },
+);
+
+it.each(['*.example.org', 'host/docs/*'])('rejects newest on %s before HTTP', async (target) => {
+  const result = await history({ url: target })({ order: 'newest' });
+  expect(result.structuredContent).toMatchObject({
+    error: {
+      data: { reason: 'wildcard_url', recovery: { hint: expect.stringContaining('exact URL') } },
+    },
+  });
+  expect(text(result)).toContain('exact URL');
+  expect(http.calls).toHaveLength(0);
+});
+
+it.each([
+  ['host/docs/*', 'docs-old', false],
+  ['host/docs/*', 'docs%2Ehtm', false],
+  ['host/docs/*', 'Docs', true],
+  ['host/docs/*', 'docs?view=all', true],
+  ['host/docs/*', 'docs%252Fchapter', true],
+  ['host/Café/*', 'caf%C3%A9/intro', true],
+  ['host/Café/*', 'caf%C3%A9s', false],
+  ['host/docs*', 'docs-old', true],
+  ['host/*', 'docs-old', true],
+] as const)('resumes a legacy %s cursor ending with %s', async (target, path, keep) => {
+  const ctx = createMockContext();
+  const resume_key = `ia-history-v1/${crypto.randomUUID()}`;
+  const original = `https://host/${path}`;
+  await ctx.state.set(resume_key, {
+    url: target,
+    collapse: 'urlkey',
+    carried: { timestamp, original },
+  });
+  const result = await history({ url: target }, ctx)({ resume_key, order: 'oldest' });
+  const data = iaFindSnapshots.output.parse(result.structuredContent);
+  expect(data.snapshots.map((s) => s.original_url)).toEqual(keep ? [original] : []);
+  expect(text(result).includes(original)).toBe(keep);
+  expect(data.resume_key).toBeUndefined();
+  expect(http.calls).toHaveLength(0);
+});
+
+it('fills a legacy sibling’s slot from the following CDX key without restarting', async () => {
+  const ctx = createMockContext();
+  const resume_key = `ia-history-v1/${crypto.randomUUID()}`;
+  const target = 'host/docs/*';
+  await ctx.state.set(resume_key, {
+    url: target,
+    collapse: 'urlkey',
+    carried: { timestamp, original: 'https://host/docs-old' },
+    cdxResumeKey: 'FOLLOW',
+  });
+  http.route({
+    match: () => true,
+    respond: () =>
+      Response.json([
+        ['original', 'timestamp'],
+        ['https://host/docs/one', timestamp],
+      ]),
+  });
+  const result = await history({ url: target, limit: 1 }, ctx)({ resume_key });
+  const data = iaFindSnapshots.output.parse(result.structuredContent);
+  expect(data.snapshots.map((s) => s.original_url)).toEqual(['https://host/docs/one']);
+  expect(text(result)).toContain('https://host/docs/one');
+  expect(text(result)).not.toContain('docs-old');
+  expect(data.resume_key).toBeUndefined();
+  expect(http.calls).toHaveLength(1);
+  const q = new URL(http.calls[0]!.request.url).searchParams;
+  expect(q.get('resumeKey')).toBe('FOLLOW');
+  expect(q.get('limit')).toBe('2');
+  expect(q.get('filter')).toBe('urlkey:[^)]*\\)/docs(?:$|[/?]).*');
+});
+
+it('retains a complete carried group, then carries a partial group without its counts', async () => {
+  const end = '20200102120000';
+  const header = ['original', 'timestamp', 'endtimestamp', 'groupcount', 'uniqcount'];
+  const row = (name: string) => [url + name, timestamp, end, '5', '2'];
+  http.route({
+    match: () => true,
+    respond: (r) =>
+      Response.json(
+        new URL(r.url).searchParams.has('resumeKey')
+          ? [header, row('c')]
+          : [header, row('a'), row('b'), [], ['K']],
+      ),
+  });
+  const page = history({ url: 'host/docs/*', limit: 1 });
+  let next = await page({ collapse: 'urlkey', status_filter: '200', mimetype_filter: 'text/html' });
+  for (const name of ['a', 'b', 'c']) {
+    const complete = name !== 'c';
+    expect(next.structuredContent).toMatchObject({
+      snapshots: [
+        {
+          original_url: url + name,
+          last_timestamp: end,
+          ...(complete
+            ? { capture_count: 5, distinct_content_count: 2, first_timestamp: timestamp }
+            : {}),
+        },
+      ],
+    });
+    expect(text(next)).toContain(end);
+    expect(text(next).includes('**Captures:** 5')).toBe(complete);
+    expect(text(next).includes('**Distinct content:** 2')).toBe(complete);
+    expect(text(next).includes(`**First capture:** ${timestamp}`)).toBe(complete);
+    if (!complete) {
+      expect(iaFindSnapshots.output.parse(next.structuredContent).snapshots).toEqual([
+        {
+          timestamp,
+          replay_url: `https://web.archive.org/web/${timestamp}/${url}${name}`,
+          original_url: url + name,
+          last_timestamp: end,
+        },
+      ]);
+      break;
+    }
+    next = await page({
+      resume_key: iaFindSnapshots.output.parse(next.structuredContent).resume_key,
+    });
+  }
+  expect(http.calls).toHaveLength(2);
+  for (const c of http.calls) {
+    const q = new URL(c.request.url).searchParams;
+    expect(q.get('fl')).toContain('endtimestamp,groupcount,uniqcount');
+    expect(q.getAll('filter')).toEqual([
+      'statuscode:200',
+      'mimetype:(?i)text/html(?:$|;)',
+      'urlkey:[^)]*\\)/docs(?:$|[/?]).*',
+    ]);
+  }
+});
+
+it('maps reverse group endpoints independently of sparse counts and preserves the representative', async () => {
+  const first = '20191231120000';
+  const header = ['original', 'timestamp', 'endtimestamp', 'groupcount', 'uniqcount'];
+  http.route({
+    match: () => true,
+    respond: () =>
+      Response.json([
+        header,
+        [url, timestamp, first, '-', '3'],
+        [url, timestamp, '20190230000000', '12', 'NaN'],
+        [url, timestamp, '-', '9007199254740992'],
+      ]),
+  });
+  const page = history({ collapse: 'urlkey', order: 'newest' });
+  const result = await page({});
+  const base = {
+    timestamp,
+    replay_url: `https://web.archive.org/web/${timestamp}/${url}`,
+    original_url: url,
+    last_timestamp: timestamp,
+  };
+  expect(iaFindSnapshots.output.parse(result.structuredContent).snapshots).toEqual([
+    { ...base, first_timestamp: first, distinct_content_count: 3 },
+    { ...base, capture_count: 12 },
+    base,
+  ]);
+  expect(text(result)).toContain(`**First capture:** ${first}`);
+  expect(text(result)).toContain('**Captures:** 12');
+  expect(text(result)).not.toMatch(/NaN|20190230000000|9007199254740992/);
+  const resumed = await page({ resume_key: 'RAW' });
+  expect(iaFindSnapshots.output.parse(resumed.structuredContent).snapshots[0]).toEqual({
+    timestamp,
+    original_url: url,
+    replay_url: base.replay_url,
+    first_timestamp: first,
+  });
+  expect(text(resumed)).toContain('can omit captures');
+});
+
+it.each(['digest', 'timestamp:14', 'timestamp:8', 'timestamp:0', 'urlkey'])(
+  'pages newest %s with inclusive seeks, retaining the original bounds',
+  async (collapse) => {
+    const input = ['4A', '3A', '3B', '3A', '3B', '2B', '2C', '1D'].map((x) => [
+      `2025010100000${x[0]}`,
+      url,
+      x[1]!,
+    ]);
+    const key = (row: string[]) =>
+      collapse === 'digest'
+        ? row[2]
+        : collapse === 'urlkey'
+          ? url
+          : row[0]!.slice(0, Number(collapse.split(':')[1]));
+    http.route({
+      match: () => true,
+      respond: (r) => {
+        const q = new URL(r.url).searchParams;
+        const rows = input.filter((row) => row[0]! <= q.get('to')!.padEnd(14, '9'));
+        return Response.json([
+          ['timestamp', 'original', 'digest'],
+          ...rows
+            .filter((row, i) => !i || key(rows[i - 1]!) !== key(row))
+            .slice(0, Number(q.get('limit'))),
+        ]);
+      },
+    });
+    const page = history({});
+    const query = {
+      order: 'newest',
+      collapse,
+      from: '2024',
+      to: '2025',
+      status_filter: '200',
+      mimetype_filter: 'text/html',
+    };
+    const all = await page(query);
+    const seen: unknown[] = [];
+    let next = await page({ ...query, limit: 1 });
+    for (let i = 0; i < 10; i++) {
+      expect(next.isError, text(next)).toBeFalsy();
+      const data = iaFindSnapshots.output.parse(next.structuredContent);
+      seen.push(...data.snapshots);
+      for (const row of data.snapshots) expect(text(next)).toContain(row.timestamp);
+      if (!data.resume_key) break;
+      if (i === 0) {
+        const conflict = await page({ resume_key: data.resume_key, order: 'oldest' });
+        expect(conflict.structuredContent).toMatchObject({
+          error: { data: { reason: 'resume_key_conflict' } },
+        });
+        expect(text(conflict)).toContain('conflicts with order');
+      }
+      next = await page({
+        resume_key: data.resume_key,
+        limit: i < 2 ? 1 : 2,
+        order: '',
+        to: '2025',
+      });
+    }
+    expect(seen).toEqual(iaFindSnapshots.output.parse(all.structuredContent).snapshots);
+    expect(seen).toHaveLength(collapse === 'digest' ? 6 : collapse === 'timestamp:14' ? 4 : 1);
+    for (const c of http.calls) {
+      const q = new URL(c.request.url).searchParams;
+      expect(q.get('sort')).toBe('reverse');
+      expect(q.get('from')).toBe('2024');
+      expect(q.getAll('filter')).toEqual(['statuscode:200', 'mimetype:(?i)text/html(?:$|;)']);
+      expect(q.has('resumeKey')).toBe(false);
+    }
+  },
+);

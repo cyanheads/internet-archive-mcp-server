@@ -1394,7 +1394,10 @@ describe('ia_find_snapshots history mode by media type (#81)', () => {
     const sent = calls(isCdx).map((c) => new URL(c.request.url).searchParams);
     expect(sent).toHaveLength(3);
     for (const params of sent) {
-      expect(params.getAll('filter')).toEqual(['mimetype:(?i)application/pdf(?:$|;)']);
+      expect(params.getAll('filter')).toEqual([
+        'mimetype:(?i)application/pdf(?:$|;)',
+        'urlkey:[^)]*\\)/wai/er/tests/xhtml/testfiles/resources(?:$|[/?]).*',
+      ]);
       expect(params.get('collapse')).toBe('urlkey');
       expect(params.get('limit')).toBe('5');
     }
@@ -1768,6 +1771,7 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
       snapshots: [
         {
           timestamp: '20150103131822',
+          first_timestamp: '20150103131822',
           replay_url: replay,
           statuscode: '200',
           mimetype: 'text/html',
@@ -1788,6 +1792,7 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
           `**Original URL:** [${PLAIN}](<${PLAIN}>)`,
           `**Digest:** ${D_ONNC}`,
           '**Record Length:** 3765',
+          '**First capture:** 20150103131822',
           '',
         ].join('\n'),
       },
@@ -3916,14 +3921,15 @@ describe('Wayback timeouts and network errors surface under the declared reason'
     ['headers never arrive', hang],
     ['the body stalls', stall('[["timestamp"')],
   ])('when %s', (_label, respond) => {
-    it('CDX history answers cdx_unavailable after one request, within one request timeout', async () => {
+    it('CDX history answers cdx_unavailable after one request at the call deadline', async () => {
       routeCdx(respond);
 
       const { result, elapsedMs } = await runTimed(history);
 
       expectDeclared(result, 'cdx_unavailable', hint(iaFindSnapshots.errors, 'cdx_unavailable'));
       expect(calls(isCdx)).toHaveLength(1);
-      expect(elapsedMs).toBeLessThanOrEqual(REQUEST_TIMEOUT_MS);
+      expect(elapsedMs).toBe(55_000);
+      expect(contentText(result)).toContain('55 s call deadline');
     });
 
     it('the Availability API answers availability_unavailable after one request, with no fallback', async () => {

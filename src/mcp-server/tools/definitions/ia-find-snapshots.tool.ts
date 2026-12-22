@@ -74,7 +74,7 @@ function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): str
 export const iaFindSnapshots = tool('ia_find_snapshots', {
   title: 'Find Wayback Machine Snapshots',
   description:
-    'Find Wayback Machine snapshots of a URL. Mode "closest" returns the single nearest capture of one exact URL to a given timestamp, or the latest capture when timestamp is omitted, regardless of HTTP status (including redirects and archived error pages), by sending HEAD to the Wayback replay (web/<timestamp>/<url>, or web/2/<url> when omitted, following Wayback redirects to the first answer carrying Memento-Datetime, and falling back to GET with the body cancelled unread on 405 or 501 without it). Only when the replay answers 408, 425, 429, or 5xx without Memento-Datetime, a 2xx without Memento-Datetime, times out, or cannot be reached does it fall back to the Availability API and then a CDX closest-capture query, which prefer 2xx captures and emit a notice that a nearer non-2xx capture may exist; a wildcard url, ending in "*" or starting with "*.", fails it as wildcard_url, since wildcards apply to history mode only. Mode "history" returns the full capture list via the CDX API — filterable by date range, HTTP status code, and media type (mimetype_filter "application/pdf" lists only PDF captures), collapsed by default to one capture per day (collapse "timestamp:8"); collapse "timestamp:14" lists one row per distinct capture second, "digest" one row each time the content changed, and "urlkey" one row per URL, for a url ending in "*", which lists every URL under that prefix. Use history mode to survey how a page changed over time; use closest mode when you need the snapshot nearest a specific date. History mode returns up to limit records (at most 10,000 per call); the resume_key a page returns continues the same listing, for a url ending in "*" or starting with "*." too, and expires after one hour. A history query that no capture matches returns an empty snapshots list and a notice saying why.',
+    'Find Wayback captures of a URL. Mode "closest" returns the nearest capture at any HTTP status, including redirects and archived errors, or the latest when undated. A notice warns when the result favors successful captures and a nearer non-2xx capture may exist. Use an exact URL here. A wildcard url, ending in "*" or starting with "*.", fails as wildcard_url. Mode "history" lists captures by date, status and media type. Daily collapse is the default. Choose "timestamp:14" for each distinct second, "digest" for changes or "urlkey" for one row per URL with available dates and counts. For the last successful capture by a date, use an exact URL with order "newest", to, status_filter "200" and limit 1. Continue with resume_key, even after a short page. History returns up to 10,000 rows per call and explains empty pages in notice.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -83,18 +83,18 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .trim()
       .min(1, 'Must not be blank — provide the URL to look up.')
       .describe(
-        'The URL to look up in the Wayback Machine. A Wayback capture URL — web.archive.org/web/<timestamp>/<url>, such as a replay_url — reads as the URL it archives: history mode lists that URL\'s captures, and closest mode looks up its timestamp, where a timestamp naming a different one fails as ambiguous_timestamp. Wildcards apply to history mode only: there a url ending in "*", such as "example.com/docs/*", lists the captures of every URL under that prefix, ordered by URL and then by time, and a url starting with "*.", such as "*.example.com", lists the captures of that domain and its subdomains, while closest mode fails either form as wildcard_url before any request. A "*" anywhere else is part of the URL in both modes. A wide prefix can run past the call deadline and fail as cdx_unavailable: narrow the prefix, or from and to.',
+        'Original URL or Wayback capture URL such as a replay_url. History lists the original URL’s captures. Closest uses the embedded timestamp unless a conflicting timestamp causes ambiguous_timestamp. Wildcards apply to history mode only. With a url ending in "*", results sort by URL then time. "example.com/docs/*" includes /docs and its descendants, while "example.com/docs*" also includes siblings like /docs-old. "*.example.com" covers the domain and subdomains. Use oldest order for either wildcard. Closest mode fails either form as wildcard_url. Other stars are literal. Narrow a slow prefix to a deeper path or shorter date range.',
       ),
     mode: z
       .enum(['closest', 'history'])
       .describe(
-        'Lookup mode: "closest" returns the single nearest snapshot of one exact URL to the given timestamp, or the latest capture when timestamp is omitted, regardless of HTTP status, and fails a wildcard url as wildcard_url; "history" returns the paginated full capture list via the CDX API, reading a url ending in "*" or starting with "*." as a wildcard.',
+        '"closest" finds one capture regardless of HTTP status and fails a wildcard url as wildcard_url. "history" lists matching captures in pages, including wildcard matches.',
       ),
     timestamp: z
       .string()
       .optional()
       .describe(
-        'Target timestamp for mode "closest": 1–14 digits — YYYYMMDDHHMMSS or a prefix of it, such as "20200615" — or an ISO 8601 date or UTC date-time such as "2020-06-15" or "2020-06-15T12:34:56Z". A shorter value names a period and resolves via the replay to the capture nearest its end regardless of HTTP status: "2015" can resolve to one from early January 2016. Omitted or blank, it is the timestamp of a Wayback capture URL passed as url, else the latest capture (via web/2/<url>). If the replay cannot answer and the lookup falls back to Availability/CDX, it prefers 2xx captures and says so in notice.',
+        'For closest mode, use 1–14 digits (YYYYMMDDHHMMSS or a prefix), an ISO 8601 date such as "2020-06-15" or a UTC date-time such as "2020-06-15T12:34:56Z". A prefix selects the capture nearest the period’s end. "2015" can reach January 2016. Omit or leave blank for the capture URL’s timestamp or, otherwise, the latest capture. Check notice for a preference for 2xx captures.',
       ),
     from: z
       .string()
@@ -134,6 +134,12 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .describe(
         'Filter CDX results to one media type (history mode only): "type/subtype" as CDX lists it, such as "application/pdf", matched in any case and whether or not CDX lists parameters after it, or "unk" for captures CDX recorded no usable type for. A recapture of unchanged content is a "warc/revisit" row, which a filter for the page\'s own type leaves out. It applies alongside status_filter, before the collapse: with collapse "urlkey", a url ending in "*" lists each URL under the prefix that has a capture of that type.',
       ),
+    order: z
+      .enum(['oldest', 'newest', ''])
+      .optional()
+      .describe(
+        'History lists oldest first by default. For an exact URL, newest lists the latest capture of each collapsed run first. Omit or leave blank to keep a cursor’s order.',
+      ),
     limit: pageSizeInput(LIMIT_CAP)
       .default(100)
       .describe(
@@ -149,13 +155,13 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       ])
       .optional()
       .describe(
-        'CDX collapse (history mode only): consecutive captures that share a key are listed once, as the first of them. "timestamp:N" keys on the first N timestamp digits (4=year, 6=month, 8=day, 10=hour): "timestamp:14" lists one row per distinct capture second, an N above 14 reads as 14, and "timestamp:0" lists only the first capture in range. "digest" keys on content: it lists the first capture in range and each capture whose digest differs from the one before it, so a change back to earlier content is listed as a change. "urlkey" lists one row per URL, its first capture in range: one row for an exact url, one per URL under a url ending in "*". status_filter applies before the collapse, so with "digest", status_filter "200" leaves out redirect captures, whose own digests otherwise list the page again after each one. Omitted or blank, it is "timestamp:8", one capture per day.',
+        'Group consecutive captures. The status_filter applies before the collapse. Omitted or blank means "timestamp:8" (daily). "timestamp:N" groups by the first N digits (4 year, 6 month, 10 hour, "timestamp:14" second), and an N above 14 reads as 14. "timestamp:0" lists only the first capture in range in the selected order. "digest" keys on content and starts a new row when earlier content returns. Use status_filter "200" to exclude redirects. "urlkey" lists one row per URL with dates and counts where known. Each group shows its first capture in the selected order, so newest gives the end of an unchanged run.',
       ),
     resume_key: z
       .string()
       .optional()
       .describe(
-        "Opaque pagination key from a previous history mode response. Pass this to continue from where the last page left off. A key this server issues, for an exact url or a wildcard one, expires after one hour and binds the URL and original filters; omit filters on continuation or repeat their original values. Page size may change. A wildcard url pages by CDX's own key beneath it, which can omit the row at a page boundary or return it as a later capture of the same URL. A raw CDX key — one returned when cursor storage is unavailable, as its notice says, or one this server did not issue — holds no query, so send the same url, collapse, from, to, status_filter, and mimetype_filter with it; it can omit captures at page boundaries.",
+        'Continue history with the same url. Server keys expire after one hour. Omit order and filters or repeat the original values. Page size can change. With a raw CDX key, including one returned when storage is unavailable, repeat url, order, collapse, from, to, status_filter and mimetype_filter. Wildcard and raw-key paging can skip a boundary capture or show a later capture of the same URL.',
       ),
   }),
 
@@ -165,6 +171,30 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
         z
           .object({
             timestamp: z.string().describe('Wayback timestamp in YYYYMMDDHHMMSS format.'),
+            first_timestamp: z
+              .string()
+              .optional()
+              .describe('Earliest matching capture of this URL (urlkey), when known.'),
+            last_timestamp: z
+              .string()
+              .optional()
+              .describe('Latest matching capture of this URL (urlkey), when known.'),
+            capture_count: z
+              .number()
+              .int()
+              .positive()
+              .optional()
+              .describe(
+                'Matching captures of this URL (urlkey), omitted for a potentially partial group.',
+              ),
+            distinct_content_count: z
+              .number()
+              .int()
+              .positive()
+              .optional()
+              .describe(
+                'Distinct digests reported by CDX for this URL (urlkey), omitted for a potentially partial group.',
+              ),
             replay_url: z.string().describe('Full Wayback Machine replay URL for this snapshot.'),
             statuscode: z
               .string()
@@ -215,7 +245,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .string()
       .optional()
       .describe(
-        "Fields ignored by the selected mode, in closest mode whether the lookup fell back from the replay to the 2xx-preferring Availability API / CDX lookup (meaning a nearer non-2xx capture may exist), why a history page holds no snapshots (no captures of the URL or under its wildcard, none matching the from, to, status_filter, or mimetype_filter sent, or none left past resume_key), pagination guidance, cap disclosure, which fields to repeat with a raw key or when a known continuation could not be recovered after a storage failure, or what CDX's own continuation can omit for a wildcard url or a raw CDX key, joined into one notice when several apply.",
+        'Explains ignored fields, a closest result that may favor a 2xx capture over a nearer non-2xx one, or why a history page is empty. Check for capped limits, continuation steps, storage failures and possible gaps at wildcard or raw-key page boundaries.',
       ),
   },
 
@@ -234,7 +264,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'An explicit URL or filter conflicts with the server history cursor.',
       recovery:
-        'Keep the original URL and omit collapse, from, to, status_filter, and mimetype_filter when continuing with resume_key, or restart without resume_key to change the query.',
+        'Keep the original URL and omit collapse, from, to, status_filter, mimetype_filter and order when continuing with resume_key, or restart without resume_key to change the query.',
       severity: 'warning',
       thrownBy: 'service',
     },
@@ -257,15 +287,15 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
     {
       reason: 'wildcard_url',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Closest mode: url (for a Wayback capture URL, the URL it archives) ends in "*" or starts with "*.", wildcard syntax only history mode reads; checked before any request.',
+      when: 'Closest mode or newest-first history received a URL ending in "*" or starting with "*.".',
       recovery:
-        'List the URLs the wildcard matches with history mode and collapse "urlkey" (one row per URL), then pass a row\'s original_url as url; a URL that itself ends in "*" is read only by ia_get_snapshot with a full 14-digit timestamp, such as the row\'s.',
+        'Use an exact URL. List the URLs the wildcard matches with history mode and collapse "urlkey" (one row per URL) in oldest order, then pass a row\'s original_url as url. A URL that itself ends in "*" is read only by ia_get_snapshot with a full 14-digit timestamp, such as the row\'s.',
       severity: 'warning',
     },
     {
       reason: 'no_snapshot_available',
       code: JsonRpcErrorCode.NotFound,
-      when: 'Closest mode: no capture exists near the requested timestamp (or at all when timestamp is omitted) — the replay answered 404, 403/410/451, another 4xx without Memento-Datetime, or ended in a redirect dead end without Memento-Datetime (none of which falls back), or the Availability/CDX fallback found no capture. Either mode: the Wayback Machine does not serve captures of this URL at all — the replay (without Memento-Datetime), CDX, or Availability API answered HTTP 403, 410, or 451, as it does for a site excluded from the archive.',
+      when: 'In closest mode, no nearby capture was available or a redirect led nowhere. In either mode, Wayback can refuse access to the URL, including excluded sites.',
       recovery:
         'Try a different timestamp or switch to history mode to discover what snapshots exist.',
       severity: 'warning',
@@ -274,15 +304,15 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
     {
       reason: 'cdx_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Wayback CDX API answered HTTP 5xx after retries or 429, refused the request with another 4xx, did not answer within the request timeout, could not be reached, returned an unreadable response, or did not finish within the call's 55 s deadline (the request timeout when that is longer); in closest mode, after falling back from the replay, the Availability API found no capture and the CDX closest-capture check it fell back to failed, did not complete in time, or had no time left.",
+      when: 'The history index was unavailable, rate-limited, refused the query, returned unreadable data or ran out of time. History may use the entire call deadline (normally 55 s). Closest mode can also fail here if no capture was found and the index could not complete the check.',
       recovery:
-        'The Wayback CDX API is temporarily overloaded or unreachable; retry in a few seconds. A query that keeps timing out needs a narrower from and to range or a smaller limit.',
+        'Retry in a few seconds. For repeated timeouts, narrow the from and to range, use a smaller limit or specify a deeper path for a broad wildcard.',
       thrownBy: 'service',
     },
     {
       reason: 'availability_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "Closest mode, after falling back from the replay: the Wayback Availability API answered HTTP 429, or 408, 425, or 5xx after retries, an unreadable response, or an error in place of a capture, and the CDX closest-capture check it fell back to failed too or had no time left within the call's 55 s deadline (the request timeout when that is longer); or the Availability API refused the request with another 4xx, did not answer within the request timeout or that deadline, or could not be reached, none of which falls back.",
+      when: 'Wayback could not complete the closest-capture lookup because of a refusal, rate limit, timeout, connection failure or unusable response. The usual call deadline is 55 s.',
       recovery:
         'Retry in a few seconds, or use history mode with from and to around the timestamp to list nearby captures.',
       thrownBy: 'service',
@@ -348,6 +378,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
         'mimetype_filter',
         'collapse',
         'resume_key',
+        'order',
       ] as const;
       const ignored = historyFields.filter((field) => input[field]?.trim());
       const notices: string[] = [];
@@ -383,6 +414,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       mimetypeFilter: input.mimetype_filter?.toLowerCase() || undefined,
       limit,
       collapse: collapseParam,
+      order: input.order || undefined,
       resumeKey: input.resume_key?.trim() || undefined,
     };
     const histResult = await svc.fetchHistory(query, ctx, deadline);
@@ -414,6 +446,10 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
     }
 
     const snapshots = histResult.records.map((r) => ({
+      ...(r.first_timestamp && { first_timestamp: r.first_timestamp }),
+      ...(r.last_timestamp && { last_timestamp: r.last_timestamp }),
+      ...(r.capture_count && { capture_count: r.capture_count }),
+      ...(r.distinct_content_count && { distinct_content_count: r.distinct_content_count }),
       timestamp: r.timestamp,
       replay_url: `${WAYBACK_WEB}/${r.timestamp}/${r.original}`,
       ...(r.statuscode && { statuscode: r.statuscode }),
@@ -442,6 +478,11 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
         lines.push(`**Original URL:** ${markdownLink(snap.original_url, snap.original_url)}`);
       if (snap.digest) lines.push(`**Digest:** ${escapeMarkdownInline(snap.digest)}`);
       if (snap.length) lines.push(`**Record Length:** ${escapeMarkdownInline(snap.length)}`);
+      if (snap.first_timestamp) lines.push(`**First capture:** ${snap.first_timestamp}`);
+      if (snap.last_timestamp) lines.push(`**Last capture:** ${snap.last_timestamp}`);
+      if (snap.capture_count) lines.push(`**Captures:** ${snap.capture_count}`);
+      if (snap.distinct_content_count)
+        lines.push(`**Distinct content:** ${snap.distinct_content_count}`);
       lines.push('');
     }
     if (result.resume_key) {

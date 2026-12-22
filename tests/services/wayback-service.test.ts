@@ -415,7 +415,7 @@ describe('WaybackService exact collapsed continuation', () => {
           requestedUrl(1).searchParams.get('limit'),
         ]).toEqual(['2', '1']);
         // The fallback gets what the lookahead left of the 55 s call deadline.
-        expect(fetchWithTimeout.mock.calls.map((c) => c[1])).toEqual([30_000, 15_000]);
+        expect(fetchWithTimeout.mock.calls.map((c) => c[1])).toEqual([55_000, 15_000]);
         expect(timeout).not.toHaveBeenCalled();
         for (const call of fetchWithTimeout.mock.calls) expect(call[3].signal).toBe(ctx.signal);
       } finally {
@@ -605,6 +605,65 @@ describe('WaybackService exact collapsed continuation', () => {
       limit: '6',
     });
   });
+
+  it('binds legacy cursors to oldest and rejects a conflicting direction before HTTP', async () => {
+    const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+    const resumeKey = `ia-history-v1/${crypto.randomUUID()}`;
+    const url = 'example.com';
+    await ctx.state.set(resumeKey, {
+      url,
+      collapse: 'timestamp:8',
+      nextTimestamp: '20150601000000',
+    });
+    const svc = buildService();
+    await expect(svc.fetchHistory({ url, resumeKey, order: 'newest' }, ctx)).rejects.toMatchObject({
+      data: { reason: 'resume_key_conflict' },
+    });
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+    fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER]));
+    await svc.fetchHistory({ url, resumeKey, order: 'oldest' }, ctx);
+    expect(requestedUrl(0).searchParams.get('from')).toBe('20150601000000');
+    expect(requestedUrl(0).searchParams.has('sort')).toBe(false);
+  });
+
+  it.each(['example.com', 'example.com/docs/*'])(
+    'repeats direction or path scope during raw-key recovery for %s',
+    async (url) => {
+      const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+      vi.spyOn(ctx.state, 'set').mockRejectedValue(
+        new McpError(JsonRpcErrorCode.ServiceUnavailable, 'storage down'),
+      );
+      const a = capture('20150403000000');
+      const b = capture('20150401000000');
+      fetchWithTimeout
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, b]))
+        .mockResolvedValueOnce(cdxResponse([CDX_HEADER, a, [], ['RAW']]));
+      const exact = url === 'example.com';
+      const result = await buildService().fetchHistory(
+        {
+          url,
+          order: exact ? 'newest' : 'oldest',
+          limit: 1,
+          statusFilter: '200',
+          mimetypeFilter: 'text/html',
+          to: '2015',
+        },
+        ctx,
+      );
+      expect(result.resumeKey).toBe('RAW');
+      expect(result.notice).toContain(exact ? 'order "newest"' : 'order "oldest"');
+      for (const index of [0, 1]) {
+        const q = requestedUrl(index).searchParams;
+        expect(q.get('sort')).toBe(exact ? 'reverse' : null);
+        expect(q.get('to')).toBe('2015');
+        expect(q.getAll('filter')).toEqual([
+          'statuscode:200',
+          'mimetype:(?i)text/html(?:$|;)',
+          ...(exact ? [] : ['urlkey:[^)]*\\)/docs(?:$|[/?]).*']),
+        ]);
+      }
+    },
+  );
 
   it('expires tenant-scoped cursors after one hour through the real serialized store', async () => {
     vi.useFakeTimers();

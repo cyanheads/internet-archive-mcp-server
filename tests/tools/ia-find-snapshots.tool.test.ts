@@ -1193,10 +1193,10 @@ describe('iaFindSnapshots', () => {
       const { url, mode } = iaFindSnapshots.input.shape;
 
       expect(iaFindSnapshots.description).toContain(
-        'a wildcard url, ending in "*" or starting with "*.", fails it as wildcard_url, since wildcards apply to history mode only',
+        'A wildcard url, ending in "*" or starting with "*.", fails as wildcard_url',
       );
       expect(url.description).toContain('Wildcards apply to history mode only');
-      expect(url.description).toContain('closest mode fails either form as wildcard_url');
+      expect(url.description).toContain('Closest mode fails either form as wildcard_url');
       expect(mode.description).toContain('fails a wildcard url as wildcard_url');
     });
 

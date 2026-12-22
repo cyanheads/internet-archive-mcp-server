@@ -17,6 +17,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import {
+  createHistogram,
   fetchWithTimeout,
   httpErrorFromResponse,
   isRecord,
@@ -38,6 +39,7 @@ import {
   waitPhrase,
 } from '../upstream-errors.js';
 import { CdxRecord, readCdxPage } from './cdx-page.js';
+import { cdxPathFilter, isCdxPathSibling } from './cdx-path-filter.js';
 import { type ReplayOptions, readReplay } from './read-replay.js';
 import type { ReplayResult } from './replay-page.js';
 import type {
@@ -56,6 +58,7 @@ export interface FetchHistoryParams {
   limit?: number | undefined;
   /** A lowercased media type, `type/subtype` or `unk`, sent as a CDX `mimetype` filter. */
   mimetypeFilter?: string | undefined;
+  order?: 'oldest' | 'newest' | undefined;
   resumeKey?: string | undefined;
   statusFilter?: string | undefined;
   to?: string | undefined;
@@ -145,6 +148,11 @@ const CDX_BASE = 'https://web.archive.org/cdx/search/cdx';
 const WAYBACK_ORIGIN = 'https://web.archive.org';
 const WAYBACK_FETCH_BASE = `${WAYBACK_ORIGIN}/web`;
 const CDX_FIELDS = 'timestamp,statuscode,mimetype,original,digest,length';
+const replayDuration = createHistogram(
+  'http.client.request.duration',
+  'Duration of outbound HTTP requests',
+  's',
+);
 
 /** Cursor keys use the tenant-scoped store; expiry is in seconds. */
 const HISTORY_CURSOR_PREFIX = 'ia-history-v1/';
@@ -198,8 +206,9 @@ const DigestResume = z.object({
 });
 type DigestResume = z.infer<typeof DigestResume>;
 
-/** The query a server history cursor continues, with the collapse it applied and `from` as sent. */
+/** The query a server history cursor continues. A missing order means oldest, including legacy keys. */
 const HistoryQuery = z.object({
+  order: z.enum(['oldest', 'newest']).optional(),
   url: z.string(),
   collapse: z.string(),
   from: z.string().optional(),
@@ -233,14 +242,16 @@ const BOUND_FIELDS = [
   ['to', 'to'],
   ['statusFilter', 'status_filter'],
   ['mimetypeFilter', 'mimetype_filter'],
+  ['order', 'order'],
 ] as const satisfies readonly (readonly [keyof HistoryQuery, string])[];
 
-/** The query a cursor stores: `query` with the collapse it applied, and `from` as first sent. */
-function historyQuery(query: FetchHistoryParams, from: string | undefined): HistoryQuery {
+/** The query a cursor stores, preserving the original bounds apart from the seek. */
+function historyQuery(query: FetchHistoryParams): HistoryQuery {
   return {
     url: query.url,
+    ...(query.order && { order: query.order }),
     collapse: query.collapse ?? 'timestamp:8',
-    ...(from && { from }),
+    ...(query.from && { from: query.from }),
     ...(query.to && { to: query.to }),
     ...(query.statusFilter && { statusFilter: query.statusFilter }),
     ...(query.mimetypeFilter && { mimetypeFilter: query.mimetypeFilter }),
@@ -274,7 +285,8 @@ async function readHistoryCursor(
       ...ctx.recoveryFor('invalid_resume_key'),
     });
   for (const [field, input] of BOUND_FIELDS) {
-    if (params[field] !== undefined && params[field] !== stored[field]) {
+    const bound = field === 'order' ? (stored.order ?? 'oldest') : stored[field];
+    if (params[field] !== undefined && params[field] !== bound) {
       throw validationError(`resume_key conflicts with ${input}.`, {
         reason: 'resume_key_conflict',
         ...ctx.recoveryFor('resume_key_conflict'),
@@ -343,7 +355,7 @@ export const WILDCARD_READING = {
 
 /**
  * The rows of a resumed `digest` page from its lookahead row on. CDX restarts the collapse at the
- * page's `from`, the lookahead's second, so it first re-lists the rows of the listing at that second
+ * page's seek bound, the lookahead's second, so it first re-lists the rows of the listing at that second
  * which earlier pages returned, preceded by a capture the unpaged listing collapsed whenever one
  * shares that second: the lookahead's digest, which differs from the row before it in the listing,
  * tells whether that capture is there. Dropping by count rather than by the first row carrying the
@@ -735,7 +747,7 @@ export class WaybackService {
     deadline: CallDeadline,
   ): Promise<CdxHistoryResult> {
     let query = params;
-    let originalBounds = params.from;
+    let original = params;
     let digestResume: (DigestResume & { timestamp: string }) | undefined;
     const token = params.resumeKey;
     const serverCursor = token?.startsWith(HISTORY_CURSOR_PREFIX);
@@ -749,20 +761,30 @@ export class WaybackService {
           'carried' in stored ? stored.carried : undefined,
         );
       }
-      originalBounds = stored.from;
+      original = stored;
       if (stored.digestResume)
         digestResume = { ...stored.digestResume, timestamp: stored.nextTimestamp };
-      query = { ...stored, limit: params.limit, from: stored.nextTimestamp };
+      query = {
+        ...stored,
+        limit: params.limit,
+        [stored.order === 'newest' ? 'to' : 'from']: stored.nextTimestamp,
+      };
     }
     const collapse = query.collapse ?? 'timestamp:8';
     const exact = cdxMatchType(query.url) === 'exact';
+    if (!exact && query.order === 'newest') {
+      throw validationError(
+        'Newest-first history requires an exact URL because wildcard listings sort by URL first.',
+        { reason: 'wildcard_url', ...ctx.recoveryFor('wildcard_url') },
+      );
+    }
     if ((token && !serverCursor) || !ctx.state) {
       const result = await this.historyPage(query, ctx, deadline);
       const notice = exact ? LEGACY_HISTORY_NOTICE : WILDCARD_HISTORY_NOTICE;
       if (!ctx.state && result.resumeKey) {
         return {
           ...result,
-          notice: storageFallbackNotice(historyQuery(query, query.from), notice),
+          notice: storageFallbackNotice(historyQuery(query), notice),
         };
       }
       return { ...result, ...((token || result.resumeKey) && { notice }) };
@@ -783,7 +805,7 @@ export class WaybackService {
       };
     const returned = records.slice(0, limit);
     // Preserve original bounds in the cursor, separately from the inclusive seek bound.
-    const bound = historyQuery(query, originalBounds);
+    const bound = historyQuery(original);
     const key = await storeHistoryCursor(
       {
         ...bound,
@@ -824,14 +846,14 @@ export class WaybackService {
     deadline: CallDeadline,
     carried?: CdxRecord,
   ): Promise<CdxHistoryResult> {
-    const prefix = carried ? [carried] : [];
+    const prefix = carried && !isCdxPathSibling(query.url, carried.original) ? [carried] : [];
     if (carried && !query.resumeKey) return { records: prefix, notice: WILDCARD_HISTORY_NOTICE };
 
     const slots = (query.limit ?? 100) - prefix.length;
     const page = await this.historyPage({ ...query, limit: slots + 1 }, ctx, deadline);
     const extra = page.records[slots];
     const records = prefix.concat(page.records.slice(0, slots));
-    const bound = historyQuery(query, query.from);
+    const bound = historyQuery(query);
     let cursor: HistoryCursor;
     if (extra) cursor = { ...bound, carried: extra, cdxResumeKey: page.resumeKey };
     else if (page.resumeKey) cursor = { ...bound, cdxResumeKey: page.resumeKey };
@@ -905,24 +927,30 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
   ): Promise<CdxHistoryResult> {
-    return this.retry(CDX_API, ctx, deadline, (limits) => {
-      const qp = new URLSearchParams({
-        url: params.url,
-        output: 'json',
-        fl: CDX_FIELDS,
-        collapse: params.collapse ?? 'timestamp:8',
-        limit: String(params.limit ?? 100),
-        showResumeKey: 'true',
-      });
-      if (params.from) qp.set('from', params.from);
-      if (params.to) qp.set('to', params.to);
-      // CDX ANDs its filters, so each is a separate `filter` parameter.
-      if (params.statusFilter) qp.append('filter', `statuscode:${params.statusFilter}`);
-      if (params.mimetypeFilter) qp.append('filter', cdxMimetypeFilter(params.mimetypeFilter));
-      if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
-
-      return this.queryCdx(qp, ctx, limits);
+    const qp = new URLSearchParams({
+      url: params.url,
+      output: 'json',
+      fl:
+        params.collapse === 'urlkey'
+          ? `${CDX_FIELDS},endtimestamp,groupcount,uniqcount`
+          : CDX_FIELDS,
+      collapse: params.collapse ?? 'timestamp:8',
+      limit: String(params.limit ?? 100),
+      showResumeKey: 'true',
     });
+    if (params.from) qp.set('from', params.from);
+    if (params.to) qp.set('to', params.to);
+    if (params.order === 'newest') qp.set('sort', 'reverse');
+    // CDX ANDs its filters, so each is a separate `filter` parameter.
+    if (params.statusFilter) qp.append('filter', `statuscode:${params.statusFilter}`);
+    if (params.mimetypeFilter) qp.append('filter', cdxMimetypeFilter(params.mimetypeFilter));
+    const pathFilter = cdxPathFilter(params.url);
+    if (pathFilter) qp.append('filter', pathFilter);
+    if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
+
+    return this.retry(CDX_API, ctx, deadline, ({ signal }) =>
+      this.queryCdx(qp, ctx, { signal, timeoutMs: deadline.remainingMs() }),
+    );
   }
 
   /**
@@ -1457,7 +1485,7 @@ export class WaybackService {
         declaredReason(CDX_API, ctx),
       );
     }
-    const page = readCdxPage(rows);
+    const page = readCdxPage(rows, params);
     if (!page) {
       throw serviceUnavailable(
         `${CDX_API.name} returned an unreadable listing. Each capture needs a 14-digit timestamp and a nonblank original URL.`,
@@ -1640,6 +1668,8 @@ export class WaybackService {
       }
       return networkFailure(error);
     };
+    const started = performance.now();
+    let statusCode: number | undefined;
     try {
       const response = await fetch(url, {
         method,
@@ -1648,6 +1678,7 @@ export class WaybackService {
         signal: fetchSignal,
       });
       const { status } = response;
+      statusCode = status;
       const isArchivedError =
         acceptArchivedError &&
         status >= 400 &&
@@ -1692,6 +1723,11 @@ export class WaybackService {
       throw classify(error);
     } finally {
       if (!deadlineFollowsBody) clearTimeout(timeoutId);
+      replayDuration.record((performance.now() - started) / 1000, {
+        'http.request.method': method,
+        'server.address': new URL(url).hostname,
+        ...(statusCode && { 'http.response.status_code': statusCode }),
+      });
     }
   }
 
