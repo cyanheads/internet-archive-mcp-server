@@ -45,8 +45,8 @@ const phraseOf = (find: string): Phrase => {
 };
 
 /** Every scalar value, surrogates skipped. */
-function* allCodePoints(from = 0): Generator<number> {
-  for (let cp = from; cp <= 0x10ffff; cp++) {
+function* allCodePoints(from = 0, end = 0x110000): Generator<number> {
+  for (let cp = from; cp < end; cp++) {
     if (cp === 0xd800) cp = 0xe000;
     yield cp;
   }
@@ -77,43 +77,23 @@ describe('foldCodePoint', () => {
     expect(foldCodePoint(x) === foldCodePoint(y)).toBe(together);
   });
 
-  it('leaves every code point at or past U+20000 without a case mapping', () => {
-    for (const cp of allCodePoints(0x20000)) {
+  const planes = Array.from({ length: 17 }, (_, plane) => plane);
+
+  it.each(planes.slice(2))('has no case mappings in Unicode plane %i', (plane) => {
+    for (const cp of allCodePoints(plane * 0x10000, (plane + 1) * 0x10000)) {
       const c = String.fromCodePoint(cp);
       if (c.toLowerCase() !== c || c.toUpperCase() !== c) throw new Error(`U+${cp.toString(16)}`);
     }
   });
 
-  it('partitions the cased code points exactly as the iu flags do, folds the 16 quote and dash variants to ASCII, and folds every other code point to itself', () => {
-    const punctuationFolds = new Map<number, number>([
-      [0x2018, 0x0027],
-      [0x2019, 0x0027],
-      [0x201a, 0x0027],
-      [0x201b, 0x0027],
-      [0x02bc, 0x0027],
-      [0x201c, 0x0022],
-      [0x201d, 0x0022],
-      [0x201e, 0x0022],
-      [0x201f, 0x0022],
-      [0x2010, 0x002d],
-      [0x2011, 0x002d],
-      [0x2012, 0x002d],
-      [0x2013, 0x002d],
-      [0x2014, 0x002d],
-      [0x2015, 0x002d],
-      [0x2212, 0x002d],
-    ]);
-    expect(punctuationFolds.size).toBe(16);
-    for (const cp of punctuationFolds.keys()) {
-      expect(cp).toBeLessThanOrEqual(0xffff);
-      expect(isWhiteSpace(cp)).toBe(false);
-    }
+  // The remaining planes are checked independently above. Keep one oracle across plane boundaries.
+  const cased: number[] = [];
+  for (const cp of allCodePoints(0, 0x20000)) {
+    const c = String.fromCodePoint(cp);
+    if (c.toLowerCase() !== c || c.toUpperCase() !== c) cased.push(cp);
+  }
 
-    const cased: number[] = [];
-    for (const cp of allCodePoints()) {
-      const c = String.fromCodePoint(cp);
-      if (c.toLowerCase() !== c || c.toUpperCase() !== c) cased.push(cp);
-    }
+  it('partitions the cased code points exactly as the iu flags do', () => {
     const all = String.fromCodePoint(...cased);
     const byFold = new Map<number, number[]>();
     for (const cp of cased) {
@@ -126,25 +106,57 @@ describe('foldCodePoint', () => {
       );
       expect(byFold.get(foldCodePoint(cp)), `U+${cp.toString(16)}`).toEqual(underIu);
     }
+  });
 
-    const anyCased = new RegExp(`[${cased.map((cp) => `\\u{${cp.toString(16)}}`).join('')}]`, 'iu');
-    const casedSet = new Set(cased);
-    for (const cp of allCodePoints()) {
-      if (casedSet.has(cp)) {
-        if (punctuationFolds.has(cp)) throw new Error(`U+${cp.toString(16)} is cased`);
-        continue;
-      }
-      if (anyCased.test(String.fromCodePoint(cp))) {
-        throw new Error(`U+${cp.toString(16)} shares a case class`);
-      }
-      const expected = punctuationFolds.get(cp) ?? cp;
-      if (foldCodePoint(cp) !== expected) {
-        throw new Error(
-          `U+${cp.toString(16)} folded to U+${foldCodePoint(cp).toString(16)}, expected U+${expected.toString(16)}`,
-        );
-      }
+  const punctuationFolds = new Map<number, number>([
+    [0x2018, 0x0027],
+    [0x2019, 0x0027],
+    [0x201a, 0x0027],
+    [0x201b, 0x0027],
+    [0x02bc, 0x0027],
+    [0x201c, 0x0022],
+    [0x201d, 0x0022],
+    [0x201e, 0x0022],
+    [0x201f, 0x0022],
+    [0x2010, 0x002d],
+    [0x2011, 0x002d],
+    [0x2012, 0x002d],
+    [0x2013, 0x002d],
+    [0x2014, 0x002d],
+    [0x2015, 0x002d],
+    [0x2212, 0x002d],
+  ]);
+
+  it('maps only non-whitespace BMP variants to ASCII punctuation', () => {
+    expect(punctuationFolds.size).toBe(16);
+    for (const cp of punctuationFolds.keys()) {
+      expect(cp).toBeLessThanOrEqual(0xffff);
+      expect(isWhiteSpace(cp)).toBe(false);
     }
   });
+
+  const anyCased = new RegExp(`[${cased.map((cp) => `\\u{${cp.toString(16)}}`).join('')}]`, 'iu');
+  const casedSet = new Set(cased);
+  it.each(planes)(
+    'folds only the 16 punctuation variants among uncased scalars in plane %i',
+    (plane) => {
+      for (const cp of allCodePoints(plane * 0x10000, (plane + 1) * 0x10000)) {
+        if (casedSet.has(cp)) {
+          if (punctuationFolds.has(cp)) throw new Error(`U+${cp.toString(16)} is cased`);
+          continue;
+        }
+        if (anyCased.test(String.fromCodePoint(cp))) {
+          throw new Error(`U+${cp.toString(16)} shares a case class`);
+        }
+        const expected = punctuationFolds.get(cp) ?? cp;
+        if (foldCodePoint(cp) !== expected) {
+          throw new Error(
+            `U+${cp.toString(16)} folded to U+${foldCodePoint(cp).toString(16)}, expected U+${expected.toString(16)}`,
+          );
+        }
+      }
+    },
+  );
 });
 
 describe('isWhiteSpace', () => {
