@@ -60,6 +60,11 @@ type Frame =
       hasMember: boolean;
       kind: 'field';
       start: number | undefined;
+      first?: Finding;
+      previous?: Finding | undefined;
+      required?: Finding | undefined;
+      operator?: 'AND' | 'OR' | undefined;
+      malformed?: boolean;
     };
 
 interface Finding {
@@ -103,12 +108,17 @@ function isClosingDelimiter(code: number): boolean {
  * - an entire punctuation- or symbol-only query when `filtered` is true;
  * - a signed (`+`/`-`) or unsigned clause on `ANALYZED_FIELDS` at top level or inside parens;
  * - a grouped value on `ANALYZED_FIELDS` when every non-operator (`AND`/`OR`/`NOT`) member is ignored;
+ * - in Advanced Search, an ignored operand of explicit or implicit AND within such a group;
  * - an unfielded quoted ignored term when `filtered` is true or another clause is present.
  *
  * Leaves empty quotes (`""`), non-analyzed field groups, `[...]`/`{...}` ranges, quoted-term
  * proximity/boost suffixes (`~`/`^`), unclosed quotes/ranges, and unbalanced parentheses to upstream.
  */
-export function ignoredSearchTerm(query: string, filtered: boolean): string | undefined {
+export function ignoredSearchTerm(
+  query: string,
+  filtered: boolean,
+  index: 'advanced' | 'full-text' = 'advanced',
+): string | undefined {
   const len = query.length;
   if (filtered && len > 0) {
     const quoted = len >= 2 && query.charCodeAt(0) === QUOTE && query.charCodeAt(len - 1) === QUOTE;
@@ -195,10 +205,15 @@ export function ignoredSearchTerm(query: string, filtered: boolean): string | un
     }
   };
 
-  const noteTerm = (top: Frame | undefined, ignored: boolean): void => {
+  const noteTerm = (top: Frame | undefined, ignored?: Finding): void => {
     if (top?.kind === 'field') {
+      // An AND binds its two neighbors. OR alone never makes an ignored alternative required.
+      if (top.hasMember && top.operator !== 'OR') top.required ??= top.previous ?? ignored;
+      top.operator = undefined;
+      top.previous = ignored;
       top.hasMember = true;
-      if (!ignored) top.allIgnored = false;
+      if (ignored) top.first ??= ignored;
+      else top.allIgnored = false;
     } else {
       clauseCount++;
     }
@@ -241,13 +256,16 @@ export function ignoredSearchTerm(query: string, filtered: boolean): string | un
       const end = i;
       if (frame.kind === 'field') {
         const ignored = frame.hasMember && frame.allIgnored;
+        const malformed = frame.malformed || frame.operator !== undefined || !frame.hasMember;
         if (frame.start !== undefined) {
           if (ignored) recordFieldIgnored(frame.start, end);
+          else if (index === 'advanced' && !malformed) firstIgnored ??= frame.required;
         } else {
           const parent = stack.at(-1);
           if (parent?.kind === 'field') {
-            parent.hasMember = true;
-            if (!ignored) parent.allIgnored = false;
+            if (malformed) parent.malformed = true;
+            noteTerm(parent, ignored ? frame.first : undefined);
+            if (!ignored) parent.required ??= frame.required;
           }
         }
       }
@@ -256,7 +274,8 @@ export function ignoredSearchTerm(query: string, filtered: boolean): string | un
 
     if (code === RBRACKET || code === RBRACE) {
       i++;
-      noteTerm(top, false);
+      if (top?.kind === 'field') top.malformed = true;
+      noteTerm(top);
       continue;
     }
 
@@ -281,7 +300,7 @@ export function ignoredSearchTerm(query: string, filtered: boolean): string | un
 
     if (next === LBRACKET || next === LBRACE) {
       if (!readRange()) return undefined;
-      noteTerm(top, false);
+      noteTerm(top);
       continue;
     }
 
@@ -293,21 +312,29 @@ export function ignoredSearchTerm(query: string, filtered: boolean): string | un
         !suffixed &&
         (top?.kind === 'field' || firstUnfielded === undefined) &&
         isIgnoredValue(inner, true);
-      noteTerm(top, ignored);
-      if (top?.kind !== 'field' && ignored && firstUnfielded === undefined) {
-        firstUnfielded = { start: clauseStart, term: query.slice(clauseStart, i) };
-      }
+      if (inner === '' && top?.kind === 'field') top.malformed = true;
+      const finding = ignored
+        ? { start: clauseStart, term: query.slice(clauseStart, i) }
+        : undefined;
+      noteTerm(top, finding);
+      if (top?.kind !== 'field') firstUnfielded ??= finding;
       continue;
     }
 
     const wordStart = i;
     const inField = top?.kind === 'field';
-    readUnquoted(!inField);
+    readUnquoted(!inField || index === 'advanced');
 
-    if (!inField && i > wordStart && i < len && query.charCodeAt(i) === COLON) {
+    if (i > wordStart && i < len && query.charCodeAt(i) === COLON) {
       const analyzed = ANALYZED_FIELDS.has(query.slice(wordStart, i).toLowerCase());
       i++;
-      clauseCount++;
+      // Preserve the enclosing Boolean context of a field override. Exact values are opaque.
+      if (inField && analyzed) {
+        if (i >= len || isSpace(query, i) || isClosingDelimiter(query.charCodeAt(i)))
+          top.malformed = true;
+        continue;
+      }
+      noteTerm(top);
       if (i >= len || isSpace(query, i) || isClosingDelimiter(query.charCodeAt(i))) continue;
       const valCode = query.charCodeAt(i);
       if (valCode === LPAREN) {
@@ -337,10 +364,28 @@ export function ignoredSearchTerm(query: string, filtered: boolean): string | un
     }
 
     if (i === wordStart) readUnquoted(false);
-    const word = query.slice(wordStart, i);
-    if (!signed && OPERATORS.has(word)) continue;
+    let word = query.slice(wordStart, i);
+    if (index === 'advanced' && top?.kind === 'field' && !signed) {
+      if (word === '&&') word = 'AND';
+      else if (word === '||') word = 'OR';
+      // Advanced Search diagnoses a NOT prefix inside a field group itself.
+      else if (word === '!' && (query.charCodeAt(i) === QUOTE || query.charCodeAt(i) === LPAREN))
+        top.malformed = true;
+    }
+    if (!signed && OPERATORS.has(word)) {
+      if (top?.kind === 'field' && (word === 'AND' || word === 'OR')) {
+        if (!top.hasMember || top.operator) top.malformed = true;
+        top.operator = word;
+      }
+      continue;
+    }
 
-    noteTerm(top, isIgnoredValue(word, false));
+    noteTerm(
+      top,
+      inField && isIgnoredValue(word, false)
+        ? { start: clauseStart, term: query.slice(clauseStart, i) }
+        : undefined,
+    );
   }
 
   if (stack.length > 0) return undefined;

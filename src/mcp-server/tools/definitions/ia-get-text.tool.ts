@@ -5,7 +5,7 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import {
   getArchiveMetadataService,
@@ -35,7 +35,7 @@ const textFilesNotice = ({ count, formats, unformatted }: TextFileSummary): stri
 export const iaGetText = tool('ia_get_text', {
   title: 'Get Internet Archive Item Text',
   description:
-    "Retrieve readable OCR DjVuTXT or plain text from an Internet Archive item, including public-domain books, documents, scanned periodicals, and transcripts. Each call reads one text file: the one file names, or by default the first DjVuTXT file (else Text, Plain Text, or another .txt file). An item can hold several, such as one per volume; a notice then gives the count. Set max_chars for page size, then pass next_continuation as continuation with the same identifier and omit char_offset. Direct char_offset access remains available. To jump to a passage, pass find with a phrase: the page starts at its first match at or after char_offset or the continuation's position, and match_offset reports where; that page's next_continuation, passed back with the same find, searches on from the page's end. To list the DjVuTXT files of an item, call ia_get_item with format \"DjVuTXT\". For a scan page to cite, use ia_search_inside.",
+    "Retrieve readable OCR DjVuTXT or plain text from an Internet Archive item, including public-domain books, documents, scanned periodicals, and transcripts. For one scan, pass leaf from ia_search_inside and its source_file as file. Otherwise read one text file: the one file names, or by default the first DjVuTXT file (else Text, Plain Text, or another .txt file). An item can hold several, such as one per volume; a notice then gives the count. Set max_chars for page size, then pass next_continuation as continuation with the same identifier and omit char_offset. Direct char_offset access remains available. To jump to a passage, pass find with a phrase: the page starts at its first match at or after char_offset or the continuation's position, and match_offset reports where; that page's next_continuation, passed back with the same find, searches on from the page's end. To list the DjVuTXT files of an item, call ia_get_item with format \"DjVuTXT\". For a scan page to cite, use ia_search_inside.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -44,7 +44,7 @@ export const iaGetText = tool('ia_get_text', {
       .trim()
       .min(1, 'Must not be blank — provide an item identifier from ia_search_items.')
       .describe(
-        'Internet Archive item identifier, e.g. "prideprejudice00aust" (Pride and Prejudice), from ia_search_items results; or an archive.org item URL, such as https://archive.org/details/prideprejudice00aust or its download, stream, metadata, or embed form, read as the identifier it names. A download, stream, or storage-node URL naming a file reads that file when file is omitted. Identifiers are case-sensitive; when an item is not found, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (naming the stored identifier in notice), or lists candidates in the error recovery hint when several match.',
+        'Use a case-sensitive identifier from ia_search_items such as "prideprejudice00aust" or an item URL such as https://archive.org/details/prideprejudice00aust (also download, stream, metadata or embed). A download, stream or storage URL can supply the filename when file is omitted. If the item is missing, a unique case variant is reported with its stored spelling in notice. The recovery hint lists multiple matches.',
       ),
     max_chars: z
       .number()
@@ -52,7 +52,7 @@ export const iaGetText = tool('ia_get_text', {
       .min(1)
       .optional()
       .describe(
-        'Maximum number of characters to return in this response. Defaults to the server-configured maximum (IA_MAX_SNAPSHOT_CHARS, typically 50 000); a larger value is served at that maximum, with a notice. Lower values reduce token usage.',
+        'Characters per page. Defaults to the server maximum (normally 50,000). Larger values are capped with a notice. Use a smaller value for shorter excerpts.',
       ),
     char_offset: z
       .number()
@@ -60,7 +60,14 @@ export const iaGetText = tool('ia_get_text', {
       .min(0)
       .optional()
       .describe(
-        "Character offset to start reading from (default 0); with find, where the search starts. For sequential pages use next_continuation as continuation instead. Omit char_offset when using continuation. Without find, an offset above 0 at or past the end of the file returns empty text and a notice giving the file's length in characters.",
+        "Character offset to start reading from (default 0); with find, where the search starts. With leaf, offsets count from the start of that scan. For sequential file pages use next_continuation as continuation instead. Omit char_offset when using continuation. Without find, an offset above 0 at or past the end of the file returns empty text and a notice giving the file's length in characters.",
+      ),
+    leaf: z
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Scan leaf from ia_search_inside. Reads one page of DjVu XML OCR for the selected DjVuTXT volume (default first). Omit find and continuation. Page within this leaf by adding max_chars to char_offset while has_more is true.',
       ),
     continuation: z
       .string()
@@ -86,6 +93,9 @@ export const iaGetText = tool('ia_get_text', {
   }),
 
   output: z.object({
+    leaf: z.number().optional().describe('Verified scan leaf in the selected volume.'),
+    printed_page: z.string().optional().describe('Printed page label when mapped to the scan.'),
+    reader_url: z.string().optional().describe('BookReader URL for the requested scan.'),
     next_continuation: z
       .string()
       .optional()
@@ -114,12 +124,16 @@ export const iaGetText = tool('ia_get_text', {
       .describe(
         'True when there is more text beyond this slice. Use next_continuation, or add max_chars to char_offset if no token is available.',
       ),
-    source_file: z.string().describe('Filename of the source text file fetched from the item.'),
+    source_file: z
+      .string()
+      .describe(
+        'Text filename. With leaf, reuse this DjVuTXT filename as file to select the same volume.',
+      ),
     source_file_bytes: z
       .number()
       .optional()
       .describe(
-        'Size of the source text file in bytes, from the item manifest — a byte count, not a character count (non-ASCII text takes several bytes per character). Omitted when the manifest lists no size.',
+        'Size of the source text file in bytes, from the item manifest — a byte count, not a character count (non-ASCII text takes several bytes per character). Omitted with leaf or when the manifest lists no size.',
       ),
   }),
 
@@ -128,7 +142,7 @@ export const iaGetText = tool('ia_get_text', {
       .string()
       .optional()
       .describe(
-        "Explains an identifier matched under a different letter case (naming both spellings); a max_chars clamp; why efficient continuation is unavailable, with the char_offset to continue from; that a char_offset above 0, read without find, is at or past the end of source_file, giving the file's length in characters; that find matched nothing from char_offset to the end of source_file; or — when file was omitted — how many readable text files the item holds and how to list them.",
+        'Explains a correction to the identifier’s letter case, a max_chars cap, volume selection, a past-end offset, a find miss or how to continue with char_offset when a continuation is unavailable.',
       ),
   },
 
@@ -137,6 +151,20 @@ export const iaGetText = tool('ia_get_text', {
   },
 
   errors: [
+    {
+      reason: 'incompatible_leaf',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A leaf was supplied with find or continuation.',
+      recovery: 'Omit find and continuation to read one leaf, or omit leaf to read the file.',
+    },
+    {
+      reason: 'leaf_unavailable',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The volume does not map this leaf or BookReader returned no verifiable scan.',
+      recovery:
+        'Check the leaf and DjVuTXT filename with ia_search_inside, or omit leaf to read the text file.',
+      thrownBy: 'service',
+    },
     {
       reason: 'invalid_continuation',
       code: JsonRpcErrorCode.ValidationError,
@@ -187,7 +215,7 @@ export const iaGetText = tool('ia_get_text', {
     {
       reason: 'invalid_file',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'file, or the file a download, stream, or storage-node URL names, is not in the item manifest or is not readable text.',
+      when: 'file, or the file a download, stream, or storage-node URL names, is not in the item manifest or is not readable text (leaf requires DjVuTXT).',
       recovery:
         'Pass a file name ia_get_item lists with format DjVuTXT, Text, or Plain Text, or a .txt file whose format is not Metadata, or omit file for the default text file; download any other format from its download_url.',
       severity: 'warning',
@@ -196,7 +224,7 @@ export const iaGetText = tool('ia_get_text', {
     {
       reason: 'no_text_file',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The item exists but lists no readable text file: no DjVuTXT, Text, or Plain Text file, and no .txt file other than Metadata sidecars.',
+      when: 'A leaf read lacks a DjVuTXT volume or its DjVu XML, or a file read has no readable text file: no DjVuTXT, Text, or Plain Text file, and no .txt file other than Metadata sidecars.',
       recovery:
         'Use ia_get_item to review the file manifest and find an alternative format for download.',
       severity: 'warning',
@@ -205,16 +233,16 @@ export const iaGetText = tool('ia_get_text', {
     {
       reason: 'download_forbidden',
       code: JsonRpcErrorCode.Forbidden,
-      when: 'Access to this item is restricted — it is in a login-required or limited collection.',
+      when: 'The Archive denied access to the download or scan with HTTP 401 or 403.',
       recovery:
-        'This item requires login or is in a restricted collection; access via the Archive website directly.',
+        'Check access on the Archive website or choose a public volume. For a restricted collection, try ia_search_full_text with the bare item identifier, e.g. identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5. Proximity allows gaps and reordering. Indexed volumes may yield short snippets without scan numbers. Hits, full text and complete coverage are not guaranteed.',
       severity: 'warning',
       thrownBy: 'service',
     },
     {
       reason: 'archive_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "The Internet Archive Metadata API or the text file download did not answer within the request timeout or the call's 55 s deadline (the request timeout when that is longer), could not be reached, answered HTTP 5xx after retries, 429, or another 4xx, or the metadata response was unreadable or too incomplete to determine whether a text file exists; or, with find, the download was too slow for the search to get past its start before then.",
+      when: 'The Archive timed out, was unreachable, rate-limited or refused the read, or returned an error or unusable metadata. The manifest may be too incomplete to identify a text file, or a find search may have made no progress within the call deadline (normally 55 s).',
       recovery:
         'The Internet Archive is temporarily unavailable or overloaded; retry in a few minutes. When the message names the download as timed out or cut off by the call deadline, a retry can stall the same way; the download_url ia_get_item lists for the file serves it whole.',
       thrownBy: 'service',
@@ -236,7 +264,9 @@ export const iaGetText = tool('ia_get_text', {
     // The service's own test, not the schema's String#trim (which keeps U+0085): only White_Space is blank.
     const find = input.find !== undefined && compilePhrase(input.find) ? input.find : undefined;
 
+    if (input.leaf !== undefined && (continuation || find)) throw ctx.fail('incompatible_leaf');
     const result = await svc.getTextContent(item.identifier, maxChars, charOffset, ctx, deadline, {
+      ...(input.leaf !== undefined && { leaf: input.leaf }),
       continuation,
       file,
       find,
@@ -268,10 +298,13 @@ export const iaGetText = tool('ia_get_text', {
       result.charOffset > 0 &&
       result.charOffset >= result.totalChars
     ) {
+      const target = result.scan
+        ? `leaf ${result.scan.leaf} of "${result.sourceFile}"`
+        : `"${result.sourceFile}"`;
       notices.push(
         result.totalChars === 0
-          ? `char_offset ${result.charOffset} is past the end of "${result.sourceFile}", which is empty.`
-          : `char_offset ${result.charOffset} is at or past the end of "${result.sourceFile}" (${result.totalChars} characters); use a char_offset below ${result.totalChars}.`,
+          ? `char_offset ${result.charOffset} is past the end of ${target}, which is empty.`
+          : `char_offset ${result.charOffset} is at or past the end of ${target} (${result.totalChars} characters); use a char_offset below ${result.totalChars}.`,
       );
     }
     if (result.continuationNotice) notices.push(result.continuationNotice);
@@ -282,6 +315,10 @@ export const iaGetText = tool('ia_get_text', {
       );
     }
     if (result.textFiles) notices.push(textFilesNotice(result.textFiles));
+    if (result.volumeCount !== undefined)
+      notices.push(
+        `This item lists ${result.volumeCount} DjVuTXT files. Only "${result.sourceFile}" was read. Use ia_get_item with format "DjVuTXT" to select another file.`,
+      );
     if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     return {
@@ -291,6 +328,7 @@ export const iaGetText = tool('ia_get_text', {
       max_chars: maxChars,
       has_more: result.hasMore,
       source_file: result.sourceFile,
+      ...result.scan,
       ...(result.nextContinuation && { next_continuation: result.nextContinuation }),
       ...(result.sourceFileBytes !== undefined && { source_file_bytes: result.sourceFileBytes }),
     };
@@ -309,7 +347,12 @@ export const iaGetText = tool('ia_get_text', {
     const lines: string[] = [
       ...(result.next_continuation ? [`**Next continuation:** ${result.next_continuation}`] : []),
       `**Source:** ${escapeMarkdownInline(result.source_file)}${fileSize}`,
-      `**Max Chars:** ${result.max_chars.toLocaleString()} | **Offset:** ${result.char_offset.toLocaleString()}${result.has_more ? ` — more follows (next offset: ${nextOffset.toLocaleString()})` : ' — end of document'}${matchOffset}`,
+      ...(result.reader_url !== undefined && result.leaf !== undefined
+        ? [
+            `${markdownLink(`Leaf ${result.leaf}`, result.reader_url)}${result.printed_page ? ` · Printed page ${escapeMarkdownInline(result.printed_page)}` : ''}`,
+          ]
+        : []),
+      `**Max Chars:** ${result.max_chars.toLocaleString()} | **Offset:** ${result.char_offset.toLocaleString()}${result.has_more ? ` — more follows (next offset: ${nextOffset.toLocaleString()})` : result.leaf !== undefined ? ' — end of scan' : ' — end of document'}${matchOffset}`,
       '',
       '---',
       '',

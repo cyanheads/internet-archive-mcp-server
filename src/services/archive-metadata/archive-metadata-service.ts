@@ -31,9 +31,16 @@ import {
   transportError,
   transportFailure,
 } from '../upstream-errors.js';
-import { bookVolume, type InsideQuery, insidePage, storageRedirect } from './book-reader.js';
+import {
+  bookVolume,
+  type InsideQuery,
+  insidePage,
+  selectVolume,
+  storageRedirect,
+} from './book-reader.js';
 import { incompleteManifest, isEntry, manifest } from './manifest.js';
 import { findTextPage, readTextPage, type TextCheckpoint } from './read-text-page.js';
+import { readScan } from './scan-page.js';
 import type {
   ArchiveFile,
   ArchiveItem,
@@ -203,6 +210,8 @@ export interface TextSelection {
    * or the continuation's position). Holding only White_Space, it reads as omitted.
    */
   find?: string | undefined;
+  /** A scan in the selected DjVuTXT volume. */
+  leaf?: number | undefined;
 }
 
 /** An item's readable text files, when the default pick chose among more than one. */
@@ -216,7 +225,11 @@ export interface TextFileSummary {
 }
 
 /** A page of text, with `textFiles` when no file was named and the item has several. */
-export type TextPage = TextContent & { textFiles?: TextFileSummary };
+export type TextPage = TextContent & {
+  textFiles?: TextFileSummary;
+  scan?: { leaf: number; reader_url: string; printed_page?: string };
+  volumeCount?: number;
+};
 
 /**
  * An upstream request: how error messages name it, and what a caller can check when it
@@ -670,8 +683,22 @@ export class ArchiveMetadataService {
       manifest(identifier, record.files, record.files_count),
       ctx,
     );
-    const data = await this.retry(BOOK_READER, ctx, deadline, async (signal) => {
-      let url = volume.url;
+    const data = await this.readBookReader(volume, volume.url, BOOK_READER, ctx, deadline, (text) =>
+      readItemBody(text, ctx, BOOK_READER),
+    );
+    return insidePage(data, volume, resolvedInput, ctx);
+  }
+
+  private readBookReader<T>(
+    volume: { identifier: string; file: string },
+    initial: URL,
+    upstream: Upstream,
+    ctx: Context,
+    deadline: CallDeadline,
+    parse: (text: string) => T,
+  ) {
+    return this.retry(upstream, ctx, deadline, async (signal) => {
+      let url = initial;
       const visited = new Set<string>();
       // Match the framework's redirect ceiling as well as stopping on a cycle.
       while (visited.size <= 127 && !visited.has(url.href)) {
@@ -686,18 +713,23 @@ export class ArchiveMetadataService {
             expectedStatuses: [301, 302, 303, 307, 308, 401, 403],
           });
           const text = await response.text().catch((err: unknown) => {
-            throw bodyReadError(err, BOOK_READER.name);
+            throw bodyReadError(err, upstream.name);
           });
-          return readItemBody(text, ctx, BOOK_READER);
+          return parse(text);
         } catch (err) {
           const status = statusOf(err);
           if (status === 401 || status === 403) {
-            throw forbidden('The Archive denied access to this volume’s search index.', {
-              reason: 'download_forbidden',
-              identifier,
-              file: volume.file,
-              ...ctx.recoveryFor('download_forbidden'),
-            });
+            throw forbidden(
+              upstream === BOOK_READER
+                ? 'The Archive denied access to this volume’s search index.'
+                : 'The Archive denied access to this volume’s page text.',
+              {
+                reason: 'download_forbidden',
+                identifier: volume.identifier,
+                file: volume.file,
+                ...ctx.recoveryFor('download_forbidden'),
+              },
+            );
           }
           if (
             status !== undefined &&
@@ -712,7 +744,7 @@ export class ArchiveMetadataService {
             url = storageRedirect(url, location, ctx);
             continue;
           }
-          throw statusError(err, BOOK_READER, ctx);
+          throw statusError(err, upstream, ctx);
         }
       }
       throw serviceUnavailable('BookReader returned a redirect loop or exceeded 127 redirects.', {
@@ -720,12 +752,12 @@ export class ArchiveMetadataService {
         retryable: false,
       });
     });
-    return insidePage(data, volume, resolvedInput, ctx);
   }
 
   /**
    * Read one page of a text item's text: `maxChars` UTF-16 code units from `charOffset`.
-   * The file is stream-decoded and the upstream read is cancelled once the
+   * A leaf read verifies the complete BookReader XML scan before slicing and returns no cursor.
+   * Otherwise the file is stream-decoded and the upstream read is cancelled once the
    * character after the page has arrived, so memory per call is bounded by the page size
    * and upstream reads stop at the page's end. `hasMore` comes from that one-character
    * lookahead; a page without `find` that has none decoded the file to its end, so it also
@@ -760,8 +792,49 @@ export class ArchiveMetadataService {
     charOffset: number,
     ctx: Context,
     deadline: CallDeadline,
-    { continuation, file, find }: TextSelection = {},
+    { continuation, file, find, leaf }: TextSelection = {},
   ): Promise<TextPage> {
+    if (leaf !== undefined) {
+      const volume = await this.readMetadata(
+        identifier,
+        'volume',
+        ctx,
+        deadline,
+        (record, resolved) =>
+          selectVolume(
+            { identifier: resolved, file, leaf },
+            record,
+            manifest(resolved, record.files, record.files_count),
+            ctx,
+          ),
+      );
+      const upstream = {
+        name: 'BookReader page text',
+        refusalCheck: 'check the selected volume and leaf with ia_search_inside',
+      };
+      const page = await readScan(
+        volume,
+        leaf,
+        (url) => this.readBookReader(volume, url, upstream, ctx, deadline, (text) => text),
+        ctx,
+      );
+      const printed = volume.labels.get(leaf);
+      return {
+        identifier: volume.identifier,
+        sourceFile: volume.file,
+        ...(volume.volumeCount !== undefined && { volumeCount: volume.volumeCount }),
+        scan: {
+          leaf,
+          reader_url: `${volume.reader}${leaf}/mode/1up`,
+          ...(printed && { printed_page: printed }),
+        },
+        text: page.slice(charOffset, charOffset + maxChars),
+        charOffset,
+        maxChars,
+        hasMore: charOffset + maxChars < page.length,
+        totalChars: page.length,
+      };
+    }
     const phrase = find === undefined ? undefined : compilePhrase(find);
     let cursor: TextCursor | undefined;
     if (continuation) {

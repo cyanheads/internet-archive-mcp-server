@@ -10,6 +10,7 @@ import { isRecord } from '@cyanheads/mcp-ts-core/utils';
 import { stringOrList } from '../string-or-list.js';
 import { isHtmlPage } from '../upstream-errors.js';
 import type { FullTextHit, FullTextSearchResult } from './types.js';
+import { withoutFavorites } from './without-favorites.js';
 
 /** Endpoint serving the Internet Archive full-text index (`ia search --fts`). */
 export const FULL_TEXT_ENDPOINT = 'https://be-api.us.archive.org/ia-pub-fts-api';
@@ -114,11 +115,15 @@ export function readFtsUserMessage(body: unknown, maxChars: number): string | un
  * drop empty strings and non-strings inside arrays, validate through `stringOrList`, and unwrap
  * one-element arrays.
  */
-function metaField(value: unknown): string | string[] | undefined {
+function metaField(
+  value: unknown,
+  filter?: typeof withoutFavorites,
+): string | string[] | undefined {
   const raw = Array.isArray(value)
     ? value.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
     : value;
-  const kept = stringOrList(raw);
+  const parsed = stringOrList(raw);
+  const kept = parsed !== undefined && filter ? filter(parsed) : parsed;
   return Array.isArray(kept) && kept.length === 1 ? kept[0] : kept;
 }
 
@@ -211,12 +216,20 @@ export function parseFullTextResponse(text: string, ctx: Context): FullTextSearc
     const title = metaField(fields.meta_title);
     const creator = metaField(fields.meta_creator);
     const date = metaField(fields.meta_date);
+    const collection = metaField(fields.meta_collection, withoutFavorites);
+    const mediatype = metaField(fields.meta_mediatype);
+    const language = metaField(fields.meta_languageSorter);
+    const publisher = metaField(fields.meta_publisher);
     const file = deriveDjvuFile(fields.file_basename, fields.filename);
     return {
       identifier: fields.identifier[0],
       ...(title !== undefined ? { title } : {}),
       ...(creator !== undefined ? { creator } : {}),
       ...(date !== undefined ? { date } : {}),
+      ...(collection !== undefined ? { collection } : {}),
+      ...(mediatype !== undefined ? { mediatype } : {}),
+      ...(language !== undefined ? { language } : {}),
+      ...(publisher !== undefined ? { publisher } : {}),
       ...(file !== undefined ? { file } : {}),
       snippets: readSnippets(highlight),
     };

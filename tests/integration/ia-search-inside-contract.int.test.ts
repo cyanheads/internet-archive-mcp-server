@@ -64,7 +64,7 @@ function failure(result: Result, reason: string) {
   expect(result.structuredContent).toMatchObject({
     error: { code: contract.code, data: { reason, recovery: { hint: contract.recovery } } },
   });
-  expect(text(result)).toContain(contract.recovery);
+  expect(text(result)).toContain(escapeMarkdownInline(contract.recovery));
   expect(text(result)).toContain(reason);
   expect(JSON.stringify(result)).not.toContain('UPSTREAM_SECRET');
 }
@@ -297,6 +297,11 @@ describe('BookReader search inside', () => {
       metadata(Response.json({ ...item, files: [{ ...item.files[0], private: 'true' }] }));
       search(new Response('UPSTREAM_SECRET', { status }));
       failure(await run(), 'download_forbidden');
+      const hint = iaSearchInside.errors?.find((e) => e.reason === 'download_forbidden')?.recovery;
+      expect(hint).toContain('ia_search_full_text');
+      expect(hint).toContain(
+        'identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5',
+      );
       expect(http.calls).toHaveLength(2);
     },
   );

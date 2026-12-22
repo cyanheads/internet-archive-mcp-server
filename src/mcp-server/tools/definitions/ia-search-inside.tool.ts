@@ -18,7 +18,7 @@ const MAX_MATCHES = 2_000;
 export const iaSearchInside = tool('ia_search_inside', {
   title: 'Search Inside an Internet Archive Book',
   description:
-    'Find passages in one volume’s BookReader OCR index and open the scans to check or cite them. Each call searches one volume only; when an item has several DjVuTXT files and no file is named, the first is searched with a notice giving the count. Returns snippets, scan leaves, reader links and printed page labels where available. Matches can share a leaf. For a literal phrase in the downloaded text and character offsets, use ia_get_text with find.',
+    'Find passages in one volume’s BookReader OCR index and open the scans to check or cite them. Each call searches one volume only; when an item has several DjVuTXT files and no file is named, the first is searched with a notice giving the count. Returns snippets, scan leaves, reader links and printed page labels where available. Matches can share a leaf. Pass leaf and source_file (as file) to ia_get_text to read one scan. For a literal phrase in the downloaded text and character offsets, use ia_get_text with find.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     identifier: z
@@ -26,7 +26,7 @@ export const iaSearchInside = tool('ia_search_inside', {
       .trim()
       .min(1)
       .describe(
-        'Item identifier from ia_search_items, e.g. prideprejudice00aust, or an archive.org item URL such as https://archive.org/details/prideprejudice00aust. Identifiers are case-sensitive; when an item is not found and not dark, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (returning the stored identifier with a notice), or lists candidates in the error recovery hint when several match.',
+        'Use a case-sensitive identifier from ia_search_items such as prideprejudice00aust or an item URL such as https://archive.org/details/prideprejudice00aust. If the item is missing, a unique case variant returns the stored identifier with a notice. The recovery hint lists multiple matches. Dark items are excluded from correction.',
       ),
     query: z
       .string()
@@ -129,7 +129,8 @@ export const iaSearchInside = tool('ia_search_inside', {
       thrownBy: 'service',
       severity: 'warning',
       when: 'BookReader denied access with HTTP 401 or 403.',
-      recovery: 'Check access to this volume on archive.org or choose a public volume.',
+      recovery:
+        'Check access on the Archive website or choose a public volume. For a restricted collection, try ia_search_full_text with the bare item identifier, e.g. identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5. Proximity allows gaps and reordering. Indexed volumes may yield short snippets without scan numbers. Hits, full text and complete coverage are not guaranteed.',
     },
     {
       reason: 'archive_unavailable',

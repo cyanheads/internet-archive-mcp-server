@@ -199,6 +199,91 @@ afterEach(() => {
 afterAll(() => http.restore());
 
 describe('ia_search_full_text request and response mapping', () => {
+  it.each(['title:("-" AND "oliver")', 'title:("oliver" "÷")'])(
+    'forwards mixed groups to Full-Text Search: %s',
+    async (query) => {
+      routeFts(Response.json(EMPTY_RESPONSE));
+      expect((await run({ query })).isError).toBeFalsy();
+      expect(await sentBody()).toMatchObject({ q: `!L ${query}` });
+    },
+  );
+
+  it('returns indexed metadata per file and filters favorites before unwrapping', async () => {
+    const rows = [
+      {
+        meta_collection: ['printdisabled', 'fav-user', 'inlibrary'],
+        meta_languageSorter: ['English', '', null, 'French'],
+        meta_mediatype: ['texts'],
+        meta_publisher: 'Local Press',
+      },
+      {
+        meta_collection: ['fav-user', 'library'],
+        meta_languageSorter: 'Spanish',
+        meta_mediatype: ['audio', 'movies'],
+        meta_publisher: ['West', 'East'],
+      },
+      {
+        meta_collection: ['fav-user'],
+        meta_languageSorter: {},
+        meta_publisher: ['', false],
+        meta_mediatype: '',
+      },
+      { meta_collection: 'fav-user' },
+      { meta_collection: 'other' },
+    ];
+    routeFts(
+      Response.json({
+        hits: {
+          total: 5,
+          hits: rows.map((fields) => ({ fields: { identifier: ['volume'], ...fields } })),
+        },
+      }),
+    );
+    const result = await run({ query: 'seattle' });
+    expect(http.calls).toHaveLength(1);
+    const base = { identifier: 'volume', snippets: [] };
+    expect(result.structuredContent).toEqual({
+      total_matches: 5,
+      hits: [
+        {
+          ...base,
+          collection: ['printdisabled', 'inlibrary'],
+          language: ['English', 'French'],
+          mediatype: 'texts',
+          publisher: 'Local Press',
+        },
+        {
+          ...base,
+          collection: 'library',
+          language: 'Spanish',
+          mediatype: ['audio', 'movies'],
+          publisher: ['West', 'East'],
+        },
+        base,
+        base,
+        { ...base, collection: 'other' },
+      ],
+    });
+    const text = contentText(result);
+    expect(text).not.toContain('fav-user');
+    for (const value of [
+      'printdisabled',
+      'inlibrary',
+      'library',
+      'other',
+      'English',
+      'French',
+      'Spanish',
+      'texts',
+      'audio',
+      'movies',
+      'Local Press',
+      'West',
+      'East',
+    ])
+      expect(text).toContain(value);
+  });
+
   it('POSTs JSON with !L prefix and maps captured ES8 fields, multi-creators, absent highlight, and snippets', async () => {
     routeFts(Response.json(CAPTURE_SMITH_TOWER_DIR));
 
@@ -403,6 +488,16 @@ describe('ia_search_full_text request and response mapping', () => {
 });
 
 describe('ia_search_full_text query preparation', () => {
+  it('passes the item-scoped proximity example intact and infers no restriction from a miss', async () => {
+    const query = 'identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5';
+    routeFts(Response.json(EMPTY_RESPONSE));
+    const result = await run({ query });
+    expect(await sentBody()).toMatchObject({ q: `!L ${query}` });
+    expect(result.structuredContent).toMatchObject({ total_matches: 0, hits: [] });
+    expect(contentText(result)).not.toMatch(/restricted|forbidden/i);
+    expect(iaSearchFullText.input.shape.query.description).toContain(query);
+  });
+
   it.each([
     [
       'wraps OR query when filtered',

@@ -75,6 +75,8 @@ export interface SearchResult {
 
 /** A single indexed-file hit from the Internet Archive full-text search index. */
 export interface FullTextHit {
+  /** Indexed collections excluding personal favorites. */
+  collection?: string | string[];
   /** Creator or author name(s), unwrapped when single-valued. */
   creator?: string | string[];
   /** Publication date(s), unwrapped when single-valued. */
@@ -83,6 +85,9 @@ export interface FullTextHit {
   file?: string;
   /** Internet Archive item identifier. One multi-volume item can appear in multiple hits. */
   identifier: string;
+  language?: string | string[];
+  mediatype?: string | string[];
+  publisher?: string | string[];
   /** Highlight snippets with paired `{{{` / `}}}` markers removed; empty when absent. */
   snippets: string[];
   /** Item title(s), unwrapped when single-valued. */

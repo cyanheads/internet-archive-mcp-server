@@ -19,6 +19,7 @@ import {
   type FetchMockResponder,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
+import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
   afterAll,
   afterEach,
@@ -255,6 +256,10 @@ describe('Metadata and download handling that stays as it was', () => {
     const { result } = await runTimed(() => getText());
 
     const recovery = hint(iaGetText.errors, 'download_forbidden');
+    expect(recovery).toContain('ia_search_full_text');
+    expect(recovery).toContain(
+      'identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5',
+    );
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.Forbidden,
@@ -266,7 +271,7 @@ describe('Metadata and download handling that stays as it was', () => {
         },
       },
     });
-    expect(contentText(result)).toContain(`Recovery: ${recovery}`);
+    expect(contentText(result)).toContain(`Recovery: ${escapeMarkdownInline(recovery)}`);
     expect(calls(isDownload)).toHaveLength(1);
   });
 

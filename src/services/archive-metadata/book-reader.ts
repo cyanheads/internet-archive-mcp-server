@@ -38,7 +38,8 @@ export function storageRedirect(current: URL, location: unknown, ctx: Context) {
     url.password ||
     url.port ||
     !STORAGE_HOST.test(url.hostname) ||
-    url.pathname !== ENDPOINT
+    url.pathname !== current.pathname ||
+    (current.pathname !== ENDPOINT && url.search !== current.search)
   ) {
     throw serviceUnavailable('BookReader did not supply a valid Archive storage destination.', {
       reason: 'archive_unavailable',
@@ -49,32 +50,40 @@ export function storageRedirect(current: URL, location: unknown, ctx: Context) {
   return url;
 }
 
-const Page = z.object({ leafNum: z.int().nonnegative(), pageNumber: z.string() });
+const Page = z.object({ leafNum: z.int().nonnegative(), pageNumber: z.unknown().optional() });
 const PageNumbers = z.object({ identifier: z.string().optional(), pages: z.array(z.unknown()) });
 
 /** An item-wide page list cannot identify which of several volumes a leaf belongs to. */
-function printedPages(value: unknown, doc: string, single: boolean, identifier: string) {
+function scanMap(value: unknown, doc: string, single: boolean, identifier: string, leaf?: number) {
   const labels = new Map<number, string | undefined>();
+  const indices: number[] = [];
   const parsed = PageNumbers.safeParse(value);
-  if (!parsed.success) return labels;
+  if (!parsed.success) return { labels, indices, complete: false };
   const scope = parsed.data.identifier;
-  if (scope !== doc && !(single && (scope === undefined || scope === identifier))) return labels;
-  for (const page of parsed.data.pages) {
+  if (scope !== doc && !(single && (scope === undefined || scope === identifier)))
+    return { labels, indices, complete: false };
+  let complete = parsed.data.pages.length > 0;
+  for (const [index, page] of parsed.data.pages.entries()) {
     const entry = Page.safeParse(page);
-    if (!entry.success || !entry.data.pageNumber.trim()) continue;
+    if (!entry.success) {
+      complete = false;
+      continue;
+    }
     const { leafNum, pageNumber } = entry.data;
+    if (leafNum === leaf) indices.push(index);
+    if (typeof pageNumber !== 'string' || !pageNumber.trim()) continue;
     // Conflicting labels for the same leaf leave its printed page uncertain.
     labels.set(
       leafNum,
       labels.has(leafNum) && labels.get(leafNum) !== pageNumber ? undefined : pageNumber,
     );
   }
-  return labels;
+  return { labels, indices, complete, pageCount: parsed.data.pages.length };
 }
 
 function missingOcr(ctx: Context) {
   return notFound(
-    'The Archive lists no DjVuTXT file for this item or lacks the OCR needed to search this volume.',
+    'The Archive lists no DjVuTXT file for this item or lacks the OCR needed for this volume.',
     {
       reason: 'no_text_file',
       ...ctx.recoveryFor('no_text_file'),
@@ -83,13 +92,13 @@ function missingOcr(ctx: Context) {
 }
 
 /** Resolve a manifest entry before using any routing or page data from the item record. */
-export function bookVolume(
-  input: InsideQuery,
+export function selectVolume(
+  input: Pick<InsideQuery, 'identifier' | 'file'> & { leaf?: number },
   raw: Record<string, unknown>,
   { files, incomplete }: { files: ArchiveFile[]; incomplete: boolean },
   ctx: Context,
 ) {
-  const { identifier, query, file } = input;
+  const { identifier, file, leaf } = input;
   const volumes = files.filter((f) => f.format?.toLowerCase() === 'djvutxt');
   const selected = file === undefined ? volumes[0] : files.find((f) => f.name === file);
   if (!selected && incomplete) throw incompleteManifest(ctx);
@@ -105,6 +114,16 @@ export function bookVolume(
     throw unavailable(ctx, 'The selected DjVuTXT filename does not identify a BookReader volume.');
   }
   const { server, dir } = raw;
+  if (leaf !== undefined) {
+    if (/[\\/\0]/.test(doc) || /[\\\0]/.test(identifier))
+      throw unavailable(ctx, 'The selected volume does not identify a single scan document.');
+    if (
+      !files.some((f) => f.name === `${doc}_djvu.xml` && f.format?.toLowerCase() === 'djvu xml')
+    ) {
+      if (incomplete) throw incompleteManifest(ctx);
+      throw missingOcr(ctx);
+    }
+  }
   if (
     typeof server !== 'string' ||
     !STORAGE_HOST.test(server) ||
@@ -114,24 +133,37 @@ export function bookVolume(
   ) {
     throw unavailable(ctx, 'The Archive record lacks a valid storage host or item directory.');
   }
-  const normalizedQuery = normalizeQuotes(query);
-  const url = new URL(`https://${server}${ENDPOINT}`);
-  url.search = new URLSearchParams({
-    item_id: identifier,
-    doc,
-    path: dir,
-    q: normalizedQuery,
-  }).toString();
   const volume = doc === identifier ? '' : `/${encodeURIComponent(doc)}`;
   return {
-    url,
-    query: normalizedQuery,
+    server,
+    dir,
+    doc,
+    identifier,
     file: selected.name,
     reader: `https://archive.org/details/${encodeURIComponent(identifier)}${volume}/page/leaf`,
-    labels: printedPages(raw.page_numbers, doc, volumes.length === 1 && !incomplete, identifier),
+    ...scanMap(raw.page_numbers, doc, volumes.length === 1 && !incomplete, identifier, leaf),
     // Internal count for the multi-volume notice; omitted when a file was named or only one exists.
     ...(file === undefined && volumes.length > 1 && { volumeCount: volumes.length }),
   };
+}
+
+/** BookReader searches use the item directory and a separate document name. */
+export function bookVolume(
+  input: InsideQuery,
+  raw: Record<string, unknown>,
+  list: Parameters<typeof selectVolume>[2],
+  ctx: Context,
+) {
+  const volume = selectVolume(input, raw, list, ctx);
+  const query = normalizeQuotes(input.query);
+  const url = new URL(`https://${volume.server}${ENDPOINT}`);
+  url.search = new URLSearchParams({
+    item_id: input.identifier,
+    doc: volume.doc,
+    path: volume.dir,
+    q: query,
+  }).toString();
+  return { ...volume, url, query };
 }
 
 /** Remove paired BookReader markers only. OCR can itself contain unpaired tags and markup. */

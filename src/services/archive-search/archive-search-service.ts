@@ -44,6 +44,7 @@ import type {
   SearchResult,
   SearchResultItem,
 } from './types.js';
+import { withoutFavorites } from './without-favorites.js';
 
 const SEARCH_BASE = 'https://archive.org/advancedsearch.php';
 
@@ -69,9 +70,6 @@ const TIE_BREAK_SORT = 'identifier asc';
 
 /** A random sort, which Advanced Search accepts only as the sole sort. */
 const RANDOM_SORT = /^random\b/i;
-
-/** Prefix of the per-account favorites lists Advanced Search returns among an item's collections. */
-const FAVORITES_PREFIX = 'fav-';
 
 /**
  * Creators returned per result. Above every creator list in an 8,613-item sample (max 8);
@@ -205,7 +203,7 @@ function searchQuery(params: SearchParams, { from, to }: DateBounds, ctx: Contex
 function prepareLuceneQuery(
   raw: string,
   filters: string[],
-  upstream: string,
+  upstream: typeof UPSTREAM | typeof FTS_UPSTREAM,
   ctx: Context,
   filterOnlyHint = '',
 ): string {
@@ -217,7 +215,11 @@ function prepareLuceneQuery(
     );
   }
   const query = normalizeQuotes(rawQuery);
-  const ignored = ignoredSearchTerm(query, filters.length > 0);
+  const ignored = ignoredSearchTerm(
+    query,
+    filters.length > 0,
+    upstream === UPSTREAM ? 'advanced' : 'full-text',
+  );
   if (ignored) {
     throw invalidParams(
       `${upstream} ignores the punctuation- or symbol-only term \u{201C}${ignored}\u{201D}.${filterOnlyHint}`,
@@ -633,19 +635,6 @@ export class ArchiveSearchService {
       );
     }
   }
-}
-
-/**
- * `collection` without the `fav-<account>` entries Advanced Search indexes for every account
- * that favorited the item — account names, not collections, and thousands of them on popular
- * items. Filtered by prefix, never by position: real collections can follow a `fav-` entry.
- * Undefined when nothing is left.
- */
-function withoutFavorites(collection: string | string[]): string | string[] | undefined {
-  if (!Array.isArray(collection))
-    return collection.startsWith(FAVORITES_PREFIX) ? undefined : collection;
-  const kept = collection.filter((c) => !c.startsWith(FAVORITES_PREFIX));
-  return kept.length > 0 ? kept : undefined;
 }
 
 /** `creator` cut to its first `CREATOR_LIMIT` values, with `creator_count` when it was cut. */

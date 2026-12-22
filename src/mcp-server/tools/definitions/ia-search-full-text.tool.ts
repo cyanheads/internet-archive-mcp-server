@@ -23,10 +23,17 @@ const LIMIT_CAP = 100;
 /** Full-text search serves no hit past this offset window (`from + size <= 10,000`). */
 const RESULT_WINDOW = 10_000;
 
+const hitMetadata = z
+  .union([
+    z.string().describe('Single indexed value.'),
+    z.array(z.string().describe('Indexed value.')).describe('Multiple values in index order.'),
+  ])
+  .optional();
+
 export const iaSearchFullText = tool('ia_search_full_text', {
   title: 'Search Internet Archive Full Text',
   description:
-    'Search inside the full text of Internet Archive items (books, periodicals, transcripts, and other OCR-indexed files) across the library using Lucene syntax. Filter by media type, collection, and publication year range. Each hit is one indexed file, so a multi-volume item can appear in multiple rows. Returns total_matches, optional next_offset within the first 10,000 hits, and hits with identifier, optional title, creator, date, optional derived file (<file_basename>_djvu.txt when the indexed filename ends in _hocr_searchtext.txt.gz or _abbyy.gz), and snippets with paired highlight markers removed. Use ia_search_inside with identifier (and optional file) to open the scanned page, or ia_get_text with find to read downloadable text; restricted volumes still return snippets here but fail in those tools as download_forbidden, and derived file names are unverified against the item manifest (missing files — and, in ia_search_inside, non-DjVuTXT files — fail as invalid_file). Queries run as a single attempt under the 55 s call deadline (or IA_REQUEST_TIMEOUT_MS when longer).',
+    'Search OCR-indexed books, periodicals, transcripts and other texts across the Internet Archive with Lucene syntax. Filter by media type, collection and publication year. Each hit represents one file, so an item can appear more than once. Returns total_matches, snippets without highlight markers and optional next_offset within the first 10,000 hits. Check collection, mediatype, language and publisher when present. A printdisabled item may still return snippets even when reading it fails as download_forbidden. Use identifier and optional file with ia_search_inside for scan links or ia_get_text with find for continuous text. Verify a derived filename with ia_get_item if invalid_file is returned.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -35,7 +42,7 @@ export const iaSearchFullText = tool('ia_search_full_text', {
       .trim()
       .min(1, 'Must not be blank — provide search terms or a Lucene query.')
       .describe(
-        'Lucene query string, e.g. \'"smith tower" AND title:seattle\'. Supports phrase quotes, field prefixes, and boolean operators (AND, OR, NOT). Matched typographic double quotes (curly quotes, guillemets, fullwidth double quotes) outside straight-quoted phrases are normalized to straight quotes. Avoid punctuation- or symbol-only terms with filters, beside another clause when quoted, or in analyzed fields such as title or text.',
+        'Lucene query string, e.g. \'"smith tower" AND title:seattle\'. Scope to one item (possibly multiple volumes) by bare identifier, e.g. identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5. Proximity allows gaps and reordered words. Indexed files may yield snippets without scan numbers, even after download_forbidden. Supports phrase quotes, field prefixes, and boolean operators (AND, OR, NOT). Matched typographic double quotes (curly quotes, guillemets, fullwidth double quotes) outside straight-quoted phrases are normalized to straight quotes. Avoid punctuation- or symbol-only terms with filters, beside another clause when quoted, or in analyzed fields such as title or text.',
       ),
     mediatype: z
       .string()
@@ -66,7 +73,7 @@ export const iaSearchFullText = tool('ia_search_full_text', {
     limit: pageSizeInput(LIMIT_CAP)
       .default(10)
       .describe(
-        'Hits per call (default 10, up to 100). By default a larger request is served at 100 with a notice (set IA_CLAMP_LIMITS=false to reject larger values).',
+        'Hits per call (default 10, maximum 100). Larger requests normally return 100 with a notice. Strict configurations reject them.',
       ),
     offset: z
       .number()
@@ -120,11 +127,17 @@ export const iaSearchFullText = tool('ia_search_full_text', {
               ])
               .optional()
               .describe('Publication date(s); unwrapped to a string when single-valued.'),
+            collection: hitMetadata.describe(
+              'Collection identifiers excluding personal favorites. Membership alone does not establish access.',
+            ),
+            mediatype: hitMetadata.describe('Indexed media type or types.'),
+            language: hitMetadata.describe('Language names from the full-text index.'),
+            publisher: hitMetadata.describe('Publisher name or names.'),
             file: z
               .string()
               .optional()
               .describe(
-                'Derived <file_basename>_djvu.txt filename for ia_search_inside or ia_get_text, present only when the indexed filename ends in _hocr_searchtext.txt.gz or _abbyy.gz. Not verified against the item manifest.',
+                'Suggested DjVuTXT filename for ia_search_inside or ia_get_text, derived from an indexed file when possible. Unverified against the manifest. Missing files and non-DjVuTXT choices for ia_search_inside fail as invalid_file.',
               ),
             snippets: z
               .array(
@@ -178,7 +191,7 @@ export const iaSearchFullText = tool('ia_search_full_text', {
     {
       reason: 'search_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "Full-Text Search failed, returned HTTP 429, 5xx, a refused redirect, or a 4xx/400 without a user message, timed out, did not finish within the call's 55 s deadline (or IA_REQUEST_TIMEOUT_MS when longer), returned HTML or malformed JSON, set timed_out, omitted a hit identifier, or could not be reached (network error).",
+      when: 'Full-Text Search was unavailable, rate-limited, refused a redirect or returned an error, incomplete hits or unreadable data. A timeout can occur at the usual 55 s deadline or earlier at the Archive.',
       recovery:
         'Retry in a few minutes or narrow the query with filters; for metadata-only search without full text, use ia_search_items.',
       thrownBy: 'service',
@@ -290,6 +303,10 @@ export const iaSearchFullText = tool('ia_search_full_text', {
       lines.push(`**Identifier:** ${escapeMarkdownInline(hit.identifier)}`);
       if (hit.creator !== undefined) pushLabelledField(lines, 'Creator', hit.creator);
       if (hit.date !== undefined) pushLabelledField(lines, 'Date', hit.date);
+      if (hit.collection !== undefined) pushLabelledField(lines, 'Collection', hit.collection);
+      if (hit.mediatype !== undefined) pushLabelledField(lines, 'Media Type', hit.mediatype);
+      if (hit.language !== undefined) pushLabelledField(lines, 'Language', hit.language);
+      if (hit.publisher !== undefined) pushLabelledField(lines, 'Publisher', hit.publisher);
       if (hit.file !== undefined) lines.push(`**File:** ${escapeMarkdownInline(hit.file)}`);
       if (hit.snippets.length > 0) {
         if (lines.at(-1) !== '') lines.push('');

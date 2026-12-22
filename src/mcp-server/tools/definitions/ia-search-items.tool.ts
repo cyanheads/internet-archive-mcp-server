@@ -97,7 +97,7 @@ export const iaSearchItems = tool('ia_search_items', {
         'Must be 2,047 characters or fewer — the longest query Advanced Search accepts, filters included.',
       )
       .describe(
-        'Solr query string. Supports field prefixes such as title:"war and peace", creator:dickens, subject:history. Plain keywords search all fields. Matched typographic double quotes (curly quotes, guillemets, fullwidth double quotes) outside straight-quoted phrases are normalized to straight quotes and echoed in effective_query. Put a URL in quotes. Use *:* for filters alone. Avoid punctuation- or symbol-only terms with filters, beside another clause when quoted, or in text fields such as title. At most 2,047 characters, a limit the filters below also count toward.',
+        'Solr query string. Supports field prefixes such as title:"war and peace", creator:dickens, subject:history. Plain keywords search all fields. Matched typographic double quotes (curly quotes, guillemets, fullwidth double quotes) outside straight-quoted phrases are normalized to straight quotes and echoed in effective_query. Put a URL in quotes. Use *:* for filters alone. Avoid punctuation- or symbol-only terms with filters, beside another clause when quoted, or in text fields such as title. Inside a title or other analyzed field group, AND and adjacent terms require searchable operands. OR can pair an ignored alternative with a searchable one. At most 2,047 characters, a limit the filters below also count toward.',
       ),
     mediatype: z
       .string()
@@ -109,7 +109,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Filter to items within a collection, given by identifier, e.g. "gutenberg" or "librivoxaudio", or by its archive.org details URL, e.g. https://archive.org/details/gutenberg. Collection identifiers are case-sensitive; when a non-inverted search returns zero results, the server runs one lookup for an identifier differing only by letter case, reruns once if a single match exists (with a notice), or notes when none or several match. Does not apply to collection: clauses inside query.',
+        'Use a case-sensitive collection identifier such as "gutenberg" or "librivoxaudio", or its details URL such as https://archive.org/details/gutenberg. If nothing matches and the date range is valid, a unique case variant can supply results with a notice. The notice also reports missing or ambiguous names. This does not apply to collection: clauses inside query.',
       ),
     creator: z
       .string()
@@ -286,7 +286,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Guidance when a collection identifier was matched under a different letter case (naming both spellings), when the page came back empty — nothing matched (naming every filter applied, and noting when a collection is absent from the search index or has several case-variant matches), or the requested page is past the last page of results — when rows was capped, naming the rows and page that continue, and when a sort field had no direction and was sent ascending; when several apply, this one string holds them all.',
+        'Reports corrections to letter case and ambiguous or missing collections, explains empty results and past-end pages, gives paging steps after a rows cap, and notes a sort direction assumed ascending.',
       ),
   },
 
@@ -355,7 +355,7 @@ export const iaSearchItems = tool('ia_search_items', {
     {
       reason: 'search_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: "Advanced Search failed, rate-limited the request, returned an unreadable response, timed out, did not finish within the call's 55 s deadline (the request timeout when that is longer), or could not be reached (network error).",
+      when: 'Advanced Search timed out, hit the usual 55 s deadline or a network error, was unavailable or rate-limited, or returned an error or unreadable results.',
       recovery:
         'The search backend fails on a bare operator (AND, OR, NOT), an empty field prefix (title:), a doubled operator (AND AND), or &, %, /, !, or ; inside a word (AT&T, 100%, 1/2): quote such a phrase behind a field prefix (title:"AT&T") or replace the character with a space. A / in an identifier: or collection: value fails even quoted; no identifier holds one, so remove that clause. A query with none of these hit a backend fault; try a simpler query.',
       thrownBy: 'service',
