@@ -253,9 +253,11 @@ src/
     phrase-matcher.ts                   # Streaming literal find for ia_get_text and ia_get_snapshot (simple case folding + foldPunctuation 16 quote/dash variants)
     scan-storage.ts                     # Private temporary SQLite storage for large scans
     wayback/
-      wayback-service.ts                # WaybackService — replay (incl. direct fetchReplay), Availability API, CDX API
+      wayback-service.ts                # WaybackService — replay (incl. direct fetchReplay), Availability API, CDX API (with %2A encoding)
       cdx-page.ts                       # CDX header, capture identity and continuation parsing
       cdx-path-filter.ts                # Keep directory wildcards within the canonical CDX path
+      cdx-revisits.ts                   # Revisit detection, CDX filter construction, digest resolution, and closest-window revisit selection
+      pdf-snapshot.ts                   # Bounded PDF snapshot download (25 MiB cap), single-flight abortable parse mutex, and page-by-page unpdf extraction
       read-replay.ts                    # Replay stream decoding, cancellation and deadline
       replay-page.ts                    # Page selection, phrase search and link collection
       wayback-timestamp.ts              # Timestamp forms (1–14 digits, ISO 8601) → Wayback digits
@@ -299,6 +301,7 @@ src/
 
 - **No circular service imports (`lookupIdentifiers`):** `src/index.ts` `setup()` wires `getArchiveSearchService().lookupIdentifiers` into the optional 3rd parameter of `initArchiveMetadataService` (`IdentifierLookupFn`). `ArchiveMetadataService` imports only types from `archive-search/types.ts`.
 - **Direct `fetchReplay` for non-2xx replay responses:** `WaybackService.fetchReplay` uses `fetch` directly (with `AbortController`, `unref?.()` timer composed via `AbortSignal.any`, and `withBodyDeadline` `ReadableStream` wrapper skipping 204/205/304) for closest-mode probes and `as_archived` 400–599 responses carrying `Memento-Datetime`, because `fetchWithTimeout` throws on non-2xx. Keep `readRawText` for `as_archived: false` non-HTML text captures.
+- **Bounded single-flight PDF extraction (`pdf-snapshot.ts`):** `ia_get_snapshot` reads `application/pdf` and `application/x-pdf` captures directly from the served response in one Wayback request (for both `as_archived: false` and `true`) with a 25 MiB cap (`Content-Length` pre-read and streamed bytes), parsing page by page via `unpdf` behind a single-flight abortable mutex outside the retry loop (isolated from HTML/text calls). Over-cap, 0-byte, encrypted, or damaged PDFs fail non-retried as `non_text_capture`; deadline expiry fails as `content_fetch_failed`.
 - **Scoped HTML reference decoding:** `decodePageReferences` (106 WHATWG legacy names + numeric references valid without `;`, linear `indexOf('&')` scan) applies only to `PageLines.text`. Attribute values and `descriptionToText` remain strictly `;`-terminated via `decodeReferences`.
 - **`find` punctuation folding vs query quote normalization:** `foldPunctuation` in `phrase-matcher.ts` folds 16 BMP quote/dash variants 1:1 to `'`, `"`, or `-` after the `< 0x80` fast path and before lazy `buildFoldTable()` (leaving guillemets, primes, backtick, fullwidth quotes, accents, `…`, and `--` exact). `normalizeQuotes` in `normalize-quotes.ts` normalizes outermost matched typographic double quotes (including guillemets and fullwidth `＂`) in `ia_search_items`, `ia_search_full_text`, and `ia_search_inside` queries.
 - **Limits and timeouts:** `IA_CLAMP_LIMITS` (via `pageSizeInput`) governs `ia_search_items.rows` (2,500), `ia_search_full_text.limit` (100), `ia_get_item.max_files` (3,000), `ia_find_snapshots.limit` (10,000), and `ia_search_inside.limit` (2,000); `ia_get_item.max_reviews` is uncapped and unaffected. `IA_REQUEST_TIMEOUT_MS` sets the per-request timeout. `ia_search_full_text` uses the whole call budget for one attempt. Each `ia_find_snapshots` history request uses the remaining budget, including on retries and cursor recovery. The budget is `max(55 s, IA_REQUEST_TIMEOUT_MS)`.

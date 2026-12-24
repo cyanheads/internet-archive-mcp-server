@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-12-22 14:19:35
+Generated on: 2026-12-24 02:29:07
 
 ```text
 internet-archive-mcp-server/
@@ -189,7 +189,9 @@ internet-archive-mcp-server/
 │   │   ├── wayback/
 │   │   │   ├── cdx-page.ts
 │   │   │   ├── cdx-path-filter.ts
+│   │   │   ├── cdx-revisits.ts
 │   │   │   ├── html-charset.ts
+│   │   │   ├── pdf-snapshot.ts
 │   │   │   ├── read-replay.ts
 │   │   │   ├── replay-page.ts
 │   │   │   ├── types.ts
@@ -213,7 +215,8 @@ internet-archive-mcp-server/
 │   ├── helpers/
 │   │   ├── cpu-time.ts
 │   │   ├── fetch-responders.ts
-│   │   └── first-text-block.ts
+│   │   ├── first-text-block.ts
+│   │   └── test-pdf.ts
 │   ├── integration/
 │   │   ├── archive-metadata-failures.int.test.ts
 │   │   ├── call-deadline-config.int.test.ts
@@ -233,10 +236,12 @@ internet-archive-mcp-server/
 │   │   ├── archive-metadata-service.test.ts
 │   │   ├── call-deadline.test.ts
 │   │   ├── cdx-path-filter.test.ts
+│   │   ├── cdx-revisits.test.ts
 │   │   ├── html-text.test.ts
 │   │   ├── item-reference.test.ts
 │   │   ├── language-spellings.test.ts
 │   │   ├── normalize-quotes.test.ts
+│   │   ├── pdf-snapshot.test.ts
 │   │   ├── phrase-matcher.test.ts
 │   │   ├── upstream-errors.test.ts
 │   │   ├── wayback-capture-url.test.ts
