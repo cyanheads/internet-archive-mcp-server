@@ -150,6 +150,12 @@ const sentSorts = () =>
     .filter((c) => isSearch(c.request))
     .map((c) => new URL(c.request.url).searchParams.getAll('sort[]'));
 
+/** The `fl[]` values of each Advanced Search request made. */
+const sentFields = () =>
+  http.calls
+    .filter((c) => isSearch(c.request))
+    .map((c) => new URL(c.request.url).searchParams.getAll('fl[]'));
+
 const contentText = (result: ToolResult): string =>
   result.content
     .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
@@ -606,10 +612,16 @@ describe('ia_search_items sort order sent upstream', () => {
     expect(contentText(result)).toContain(first.slice(0, 20));
   });
 
-  it('describes the sortable orders without claiming a relevance sort', () => {
-    expect(iaSearchItems.description).not.toMatch(/relevance/i);
-    expect(iaSearchItems.input.shape.sort.description).toContain('has no relevance sort');
+  it('describes relevance (_score desc) alongside downloads desc, random, and its caveats', () => {
+    expect(iaSearchItems.description).toMatch(/relevance/i);
+    expect(iaSearchItems.input.shape.sort.description).not.toContain('has no relevance sort');
+    expect(iaSearchItems.input.shape.sort.description).toContain('_score desc');
+    expect(iaSearchItems.input.shape.sort.description).toContain('no ascending order');
+    expect(iaSearchItems.input.shape.sort.description).toContain('*:*');
     expect(iaSearchItems.input.shape.sort.description).toContain('"random"');
+    const invalidQuery = iaSearchItems.errors?.find((e) => e.reason === 'invalid_query');
+    expect(invalidQuery?.when).toContain('relevance/_score');
+    expect(invalidQuery?.recovery).toContain('relevance (descending only)');
   });
 
   it('says how the direction is read and what a field with none does', () => {
@@ -618,6 +630,112 @@ describe('ia_search_items sort order sent upstream', () => {
     expect(description).toContain('a field with no direction sorts ascending, with a notice');
     expect(description).toContain('"-downloads" and "downloads:desc" also mean "downloads desc"');
     expect(description).toContain('random in any case');
+  });
+
+  it.each([
+    ['relevance', ['_score desc', 'identifier asc']],
+    ['RELEVANCE', ['_score desc', 'identifier asc']],
+    ['relevance desc', ['_score desc', 'identifier asc']],
+    ['relevance:DESC', ['_score desc', 'identifier asc']],
+    ['relevance : desc', ['_score desc', 'identifier asc']],
+    ['relevance descending', ['_score desc', 'identifier asc']],
+    ['relevance:descending', ['_score desc', 'identifier asc']],
+    ['-relevance', ['_score desc', 'identifier asc']],
+    ['-RELEVANCE', ['_score desc', 'identifier asc']],
+    ['_score', ['_score desc', 'identifier asc']],
+    ['_SCORE', ['_score desc', 'identifier asc']],
+    ['_score desc', ['_score desc', 'identifier asc']],
+    ['_SCORE desc', ['_score desc', 'identifier asc']],
+    ['_score:DESC', ['_score desc', 'identifier asc']],
+    ['_score descending', ['_score desc', 'identifier asc']],
+    ['-_score', ['_score desc', 'identifier asc']],
+    ['-_SCORE', ['_score desc', 'identifier asc']],
+    ['relevance,date desc', ['_score desc,date desc', 'identifier asc']],
+    ['date desc, _SCORE', ['date desc,_score desc', 'identifier asc']],
+    ['random,relevance', ['random,_score desc']],
+  ])('normalizes relevance sort %j to %j with no undirected notice', async (sort, sorts) => {
+    routeSearch(1, [
+      {
+        identifier: 'fs_cc_Climate_Change_Adaptation_by_Design',
+        title: 'Climate Change Adaptation by Design',
+      },
+    ]);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'climate change adaptation',
+      mediatype: 'texts',
+      sort,
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(http.calls).toHaveLength(1);
+    expect(sentSorts()).toEqual([sorts]);
+    expect(result.structuredContent).toMatchObject({ effective_sort: sorts });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).not.toContain('no direction');
+  });
+
+  it('notes only non-relevance undirected keys when combined with relevance', async () => {
+    routeSearch(1, [{ identifier: 'a' }]);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: 'climate change adaptation',
+      sort: 'downloads,relevance',
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentSorts()).toEqual([['downloads asc,_score desc', 'identifier asc']]);
+    expect((result.structuredContent as { notice?: string }).notice).toBe(
+      'sort gives no direction for "downloads", so it was sent as "downloads asc", ascending; add desc for descending, e.g. "downloads desc".',
+    );
+  });
+
+  it.each([
+    'relevance asc',
+    'relevance:asc',
+    'relevance : asc',
+    'relevance ascending',
+    'RELEVANCE ASC',
+    'RELEVANCE:ASCENDING',
+    '_score asc',
+    '_score:asc',
+    '_score ascending',
+    '_SCORE ASC',
+    '_SCORE:ASCENDING',
+    'downloads desc,relevance asc',
+    'relevance asc,date desc',
+    'downloads desc, _score:ASC',
+  ])(
+    'rejects ascending relevance sort %j locally as invalid_query with 0 upstream requests',
+    async (sort) => {
+      routeSearch(0);
+
+      const result = await runToolContract(iaSearchItems, {
+        query: 'climate change adaptation',
+        sort,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_query', recovery: { hint: hint('invalid_query') } },
+      });
+      expect(contentText(result)).toContain('descending');
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['-relevance asc', ['-relevance asc', 'identifier asc']],
+    ['relevance:desc asc', ['relevance:desc asc', 'identifier asc']],
+    ['score desc', ['score desc', 'identifier asc']],
+  ])('preserves pass-through of %j to Advanced Search', async (sort, sorts) => {
+    routeSearch(1, [{ identifier: 'a' }]);
+
+    const result = await runToolContract(iaSearchItems, { query: 'tesla', sort });
+
+    expect(result.isError).toBeFalsy();
+    expect(sentSorts()).toEqual([sorts]);
   });
 });
 
@@ -3573,4 +3691,452 @@ describe('ia_search_items case-insensitive collection lookup (#117)', () => {
     expect(iaSearchItems.input.shape.collection.description).toContain('collection:');
     expect(iaSearchItems.enrichment?.notice.description).toContain('letter case');
   });
+});
+
+describe('ia_search_items metadata_fields (#140)', () => {
+  const BASE_FIELDS = [
+    'identifier',
+    'title',
+    'creator',
+    'mediatype',
+    'date',
+    'publicdate',
+    'downloads',
+    'avg_rating',
+    'num_reviews',
+    'collection',
+    'volume',
+    'language',
+    'access-restricted-item',
+  ];
+
+  it('appends deduplicated exact-case fl[] params in one request and populates null-prototype other_metadata with strings, lists, numbers, and booleans', async () => {
+    routeSearch(2, [
+      {
+        identifier: 'gd1977-05-08.137570.mtx.dusborne.flac16',
+        title: 'Grateful Dead Live at Barton Hall on 1977-05-08',
+        source: '3 Source Matrix by Dusborne',
+        lineage: 'technics rs-1506 open reel>flac',
+        subject: ['Matrix', 'Soundboard', 'Dave Usborne'],
+        item_size: 1543384427,
+        year: 1977,
+        stars: [5, 4, 5],
+        date_is_uncertain: false,
+      },
+      {
+        identifier: 'gd1977-05-08.aud.moore.cribbs.28301.shnf',
+        title: 'Grateful Dead Live at Barton Hall - Cornell University on 1977-05-08',
+        source: 'MAC>R>CD',
+        taper: 'Jerry Moore',
+        item_size: 0,
+        year: 1977,
+        date_is_uncertain: true,
+      },
+    ]);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*:*',
+      collection: 'GratefulDead',
+      date_from: '1977-05-08',
+      date_to: '1977-05-08',
+      metadata_fields: [
+        ' source ',
+        'lineage',
+        'taper',
+        'source',
+        '',
+        '   ',
+        'subject',
+        'item_size',
+        'year',
+        'stars',
+        'date_is_uncertain',
+      ],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(http.calls).toHaveLength(1);
+    expect(sentFields()).toEqual([
+      [
+        ...BASE_FIELDS,
+        'source',
+        'lineage',
+        'taper',
+        'subject',
+        'item_size',
+        'year',
+        'stars',
+        'date_is_uncertain',
+      ],
+    ]);
+    const sc = result.structuredContent as {
+      items: Array<{ identifier: string; other_metadata?: Record<string, unknown> }>;
+      notice?: string;
+    };
+    expect(sc.notice).toBeUndefined();
+    expect(sc.items[0]?.other_metadata).toEqual({
+      source: '3 Source Matrix by Dusborne',
+      lineage: 'technics rs-1506 open reel>flac',
+      subject: ['Matrix', 'Soundboard', 'Dave Usborne'],
+      item_size: 1543384427,
+      year: 1977,
+      stars: [5, 4, 5],
+      date_is_uncertain: false,
+    });
+    expect(sc.items[0]?.other_metadata).not.toHaveProperty('taper');
+    expect(sc.items[1]?.other_metadata).toEqual({
+      source: 'MAC>R>CD',
+      taper: 'Jerry Moore',
+      item_size: 0,
+      year: 1977,
+      date_is_uncertain: true,
+    });
+    expect(sc.items[1]?.other_metadata).not.toHaveProperty('lineage');
+    const text = contentText(result);
+    expect(text).toContain('**source:** 3 Source Matrix by Dusborne');
+    expect(text).toContain('**year:** 1977');
+    expect(text).not.toContain('1,977');
+    expect(text).toContain('**item_size:** 1543384427');
+    expect(text).toContain('**date_is_uncertain:** false');
+    expect(text).toContain('**stars:**\n\n- 5\n- 4\n- 5');
+    expect(text).toContain('**subject:**\n\n- Matrix\n- Soundboard\n- Dave Usborne');
+  });
+
+  it('returns null-prototype other_metadata from ArchiveSearchService directly and omits it when no requested field is present on a row', async () => {
+    routeSearch(2, [{ identifier: 'has-one', source: 'SBD' }, { identifier: 'has-none' }]);
+
+    const svc = getArchiveSearchService();
+    const ctx = createMockContext({ errors: iaSearchItems.errors });
+    const result = await svc.search(
+      { query: '*:*', metadataFields: ['source', 'lineage'] },
+      ctx,
+      startCallDeadline(ctx.signal),
+    );
+
+    expect(Object.getPrototypeOf(result.items[0]?.other_metadata)).toBeNull();
+    expect(result.items[0]?.other_metadata).toEqual({ source: 'SBD' });
+    expect(result.items[1]).not.toHaveProperty('other_metadata');
+    expect(result.metadataFields).toEqual({
+      regular: [],
+      disallowed: [],
+      absent: ['lineage'],
+    });
+  });
+
+  it('omits regular row fields and disallowed entries from fl[], reports them and page-absent fields in notice, and handles own constructor/toString safely', async () => {
+    routeSearch(1, [
+      {
+        identifier: 'proto-row',
+        title: 'Regular Title',
+        'access-restricted-item': 'true',
+        constructor: 'own-ctor',
+        toString: 'own-str',
+        source: 'Audience',
+      },
+    ]);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*:*',
+      metadata_fields: [
+        'identifier',
+        'title',
+        'creator',
+        'mediatype',
+        'date',
+        'publicdate',
+        'downloads',
+        'avg_rating',
+        'num_reviews',
+        'collection',
+        'volume',
+        'language',
+        'access-restricted-item',
+        'access_restricted',
+        'creator_count',
+        '*',
+        'source*',
+        'source,lineage',
+        'source lineage',
+        'source\tlineage',
+        '__proto__',
+        'constructor',
+        'toString',
+        'Source',
+        'nonexistent_xyz',
+        'source',
+      ],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(http.calls).toHaveLength(1);
+    expect(sentFields()).toEqual([
+      [...BASE_FIELDS, 'constructor', 'toString', 'Source', 'nonexistent_xyz', 'source'],
+    ]);
+    const sc = result.structuredContent as {
+      items: Array<{ other_metadata?: Record<string, unknown>; access_restricted?: true }>;
+      notice?: string;
+    };
+    expect(sc.items[0]?.access_restricted).toBe(true);
+    const otherMeta = sc.items[0]?.other_metadata as Record<string, unknown>;
+    expect(Object.entries(otherMeta)).toEqual([
+      ['constructor', 'own-ctor'],
+      ['toString', 'own-str'],
+      ['source', 'Audience'],
+    ]);
+    expect(Object.hasOwn(otherMeta, '__proto__')).toBe(false);
+    expect(({} as Record<string, unknown>).constructor).toBe(Object);
+    const notice = sc.notice ?? '';
+    expect(notice).toContain('access-restricted-item (as access_restricted)');
+    for (const token of [
+      'identifier',
+      'title',
+      'creator',
+      'mediatype',
+      'date',
+      'publicdate',
+      'downloads',
+      'avg_rating',
+      'num_reviews',
+      'collection',
+      'volume',
+      'language',
+      'access_restricted',
+      'creator_count',
+      '"*"',
+      '"source*"',
+      '"source,lineage"',
+      '"source lineage"',
+      '"source\tlineage"',
+      '"__proto__"',
+      'Source',
+      'nonexistent_xyz',
+    ]) {
+      expect(notice).toContain(token);
+    }
+    expect(notice).not.toContain('constructor');
+    expect(notice).not.toContain('toString');
+  });
+
+  it('does not leak Object.prototype properties when constructor or toString is requested on a row without them', async () => {
+    routeSearch(1, [{ identifier: 'plain-row' }]);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*:*',
+      metadata_fields: ['constructor', 'toString'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as {
+      items: Array<Record<string, unknown>>;
+      notice?: string;
+    };
+    expect(sc.items[0]).not.toHaveProperty('other_metadata');
+    expect(sc.notice).toContain('constructor, toString');
+  });
+
+  it('converts description via descriptionToText (string and list) while keeping notes and source verbatim', async () => {
+    routeSearch(3, [
+      {
+        identifier: 'entity-desc',
+        description: '<p>Set 1</p><br>Lazy Lightnin&#39; -&gt; Supplication',
+        notes: '<b>raw</b> -&gt; kept',
+        source: '<b>SBD</b> -&gt; DAT',
+      },
+      {
+        identifier: 'list-desc',
+        description: ['<p>First &amp; foremost</p>', '   ', '<i>Second</i>'],
+      },
+      {
+        identifier: 'blank-desc',
+        description: '<p>   </p>',
+      },
+    ]);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*:*',
+      metadata_fields: ['description', 'notes', 'source'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as {
+      items: Array<{ identifier: string; other_metadata?: Record<string, unknown> }>;
+      notice?: string;
+    };
+    expect(sc.notice).toBeUndefined();
+    expect(sc.items[0]?.other_metadata).toEqual({
+      description: "Set 1\n\nLazy Lightnin' -> Supplication",
+      notes: '<b>raw</b> -&gt; kept',
+      source: '<b>SBD</b> -&gt; DAT',
+    });
+    expect(sc.items[1]?.other_metadata).toEqual({
+      description: ['First & foremost', 'Second'],
+    });
+    expect(sc.items[2]).not.toHaveProperty('other_metadata');
+  });
+
+  it('drops empty strings, non-finite/unsupported values, empty arrays, and invalid mixed arrays from other_metadata', async () => {
+    routeSearch(1, [
+      {
+        identifier: 'weird-values',
+        empty_str: '',
+        empty_arr: [],
+        null_val: null,
+        obj_val: { nested: 1 },
+        bad_mixed: ['ok', null],
+        bad_empty_elem: ['ok', ''],
+        bad_obj_elem: ['ok', { x: 1 }],
+        ok_mixed_primitives: ['ok', 42, true],
+        ok_neg_float: -3.5,
+        ok_bools: [true, false],
+        description: ['   ', '<br>'],
+      },
+    ]);
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*:*',
+      metadata_fields: [
+        'empty_str',
+        'empty_arr',
+        'null_val',
+        'obj_val',
+        'bad_mixed',
+        'bad_empty_elem',
+        'bad_obj_elem',
+        'ok_mixed_primitives',
+        'ok_neg_float',
+        'ok_bools',
+        'description',
+      ],
+    });
+
+    expect(result.isError).toBeFalsy();
+    const sc = result.structuredContent as {
+      items: Array<{ other_metadata?: Record<string, unknown> }>;
+      notice?: string;
+    };
+    expect(sc.items[0]?.other_metadata).toEqual({
+      ok_mixed_primitives: ['ok', 42, true],
+      ok_neg_float: -3.5,
+      ok_bools: [true, false],
+    });
+    for (const dropped of [
+      'empty_str',
+      'empty_arr',
+      'null_val',
+      'obj_val',
+      'bad_mixed',
+      'bad_empty_elem',
+      'bad_obj_elem',
+      'description',
+    ]) {
+      expect(sc.notice).toContain(dropped);
+    }
+    expect(sc.notice).not.toContain('ok_mixed_primitives');
+  });
+
+  it('documents metadata_fields (including smaller rows advice) and other_metadata on the schema', () => {
+    const inputDesc = iaSearchItems.input.shape.metadata_fields.description ?? '';
+    expect(inputDesc).toContain('other_metadata');
+    expect(inputDesc).toContain('smaller rows');
+    expect(iaSearchItems.enrichment?.notice.description).toContain('metadata_fields');
+    expect(iaSearchItems.description).toContain('metadata_fields');
+  });
+
+  it('suppresses absent-field notices on empty pages (0 results or past-end) while keeping regular and disallowed notices', async () => {
+    routeSearch(0);
+
+    const emptyResult = await runToolContract(iaSearchItems, {
+      query: 'zzz',
+      metadata_fields: ['source', 'title', 'bad*name'],
+    });
+
+    expect(emptyResult.isError).toBeFalsy();
+    const emptyNotice = (emptyResult.structuredContent as { notice?: string }).notice ?? '';
+    expect(emptyNotice).toContain('No items matched "zzz"');
+    expect(emptyNotice).toContain('title');
+    expect(emptyNotice).toContain('"bad*name"');
+    expect(emptyNotice).not.toContain('source');
+
+    http.reset();
+    routeSearch(10);
+    const pastEnd = await runToolContract(iaSearchItems, {
+      query: 'tesla',
+      page: 5,
+      metadata_fields: ['source'],
+    });
+    expect(pastEnd.isError).toBeFalsy();
+    const pastEndNotice = (pastEnd.structuredContent as { notice?: string }).notice ?? '';
+    expect(pastEndNotice).toContain('Page 5 is past the last page');
+    expect(pastEndNotice).not.toContain('source');
+  });
+
+  it('preserves metadata_fields across collection case-correction reruns', async () => {
+    routeSearchWith((req) => {
+      const params = new URL(req.url).searchParams;
+      const q = params.get('q') ?? '';
+      if (q.startsWith('identifier:')) {
+        return Response.json({
+          response: { numFound: 1, start: 0, docs: [{ identifier: 'GratefulDead' }] },
+        });
+      }
+      if (q.includes('collection:"GratefulDead"')) {
+        return Response.json({
+          response: {
+            numFound: 1,
+            start: 0,
+            docs: [{ identifier: 'gd1977-05-08', source: 'Matrix', year: 1977 }],
+          },
+        });
+      }
+      return Response.json({ response: { numFound: 0, start: 0, docs: [] } });
+    });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*:*',
+      collection: 'gratefuldead',
+      metadata_fields: ['source', 'year', 'lineage'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(http.calls).toHaveLength(3);
+    expect(sentFields()).toEqual([
+      [...BASE_FIELDS, 'source', 'year', 'lineage'],
+      ['identifier'],
+      [...BASE_FIELDS, 'source', 'year', 'lineage'],
+    ]);
+    const sc = result.structuredContent as {
+      items: Array<{ other_metadata?: Record<string, unknown> }>;
+      notice?: string;
+    };
+    expect(sc.items[0]?.other_metadata).toEqual({ source: 'Matrix', year: 1977 });
+    expect(sc.notice).toContain('so this page searched "GratefulDead"');
+    expect(sc.notice).toContain('lineage');
+  });
+
+  it.each([
+    ['omitted', undefined],
+    ['empty array', []],
+    ['blank-only entries', ['', '   ']],
+  ])(
+    'keeps requests, output, and format identical when metadata_fields is %s',
+    async (_label, metadata_fields) => {
+      routeSearch(1, [{ identifier: 'a', title: 'Item A', source: 'should-not-appear' }]);
+
+      const result = await runToolContract(iaSearchItems, {
+        query: 'tesla',
+        ...(metadata_fields !== undefined ? { metadata_fields } : {}),
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(sentFields()).toEqual([BASE_FIELDS]);
+      const sc = result.structuredContent as {
+        items: Array<Record<string, unknown>>;
+        notice?: string;
+      };
+      expect(sc.items[0]).toEqual({ identifier: 'a', title: 'Item A' });
+      expect(sc.items[0]).not.toHaveProperty('other_metadata');
+      expect(sc.notice).toBeUndefined();
+      expect(contentText(result)).not.toContain('source');
+    },
+  );
 });

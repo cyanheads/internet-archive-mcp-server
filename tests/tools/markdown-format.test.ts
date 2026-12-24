@@ -164,6 +164,31 @@ describe('upstream Markdown syntax', () => {
     expect(other_metadata['*key*']).toBe('<i>val</i>\n- item');
   });
 
+  it('escapes ia_search_items other_metadata keys and values without altering structured values', () => {
+    const other_metadata = Object.create(null) as Record<
+      string,
+      string | number | boolean | Array<string | number | boolean>
+    >;
+    other_metadata['*key*'] = '<i>val</i>\n- item';
+    other_metadata['a\n# b'] = ['*one*', '[two](x)'];
+    other_metadata.year = 1977;
+    other_metadata.item_size = 1543384427;
+    other_metadata.ok = true;
+    other_metadata.stars = [5, 4];
+    const search = {
+      items: [{ identifier: 'a', other_metadata }],
+      total_found: 1,
+      page: 1,
+      rows: 50,
+    };
+    const block = firstTextBlock(iaSearchItems.format!(search));
+    expect(block.text).toBe(
+      '**1 total results** — Page 1 (1 shown, 50 per page)\n\n## a\n**Identifier:** a\n**\\*key\\*:** \\<i>val\\</i>\\\n\\- item\n**a\\\n\\# b:**\n\n- \\*one\\*\n- \\[two\\](x)\n\n**year:** 1977\n**item_size:** 1543384427\n**ok:** true\n**stars:**\n\n- 5\n- 4\n',
+    );
+    expect(other_metadata['*key*']).toBe('<i>val</i>\n- item');
+    expect(other_metadata.year).toBe(1977);
+  });
+
   it('escapes review fields outside ATX headings without altering structured values, and renders empty reviews', () => {
     const reviews = [
       {

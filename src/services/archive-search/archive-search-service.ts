@@ -15,6 +15,7 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
 import type { CallDeadline } from '../call-deadline.js';
+import { descriptionToText } from '../html-text.js';
 import { normalizeQuotes } from '../normalize-quotes.js';
 import { stringOrList } from '../string-or-list.js';
 import {
@@ -41,6 +42,10 @@ import { languageSpellings } from './language-spellings.js';
 import type {
   FullTextSearchResult,
   IdentifierLookup,
+  RegularSearchField,
+  SearchMetadataFieldsReport,
+  SearchMetadataScalar,
+  SearchMetadataValue,
   SearchResult,
   SearchResultItem,
 } from './types.js';
@@ -107,6 +112,100 @@ const SEARCH_FIELDS = [
   'language',
   'access-restricted-item',
 ];
+
+/** Regular row fields: all 13 `SEARCH_FIELDS` plus output-only names `access_restricted` and `creator_count`. */
+const REGULAR_SEARCH_FIELDS: ReadonlySet<string> = new Set([
+  ...SEARCH_FIELDS,
+  'access_restricted',
+  'creator_count',
+]);
+
+/** `SEARCH_FIELDS` entries whose output row property uses a different name. */
+const RENAMED_SEARCH_FIELDS: ReadonlyMap<string, string> = new Map([
+  ['access-restricted-item', 'access_restricted'],
+]);
+
+/** Characters disallowed in `metadata_fields` because Advanced Search expands `*` as a glob or splits on `,` / whitespace. */
+const DISALLOWED_FIELD_NAME = /[*,\s]/;
+
+/** Trim `metadata_fields` entries, drop blanks, and deduplicate preserving first-seen order. */
+function normalizeMetadataFields(fields: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of fields) {
+    const trimmed = raw.trim();
+    if (trimmed === '' || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    normalized.push(trimmed);
+  }
+  return normalized;
+}
+
+/** Partition normalized `metadata_fields` into extra `fl[]` names, regular row fields, and disallowed entries. */
+function partitionMetadataFields(fields: readonly string[]):
+  | {
+      disallowed: string[];
+      regular: RegularSearchField[];
+      requested: string[];
+    }
+  | undefined {
+  const normalized = normalizeMetadataFields(fields);
+  if (normalized.length === 0) return undefined;
+  const requested: string[] = [];
+  const regular: RegularSearchField[] = [];
+  const disallowed: string[] = [];
+  for (const name of normalized) {
+    if (REGULAR_SEARCH_FIELDS.has(name)) {
+      const output = RENAMED_SEARCH_FIELDS.get(name);
+      regular.push(output ? { requested: name, output } : { requested: name });
+    } else if (name === '__proto__' || DISALLOWED_FIELD_NAME.test(name)) {
+      disallowed.push(name);
+    } else {
+      requested.push(name);
+    }
+  }
+  return { requested, regular, disallowed };
+}
+
+/** Whether `value` is a non-empty string, finite number, or boolean. */
+function isMetadataScalar(value: unknown): value is SearchMetadataScalar {
+  return (
+    (typeof value === 'string' && value !== '') ||
+    (typeof value === 'number' && Number.isFinite(value)) ||
+    typeof value === 'boolean'
+  );
+}
+
+/**
+ * Relay an indexed metadata value when it is a non-empty string, finite number, boolean, or
+ * dense non-empty array of those primitives; drop any other shape.
+ */
+function searchMetadataValue(raw: unknown): SearchMetadataValue | undefined {
+  if (isMetadataScalar(raw)) return raw;
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const kept: SearchMetadataScalar[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!(i in raw) || !isMetadataScalar(raw[i])) return undefined;
+    kept.push(raw[i] as SearchMetadataScalar);
+  }
+  return kept;
+}
+
+/** Convert an indexed `description` string or dense list of strings via `descriptionToText`, dropping blanks. */
+function descriptionMetadataValue(raw: unknown): string | string[] | undefined {
+  if (typeof raw === 'string') {
+    const text = descriptionToText(raw);
+    return text === '' ? undefined : text;
+  }
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const values: string[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    if (!(i in raw) || typeof raw[i] !== 'string') return undefined;
+    const text = descriptionToText(raw[i] as string);
+    if (text !== '') values.push(text);
+  }
+  return values.length > 0 ? values : undefined;
+}
 
 /**
  * A string value as the text of a Solr phrase ("value"), which it cannot close early. A
@@ -291,6 +390,7 @@ export interface SearchParams {
   dateTo?: string | undefined;
   language?: string | undefined;
   mediatype?: string | undefined;
+  metadataFields?: readonly string[] | undefined;
   page?: number | undefined;
   query: string;
   rows?: number | undefined;
@@ -350,6 +450,9 @@ export class ArchiveSearchService {
     // URLSearchParams converts lone surrogates to U+FFFD. Echo that same wire value.
     const q = searchQuery(params, bounds, ctx).toWellFormed();
     const dateRangeInverted = inverted(bounds);
+    const metadataPlan = params.metadataFields
+      ? partitionMetadataFields(params.metadataFields)
+      : undefined;
     return withRetry(
       async ({ signal }) => {
         deadline.assertTimeLeft();
@@ -364,6 +467,11 @@ export class ArchiveSearchService {
         // fl[] and sort[] use the repeating-key form that URLSearchParams handles
         for (const field of SEARCH_FIELDS) {
           qp.append('fl[]', field);
+        }
+        if (metadataPlan) {
+          for (const field of metadataPlan.requested) {
+            qp.append('fl[]', field);
+          }
         }
         const sort = params.sort ?? DEFAULT_SORT;
         qp.append('sort[]', sort);
@@ -380,6 +488,7 @@ export class ArchiveSearchService {
         });
         const body = readEnvelope(text, (page - 1) * rows, rows, ctx);
         const totalFound = body.numFound;
+        const presentFields = new Set<string>();
 
         const items: SearchResultItem[] = body.docs.map((d) => {
           const title = stringOrList(d.title);
@@ -392,6 +501,19 @@ export class ArchiveSearchService {
           const storedCollection = stringOrList(d.collection);
           const collection =
             storedCollection === undefined ? undefined : withoutFavorites(storedCollection);
+          let otherMetadata: Record<string, SearchMetadataValue> | undefined;
+          if (metadataPlan && metadataPlan.requested.length > 0) {
+            for (const key of metadataPlan.requested) {
+              if (!Object.hasOwn(d, key)) continue;
+              const raw = d[key];
+              const parsed =
+                key === 'description' ? descriptionMetadataValue(raw) : searchMetadataValue(raw);
+              if (parsed === undefined) continue;
+              otherMetadata ??= Object.create(null) as Record<string, SearchMetadataValue>;
+              otherMetadata[key] = parsed;
+              presentFields.add(key);
+            }
+          }
           return {
             identifier: d.identifier,
             ...(title !== undefined ? { title } : {}),
@@ -407,8 +529,20 @@ export class ArchiveSearchService {
             ...(typeof d.num_reviews === 'number' ? { num_reviews: d.num_reviews } : {}),
             ...(collection ? { collection } : {}),
             ...(d['access-restricted-item'] === 'true' ? { access_restricted: true as const } : {}),
+            ...(otherMetadata !== undefined ? { other_metadata: otherMetadata } : {}),
           };
         });
+
+        const metadataFields: SearchMetadataFieldsReport | undefined = metadataPlan
+          ? {
+              regular: metadataPlan.regular,
+              disallowed: metadataPlan.disallowed,
+              absent:
+                items.length > 0
+                  ? metadataPlan.requested.filter((key) => !presentFields.has(key))
+                  : [],
+            }
+          : undefined;
 
         ctx.log.debug('Search completed', { query: q, totalFound, count: items.length });
         return {
@@ -419,6 +553,7 @@ export class ArchiveSearchService {
           dateRangeInverted,
           effectiveQuery: q,
           effectiveSort: qp.getAll('sort[]'),
+          ...(metadataFields ? { metadataFields } : {}),
         };
       },
       {

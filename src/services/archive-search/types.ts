@@ -23,6 +23,28 @@ export type IdentifierLookupFn = (
   deadline: CallDeadline,
 ) => Promise<IdentifierLookup | undefined>;
 
+/** A scalar value kept in `SearchResultItem.other_metadata`. */
+export type SearchMetadataScalar = string | number | boolean;
+
+/** A value kept in `SearchResultItem.other_metadata` (scalar or non-empty list of scalars). */
+export type SearchMetadataValue = SearchMetadataScalar | SearchMetadataScalar[];
+
+/** A requested `metadata_fields` entry that resolves to a regular row field. */
+export interface RegularSearchField {
+  output?: string;
+  requested: string;
+}
+
+/** Audit of a search's `metadata_fields` request for caller notices. */
+export interface SearchMetadataFieldsReport {
+  /** Requested `fl[]` names absent from every row on the returned page (empty when `items.length === 0`). */
+  absent: string[];
+  /** Entries omitted because they contain `*`, `,`, whitespace, or are `__proto__`. */
+  disallowed: string[];
+  /** Entries omitted because they already map to a regular row field. */
+  regular: RegularSearchField[];
+}
+
 /** A single search result item from the Internet Archive. */
 export interface SearchResultItem {
   /** Present when `access-restricted-item` is `"true"`, the only value the Archive sets. */
@@ -47,6 +69,8 @@ export interface SearchResultItem {
   mediatype?: string;
   /** All reviews, including unrated ones. */
   num_reviews?: number;
+  /** Additional indexed metadata fields requested via `metadata_fields`, present only when at least one requested field exists on this row. */
+  other_metadata?: Record<string, SearchMetadataValue>;
   /** When the item became public on the Archive, ISO 8601 in UTC as Advanced Search returns it. */
   publicdate?: string | string[];
   /** Item title; a few records carry a list. */
@@ -65,6 +89,8 @@ export interface SearchResult {
   effectiveSort: string[];
   /** Items returned for this page. */
   items: SearchResultItem[];
+  /** Present when non-blank `metadata_fields` were requested; reports regular, disallowed, and page-absent fields. */
+  metadataFields?: SearchMetadataFieldsReport;
   /** Current page number (1-indexed). */
   page: number;
   /** Number of rows requested per page. */

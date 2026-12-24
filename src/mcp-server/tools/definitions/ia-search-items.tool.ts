@@ -31,23 +31,37 @@ const DESCENDING_SORT_KEY = /^-([^\s:-][^\s:]*)$/;
 /** A sort key of one field, optionally followed by whitespace and asc or desc in any case. */
 const SORT_KEY = /^(\S+)(?:\s+(asc|desc))?$/i;
 
-/** A field as sent: random, which Advanced Search accepts only in lowercase, lowercased; any other as given. */
-const sortField = (field: string): string => (field.toLowerCase() === 'random' ? 'random' : field);
+/**
+ * A field as sent: `random` lowercased, `relevance` and `_score` (any case) mapped to `_score`,
+ * any other field as given.
+ */
+const sortField = (field: string): string => {
+  const lower = field.toLowerCase();
+  if (lower === 'random') return 'random';
+  if (lower === 'relevance' || lower === '_score') return '_score';
+  return field;
+};
+
+type NormalizedSort =
+  | { sort: string; undirected: string[] }
+  | { invalidKey: string; kind: 'unknown_direction' | 'ascending_relevance' };
 
 /**
  * `sort` as Advanced Search reads it, with the fields it named no direction for. Advanced Search
  * honors desc only in lowercase after one space: it sorts `DESC`, `Desc`, a doubled space, and a
  * field with no direction ascending, and answers a tab with `[UNSUPPORTED_SORT]`. It reads
  * `-<field>` and `<field>:desc` as descending, but `<field>:DESC` and a colon with whitespace
- * around it ascending, and rejects random in any case but lowercase. Each comma-separated key is
- * trimmed; `-<field>` is sent as `<field> desc`, a field and its direction after whitespace or a
- * colon as `<field> asc` or `<field> desc`, random lowercase, and a lone field other than random
- * as `<field> asc`, what Advanced Search does with it anyway. Normalize full direction words too,
- * rejecting an unknown word before the Archive silently orders the field ascending.
+ * around it ascending, and rejects random and `_score` in any case but lowercase. It accepts
+ * `_score desc` for relevance ranking, ignores `asc` on `_score` (still sorting descending), and
+ * rejects `relevance`. Each comma-separated key is trimmed; `relevance` and `_score` in any case
+ * with no direction, `desc`/`descending`, or leading `-` normalize to `_score desc` with no
+ * notice, while ascending forms are rejected locally; `-<field>` is sent as `<field> desc`, a
+ * field and its direction after whitespace or a colon as `<field> asc` or `<field> desc`, random
+ * lowercase, and any other lone field as `<field> asc`, what Advanced Search does with it anyway.
+ * Normalize full direction words too, rejecting an unknown word before the Archive silently orders
+ * the field ascending.
  */
-function normalizeSort(
-  sort: string,
-): { sort: string; undirected: string[] } | { invalidKey: string } {
+function normalizeSort(sort: string): NormalizedSort {
   const undirected: string[] = [];
   const keys: string[] = [];
   for (const raw of sort.split(',')) {
@@ -55,10 +69,15 @@ function normalizeSort(
     const [, name, word] = DIRECTED_SORT_KEY.exec(key) ?? [];
     if (name && word) {
       const direction = word.toLowerCase();
-      if (direction === 'asc' || direction === 'ascending') keys.push(`${sortField(name)} asc`);
-      else if (direction === 'desc' || direction === 'descending')
-        keys.push(`${sortField(name)} desc`);
-      else return { invalidKey: key };
+      const normalized = sortField(name);
+      if (direction === 'asc' || direction === 'ascending') {
+        if (normalized === '_score') return { invalidKey: key, kind: 'ascending_relevance' };
+        keys.push(`${normalized} asc`);
+      } else if (direction === 'desc' || direction === 'descending') {
+        keys.push(`${normalized} desc`);
+      } else {
+        return { invalidKey: key, kind: 'unknown_direction' };
+      }
       continue;
     }
     const descending = DESCENDING_SORT_KEY.exec(key)?.[1];
@@ -68,11 +87,15 @@ function normalizeSort(
     }
     const [, field, direction] = SORT_KEY.exec(key) ?? [];
     if (!field) keys.push(key);
-    else if (direction) keys.push(`${sortField(field)} ${direction.toLowerCase()}`);
-    else if (sortField(field) === 'random') keys.push('random');
     else {
-      undirected.push(field);
-      keys.push(`${field} asc`);
+      const normalized = sortField(field);
+      if (direction) keys.push(`${normalized} ${direction.toLowerCase()}`);
+      else if (normalized === 'random') keys.push('random');
+      else if (normalized === '_score') keys.push('_score desc');
+      else {
+        undirected.push(field);
+        keys.push(`${field} asc`);
+      }
     }
   }
   return { sort: keys.join(','), undirected };
@@ -84,7 +107,7 @@ const quoted = (values: string[]): string => values.map((v) => `"${v}"`).join(',
 export const iaSearchItems = tool('ia_search_items', {
   title: 'Search Internet Archive Items',
   description:
-    'Search the Internet Archive library (125M+ items) using the Advanced Search (Solr) API. Filter by media type (texts, audio, movies, software, image, etc.), collection, creator, publication date range, and language. Sort by views (downloads, the default), date, title, or random. Supports pagination via page/rows. Returns identifiers, titles, creators (the first 10, with creator_count when a record lists more), media types, publication dates, upload dates (publicdate), volumes (volume), languages (language), views (downloads), average review ratings (avg_rating) for rated reviews only and review counts (num_reviews) including unrated reviews, collections (without fav- favorites lists), whether the item is access-restricted (access_restricted — item-level, such as a lending library; download refusal is per file, see private in ia_get_item), total_found, and current page/rows for pagination context. The effective_query and ordered effective_sort show the search sent to the Archive. Use ia_get_item with a returned identifier to get full metadata and file manifests. To search inside the full text of items across the library, use ia_search_full_text.',
+    'Search the Internet Archive library (125M+ items) using the Advanced Search (Solr) API. Filter by media type (texts, audio, movies, software, image, etc.), collection, creator, publication date range, and language. Sort by views (downloads desc, the default), relevance (best match for keyword queries, normalized to _score desc), date, title, or random. Supports pagination via page/rows. Returns identifiers, titles, creators (the first 10, with creator_count when a record lists more), media types, publication dates, upload dates (publicdate), volumes (volume), languages (language), views (downloads), average review ratings (avg_rating) for rated reviews only and review counts (num_reviews) including unrated reviews, collections (without fav- favorites lists), whether the item is access-restricted (access_restricted — item-level, such as a lending library; download refusal is per file, see private in ia_get_item), optional requested metadata_fields in other_metadata, total_found, and current page/rows for pagination context. The effective_query and ordered effective_sort show the search sent to the Archive. Use ia_get_item with a returned identifier to get full metadata and file manifests. To search inside the full text of items across the library, use ia_search_full_text.',
   annotations: { readOnlyHint: true, openWorldHint: true },
 
   input: z.object({
@@ -139,7 +162,13 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Sort order in Solr format: a sortable field followed by asc or desc, e.g. "downloads desc", "date asc", "publicdate desc", "titleSorter asc", or "random"; "-downloads" and "downloads:desc" also mean "downloads desc". The field downloads orders by views. Supply asc or desc in any case after whitespace or a colon. The server also accepts ascending, descending and random in any case. It sends directions and random lowercase, and a field with no direction sorts ascending, with a notice. Default: "downloads desc". Advanced Search has no relevance sort. Except under random, results tied under the sort are ordered by identifier, so consecutive pages neither repeat nor skip an item.',
+        'Sort order in Solr format: a sortable field followed by asc or desc, e.g. "relevance", "downloads desc", "date asc", "publicdate desc", "titleSorter asc", or "random"; "-downloads" and "downloads:desc" also mean "downloads desc". Use "relevance" (normalized to "_score desc") for keyword queries and "downloads desc" (the default) for most viewed; relevance has no ascending order and is meaningless with filters alone (*:*). The field downloads orders by views. Supply asc or desc in any case after whitespace or a colon. The server also accepts ascending, descending, relevance, _score, and random in any case. It sends directions and random lowercase, normalizes bare relevance or _score to "_score desc", and otherwise a field with no direction sorts ascending, with a notice. Default: "downloads desc". Except under random, results tied under the sort are ordered by identifier, so consecutive pages neither repeat nor skip an item.',
+      ),
+    metadata_fields: z
+      .array(z.string().describe('Exact indexed metadata field name to return in other_metadata.'))
+      .optional()
+      .describe(
+        'Additional indexed metadata field names to return on each row in other_metadata (e.g. "source", "lineage", "taper", "venue", "subject", "publisher", "notes", "description", "item_size", "year", "format"). Entries are trimmed, blanks dropped, deduplicated preserving first-seen order, and requested with exact case. Regular row fields, disallowed names (holding *, commas, whitespace, or __proto__), and fields absent from every row on the page are reported in notice. Use smaller rows when requesting long fields such as description or notes.',
       ),
     rows: pageSizeInput(ROWS_CAP)
       .default(50)
@@ -256,6 +285,28 @@ export const iaSearchItems = tool('ia_search_items', {
               .describe(
                 'Present when the item is in an access-restricted collection, such as a lending library. Whether a download is refused is per file: see each file’s private in ia_get_item.',
               ),
+            other_metadata: z
+              .record(
+                z.string(),
+                z.union([
+                  z.string().describe('Single string metadata value.'),
+                  z.number().describe('Single numeric metadata value.'),
+                  z.boolean().describe('Single boolean metadata value.'),
+                  z
+                    .array(
+                      z.union([
+                        z.string().describe('String metadata value.'),
+                        z.number().describe('Numeric metadata value.'),
+                        z.boolean().describe('Boolean metadata value.'),
+                      ]),
+                    )
+                    .describe('Multiple metadata values.'),
+                ]),
+              )
+              .optional()
+              .describe(
+                'Requested indexed metadata fields present on this row, keyed by exact field name. Omitted when metadata_fields is not provided or no requested field is present on the row.',
+              ),
           })
           .describe('A single Internet Archive item.'),
       )
@@ -286,7 +337,7 @@ export const iaSearchItems = tool('ia_search_items', {
       .string()
       .optional()
       .describe(
-        'Reports corrections to letter case and ambiguous or missing collections, explains empty results and past-end pages, gives paging steps after a rows cap, and notes a sort direction assumed ascending.',
+        'Reports corrections to letter case and ambiguous or missing collections, explains empty results and past-end pages, gives paging steps after a rows cap, notes a sort direction assumed ascending, and reports regular, disallowed, or page-absent metadata_fields entries.',
       ),
   },
 
@@ -346,9 +397,9 @@ export const iaSearchItems = tool('ia_search_items', {
     {
       reason: 'invalid_query',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A query ends in an unpaired backslash, a punctuation- or symbol-only term would be ignored, a sort direction is unknown, or Advanced Search rejected the query syntax, an unquoted URL, the query length, or the sort field.',
+      when: 'A query ends in an unpaired backslash, a punctuation- or symbol-only term would be ignored, a sort direction is unknown or ascending on relevance/_score, or Advanced Search rejected the query syntax, an unquoted URL, the query length, or the sort field.',
       recovery:
-        'Replace ignored punctuation or symbols with searchable terms or use the match-all query for filters alone. Fix the query named in the message: close every parenthesis, quote, and range bracket, double or drop a trailing backslash, write field prefixes as field:value, put a URL in quotes, keep the query and its filters within 2,047 characters, and sort by a sortable field such as downloads, date, publicdate, or titleSorter followed by asc or desc (ascending or descending).',
+        'Replace ignored punctuation or symbols with searchable terms or use the match-all query for filters alone. Fix the query named in the message: close every parenthesis, quote, and range bracket, double or drop a trailing backslash, write field prefixes as field:value, put a URL in quotes, keep the query and its filters within 2,047 characters, and sort by relevance (descending only) or a sortable field such as downloads, date, publicdate, or titleSorter followed by asc or desc (ascending or descending).',
       severity: 'warning',
       thrownBy: 'service',
     },
@@ -406,7 +457,9 @@ export const iaSearchItems = tool('ia_search_items', {
     if (sort && 'invalidKey' in sort) {
       throw ctx.fail(
         'invalid_query',
-        `Unknown sort direction in "${sort.invalidKey}". Use asc or desc (ascending or descending).`,
+        sort.kind === 'ascending_relevance'
+          ? `Relevance sort ("${sort.invalidKey}") only supports descending order. Use "relevance" or "_score desc".`
+          : `Unknown sort direction in "${sort.invalidKey}". Use asc or desc (ascending or descending).`,
         ctx.recoveryFor('invalid_query'),
       );
     }
@@ -419,6 +472,7 @@ export const iaSearchItems = tool('ia_search_items', {
       dateTo,
       language,
       sort: sort?.sort,
+      metadataFields: input.metadata_fields,
       rows,
       page: input.page,
     };
@@ -501,6 +555,29 @@ export const iaSearchItems = tool('ia_search_items', {
         `sort gives no direction for ${quoted(undirected)}, so ${undirected.length === 1 ? 'it was' : 'they were'} sent as ${quoted(undirected.map((field) => `${field} asc`))}, ascending; add desc for descending, e.g. "${undirected[0]} desc".`,
       );
     }
+    const mf = result.metadataFields;
+    if (mf) {
+      if (mf.regular.length > 0) {
+        const list = mf.regular
+          .map((entry) =>
+            entry.output ? `${entry.requested} (as ${entry.output})` : entry.requested,
+          )
+          .join(', ');
+        notices.push(
+          `Regular ${mf.regular.length === 1 ? 'field' : 'fields'} omitted from other_metadata (already returned directly): ${list}.`,
+        );
+      }
+      if (mf.disallowed.length > 0) {
+        notices.push(
+          `Disallowed metadata_fields ${mf.disallowed.length === 1 ? 'entry' : 'entries'} omitted (cannot contain *, commas, whitespace, or __proto__): ${quoted(mf.disallowed)}.`,
+        );
+      }
+      if (mf.absent.length > 0) {
+        notices.push(
+          `Requested metadata ${mf.absent.length === 1 ? 'field' : 'fields'} absent from every row on this page (exact-case): ${mf.absent.join(', ')}.`,
+        );
+      }
+    }
     if (capped) {
       ctx.enrich.truncated({
         shown: result.items.length,
@@ -545,6 +622,15 @@ export const iaSearchItems = tool('ia_search_items', {
       if (item.num_reviews != null) lines.push(`**Reviews:** ${item.num_reviews.toLocaleString()}`);
       if (item.collection) pushLabelledField(lines, 'Collection', item.collection);
       if (item.access_restricted) lines.push('**Access Restricted:** true');
+      if (item.other_metadata) {
+        for (const [key, value] of Object.entries(item.other_metadata)) {
+          pushLabelledField(
+            lines,
+            escapeMarkdownInline(key),
+            Array.isArray(value) ? value.map(String) : String(value),
+          );
+        }
+      }
       // A list of two or more values already ends with the blank line between items.
       if (lines.at(-1) !== '') lines.push('');
     }

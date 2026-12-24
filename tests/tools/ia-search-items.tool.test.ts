@@ -461,6 +461,14 @@ describe('iaSearchItems', () => {
     ['downloads:DESC', 'downloads desc', false],
     ['downloads descending', 'downloads desc', false],
     ['RANDOM', 'random', false],
+    ['relevance', '_score desc', false],
+    ['RELEVANCE', '_score desc', false],
+    ['relevance:DESC', '_score desc', false],
+    ['-relevance', '_score desc', false],
+    ['_score', '_score desc', false],
+    ['_SCORE desc', '_score desc', false],
+    ['-_score', '_score desc', false],
+    ['relevance,date DESC', '_score desc,date desc', false],
     ['   ', undefined, false],
   ])('forwards sort %j as %j, with a direction notice: %s', async (sort, forwarded, notice) => {
     mockService.search.mockResolvedValue({
@@ -485,6 +493,69 @@ describe('iaSearchItems', () => {
     } else {
       expect(structured).not.toHaveProperty('notice');
     }
+  });
+
+  it.each(['relevance asc', 'relevance:asc', '_score ascending', 'downloads desc,_SCORE:ASC'])(
+    'rejects ascending relevance sort %j as invalid_query without calling the service',
+    async (sort) => {
+      const result = await runToolContract(iaSearchItems, { query: 'climate', sort });
+
+      expect(result.isError).toBe(true);
+      expect(errorOf(result)).toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'invalid_query' },
+      });
+      expect(contentText(result)).toContain('descending');
+      expect(mockService.search).not.toHaveBeenCalled();
+    },
+  );
+
+  it('forwards metadata_fields to the service and surfaces regular, disallowed, and absent notices', async () => {
+    mockService.search.mockResolvedValue({
+      ...EMPTY_PAGE,
+      items: [
+        {
+          identifier: 'gd1977-05-08',
+          other_metadata: { source: 'Matrix', year: 1977 },
+        },
+      ],
+      totalFound: 1,
+      metadataFields: {
+        regular: [
+          { requested: 'title' },
+          { requested: 'access-restricted-item', output: 'access_restricted' },
+        ],
+        disallowed: ['bad*name'],
+        absent: ['lineage'],
+      },
+    });
+
+    const result = await runToolContract(iaSearchItems, {
+      query: '*:*',
+      metadata_fields: ['source', 'year', 'lineage', 'title', 'access-restricted-item', 'bad*name'],
+    });
+
+    expect(result.isError).toBeFalsy();
+    expect(mockService.search).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadataFields: [
+          'source',
+          'year',
+          'lineage',
+          'title',
+          'access-restricted-item',
+          'bad*name',
+        ],
+      }),
+      expect.anything(),
+      expect.objectContaining({ budgetSeconds: 55 }),
+    );
+    const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+    expect(notice).toContain('title, access-restricted-item (as access_restricted)');
+    expect(notice).toContain('"bad*name"');
+    expect(notice).toContain('lineage');
+    expect(contentText(result)).toContain('**source:** Matrix');
+    expect(contentText(result)).toContain('**year:** 1977');
   });
 
   it('strips whitespace-only optional filters before forwarding', async () => {
@@ -717,6 +788,37 @@ describe('iaSearchItems', () => {
       const block = firstTextBlock(iaSearchItems.format!(output));
       expect(block.text).toBe(
         '**3 total results** — Page 1 (3 shown, 50 per page)\n\n## restricted-list\n**Identifier:** restricted-list\n**Public Date:** 2014-10-24T16:15:43Z\n**Volume:** \\*2\\*\n**Language:**\n\n- eng\n- \\[grc\\](x)\n\n**Views:** 10\n**Collection:**\n\n- c1\n- c2\n\n**Access Restricted:** true\n\n## restricted-single\n**Identifier:** restricted-single\n**Volume:**\n\n- 1931\n- 18\n\n**Language:** eng\n**Collection:** inlibrary\n**Access Restricted:** true\n\n## plain\n**Identifier:** plain\n',
+      );
+    });
+
+    it('renders other_metadata strings, numbers without locale commas, booleans, and primitive arrays after regular fields', () => {
+      const other_metadata = Object.create(null) as Record<
+        string,
+        string | number | boolean | Array<string | number | boolean>
+      >;
+      other_metadata.source = 'Matrix';
+      other_metadata.year = 1977;
+      other_metadata.item_size = 1543384427;
+      other_metadata.flag = false;
+      other_metadata.stars = [5, 4, 5];
+      other_metadata.subject = ['Matrix', 'Soundboard'];
+      const output = {
+        items: [
+          {
+            identifier: 'gd1977-05-08',
+            collection: 'GratefulDead',
+            other_metadata,
+          },
+          { identifier: 'plain' },
+        ],
+        total_found: 2,
+        page: 1,
+        rows: 50,
+      };
+      expect(() => iaSearchItems.output.parse(output)).not.toThrow();
+      const block = firstTextBlock(iaSearchItems.format!(output));
+      expect(block.text).toBe(
+        '**2 total results** — Page 1 (2 shown, 50 per page)\n\n## gd1977-05-08\n**Identifier:** gd1977-05-08\n**Collection:** GratefulDead\n**source:** Matrix\n**year:** 1977\n**item_size:** 1543384427\n**flag:** false\n**stars:**\n\n- 5\n- 4\n- 5\n\n**subject:**\n\n- Matrix\n- Soundboard\n\n## plain\n**Identifier:** plain\n',
       );
     });
   });
