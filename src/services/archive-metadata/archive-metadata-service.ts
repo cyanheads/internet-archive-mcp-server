@@ -196,8 +196,14 @@ function searchStalled(file: string, searchStart: number, ctx: Context): McpErro
 
 const METADATA_BASE = 'https://archive.org/metadata';
 
-/** Readable text formats, lowercased, in the order the default pick prefers them. */
-const TEXT_FORMATS_PRIORITY = ['djvutxt', 'text', 'plain text'];
+/** Readable text formats, lowercased, in the order the default pick prefers them ahead of other `.txt` files. */
+const TEXT_FORMATS_PRIORITY = ['djvutxt', 'text', 'plain text'] as const;
+
+/** Readable caption tiers, lowercased, in the order the default pick prefers them after `.txt` files. */
+const CAPTION_TIERS = [
+  { format: 'subrip', extension: '.srt' },
+  { format: 'web video text tracks', extension: '.vtt' },
+] as const;
 
 /** Which file `getTextContent` reads, and from where. */
 export interface TextSelection {
@@ -892,7 +898,7 @@ export class ArchiveMetadataService {
       if (incomplete) throw incompleteManifest(ctx);
       if (name !== undefined) throw invalidFile(ctx, resolved, name);
       throw notFound(
-        `Item "${resolved}" has no readable text file: its manifest lists no DjVuTXT, Text, or Plain Text file and no .txt file other than Metadata sidecars.`,
+        `Item "${resolved}" has no readable text file: its manifest lists no DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks file and no .txt, .srt, or .vtt file other than Metadata sidecars.`,
         { reason: 'no_text_file', identifier: resolved, ...ctx.recoveryFor('no_text_file') },
       );
     }
@@ -1311,26 +1317,49 @@ function itemNotFound(ctx: Context, identifier: string, message: string): McpErr
 }
 
 /**
- * A file `ia_get_text` reads: format DjVuTXT, Text, or Plain Text in any case, or a `.txt`
- * name whose format is not Metadata — the `*_meta.txt` sidecars holding the request headers
- * of an upload, which carry none of the item's text.
+ * A file `ia_get_text` reads: format DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks
+ * in any case, or a `.txt`, `.srt`, or `.vtt` name (case-insensitive) whose format is not
+ * Metadata — excluding `*_meta.txt` sidecars and any `Metadata`-format caption sidecars.
  */
 function isReadableText(file: ArchiveFile): boolean {
   const format = file.format?.toLowerCase();
+  if (format !== undefined) {
+    if (TEXT_FORMATS_PRIORITY.some((entry) => entry === format)) return true;
+    if (CAPTION_TIERS.some((tier) => tier.format === format)) return true;
+    if (format === 'metadata') return false;
+  }
+  const lowerName = file.name.toLowerCase();
   return (
-    (format !== undefined && TEXT_FORMATS_PRIORITY.includes(format)) ||
-    (file.name.endsWith('.txt') && format !== 'metadata')
+    lowerName.endsWith('.txt') || CAPTION_TIERS.some((tier) => lowerName.endsWith(tier.extension))
   );
 }
 
 /**
- * The default pick among an item's readable files, in manifest order: the first DjVuTXT, then
- * Text, then Plain Text, then the first other readable `.txt` file.
+ * The default pick among an item's readable files, in manifest order: DjVuTXT, Text, Plain Text,
+ * any other non-Metadata `.txt` (e.g. Closed Caption Text or unformatted `.txt`), SubRip then
+ * any other non-Metadata `.srt`, and Web Video Text Tracks then any other non-Metadata `.vtt`.
  */
 function defaultTextFile(readable: ArchiveFile[]): ArchiveFile | undefined {
   for (const format of TEXT_FORMATS_PRIORITY) {
     const match = readable.find((f) => f.format?.toLowerCase() === format);
     if (match) return match;
+  }
+  const otherTxt = readable.find((f) => {
+    const format = f.format?.toLowerCase();
+    return (
+      f.name.toLowerCase().endsWith('.txt') &&
+      format !== 'metadata' &&
+      !CAPTION_TIERS.some((tier) => tier.format === format)
+    );
+  });
+  if (otherTxt) return otherTxt;
+  for (const { format, extension } of CAPTION_TIERS) {
+    const byFormat = readable.find((f) => f.format?.toLowerCase() === format);
+    if (byFormat) return byFormat;
+    const byExt = readable.find(
+      (f) => f.name.toLowerCase().endsWith(extension) && f.format?.toLowerCase() !== 'metadata',
+    );
+    if (byExt) return byExt;
   }
   return readable[0];
 }
@@ -1354,7 +1383,7 @@ function invalidFile(ctx: Context, identifier: string, name: string, listed?: Ar
     ? `Item "${identifier}" lists no file named "${name}".`
     : listed.format
       ? `File "${name}" of item "${identifier}" has format "${listed.format}", which is not readable text.`
-      : `File "${name}" of item "${identifier}" lists no format and is not a .txt file, so it is not readable text.`;
+      : `File "${name}" of item "${identifier}" lists no format and is not a .txt, .srt, or .vtt file, so it is not readable text.`;
   return invalidParams(message, {
     reason: 'invalid_file',
     identifier,

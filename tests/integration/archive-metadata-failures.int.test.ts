@@ -1651,6 +1651,301 @@ describe('ia_get_text text file selection', () => {
     expect(contentText(result)).toContain(hint(iaGetText.errors, 'no_text_file'));
     expect(calls(isDownload)).toHaveLength(0);
   });
+
+  describe('SubRip and WebVTT caption files (#139)', () => {
+    const DOCTORIN = 'Doctorin1946';
+    const SRT_FILE = 'Doctorin1946.asr.srt';
+    const VTT_FILE = 'Doctorin1946.asr.vtt';
+    const SRT_BODY = [
+      '1',
+      '00:00:01,68 --> 00:00:02,48',
+      'When',
+      '',
+      '15',
+      '00:02:21,30 --> 00:02:27,44',
+      "This is the story of Canada's brand of",
+      'empty tennis Randall is more than a mere',
+      '',
+      '16',
+      '00:02:27,44 --> 00:02:28,48',
+      'character a picture.',
+      '',
+      '17',
+      '00:02:29,47 --> 00:02:34,79',
+      'He is the personification of the spirit',
+      'the ideals the disappointment the',
+      '',
+    ].join('\n');
+    const VTT_BODY = [
+      'WEBVTT',
+      '',
+      '00:00:01.680 --> 00:00:02.480',
+      'When',
+      '',
+      '00:02:29.470 --> 00:02:34.790',
+      'He is the personification of the spirit',
+      'the ideals the disappointment the',
+      '',
+    ].join('\n');
+
+    const doctorinFiles = [
+      { name: 'Doctorin1946.asr.js', format: 'Unknown', size: '138206' },
+      { name: SRT_FILE, format: 'SubRip', size: String(SRT_BODY.length), md5: 'srt-md5' },
+      {
+        name: VTT_FILE,
+        format: 'Web Video Text Tracks',
+        size: String(VTT_BODY.length),
+        md5: 'vtt-md5',
+      },
+      {
+        name: 'Doctorin1946_intermediate_asr.json',
+        format: 'Intermediate ASR JSON',
+        size: '20512',
+      },
+      { name: 'Doctorin1946_whisper_asr.json', format: 'Whisper ASR JSON', size: '292952' },
+      { name: 'Doctorin1946_meta.xml', format: 'Metadata', size: '1685' },
+    ];
+
+    const routeDoctorin = () => {
+      routeMetadata((request) =>
+        request.url.endsWith('/files')
+          ? Response.json({ result: doctorinFiles })
+          : Response.json({
+              metadata: { identifier: DOCTORIN, title: 'Doctorin 1946', mediatype: 'movies' },
+              server: 'ia800100.us.archive.org',
+              dir: `/1/items/${DOCTORIN}`,
+              files: doctorinFiles,
+            }),
+      );
+      routeDownload((request) => {
+        const name = decodeURIComponent(request.url.slice(request.url.lastIndexOf('/') + 1));
+        const body = name === VTT_FILE ? VTT_BODY : SRT_BODY;
+        const bytes = new TextEncoder().encode(body);
+        const start = Number(request.headers.get('range')?.slice(6, -1) ?? 0);
+        return new Response(bytes.subarray(start), {
+          status: start > 0 ? 206 : 200,
+          headers: {
+            'content-type': 'text/plain;charset=UTF-8',
+            etag: `"${name}"`,
+            'content-length': String(bytes.length - start),
+            ...(start > 0 && {
+              'content-range': `bytes ${start}-${bytes.length - 1}/${bytes.length}`,
+            }),
+          },
+        });
+      });
+    };
+
+    it('defaults to SubRip on Doctorin1946, preserves cues verbatim, and emits multi-file notice on both surfaces', async () => {
+      routeDoctorin();
+
+      const result = await runToolContract(iaGetText, { identifier: DOCTORIN });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        source_file: SRT_FILE,
+        source_file_bytes: SRT_BODY.length,
+        text: SRT_BODY,
+        has_more: false,
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toBe(
+        'This item has 2 readable text files; this page is from the default one, source_file. ia_get_item with format "SubRip" or "Web Video Text Tracks" lists them. Pass another one\'s name as file to read it.',
+      );
+      expect(contentText(result)).toContain('00:00:01,68 --> 00:00:02,48');
+      expect(contentText(result)).toContain(notice);
+      expect(calls(isMetadata)).toHaveLength(1);
+      expect(calls(isDownload)).toHaveLength(1);
+    });
+
+    it('reads explicit WebVTT, pages with continuation and char_offset, and searches with find across both formats', async () => {
+      routeDoctorin();
+      const run = session();
+
+      // Explicit WebVTT read + find inside a cue
+      const vttResult = await run({
+        identifier: DOCTORIN,
+        file: VTT_FILE,
+        find: 'personification of the spirit',
+      });
+      expect(vttResult.isError).toBeFalsy();
+      const expectedVttOffset = VTT_BODY.indexOf('personification of the spirit');
+      expect(vttResult.structuredContent).toMatchObject({
+        source_file: VTT_FILE,
+        char_offset: expectedVttOffset,
+        match_offset: expectedVttOffset,
+        text: VTT_BODY.slice(expectedVttOffset),
+      });
+      expect(vttResult.structuredContent).not.toHaveProperty('notice');
+
+      // Continuation paging over SubRip
+      const page1 = await run({ identifier: DOCTORIN, file: SRT_FILE, max_chars: 40 });
+      const token = (page1.structuredContent as { next_continuation: string }).next_continuation;
+      const page2 = await run({ identifier: DOCTORIN, continuation: token, max_chars: 40 });
+      expect(page1.structuredContent).toMatchObject({
+        source_file: SRT_FILE,
+        text: SRT_BODY.slice(0, 40),
+        has_more: true,
+      });
+      expect(page2.structuredContent).toMatchObject({
+        source_file: SRT_FILE,
+        char_offset: 40,
+        text: SRT_BODY.slice(40, 80),
+      });
+
+      // find hits inside a SubRip cue, misses across cue timestamp boundary
+      const srtHit = await run({
+        identifier: DOCTORIN,
+        file: SRT_FILE,
+        find: 'personification of the spirit',
+      });
+      const expectedSrtOffset = SRT_BODY.indexOf('personification of the spirit');
+      expect(srtHit.structuredContent).toMatchObject({
+        source_file: SRT_FILE,
+        char_offset: expectedSrtOffset,
+        match_offset: expectedSrtOffset,
+      });
+
+      const srtCrossCue = await run({
+        identifier: DOCTORIN,
+        file: SRT_FILE,
+        find: 'more than a mere character a picture',
+      });
+      expect(srtCrossCue.structuredContent).toMatchObject({
+        source_file: SRT_FILE,
+        text: '',
+        has_more: false,
+      });
+      expect(srtCrossCue.structuredContent).not.toHaveProperty('match_offset');
+      expect((srtCrossCue.structuredContent as { notice?: string }).notice).toContain(
+        `No match for find in "${SRT_FILE}"`,
+      );
+
+      // Past-end char_offset returns empty text with length notice
+      const pastEnd = await run({
+        identifier: DOCTORIN,
+        file: SRT_FILE,
+        char_offset: SRT_BODY.length + 10,
+      });
+      expect(pastEnd.structuredContent).toMatchObject({
+        source_file: SRT_FILE,
+        text: '',
+        has_more: false,
+      });
+      expect((pastEnd.structuredContent as { notice?: string }).notice).toContain(
+        `(${SRT_BODY.length} characters)`,
+      );
+    });
+
+    it('picks the first WebVTT file on a VTT-only multi-language item and names Web Video Text Tracks in notice', async () => {
+      const id = 'County_of_Santa_Clara_Public_Health_-_Livin_through_COVID-19_-_July_24_2020';
+      const enVtt = `${id}.en.vtt`;
+      const esVtt = `${id}.es.vtt`;
+      routeMetadata(() =>
+        Response.json({
+          result: [
+            { name: `${id}.HD.mov`, format: 'h.264 HD', size: '205595065' },
+            { name: enVtt, format: 'Web Video Text Tracks', size: '259817' },
+            { name: esVtt, format: 'Web Video Text Tracks', size: '41247' },
+          ],
+        }),
+      );
+      routeDownload(() => new Response('WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nWelcome\n'));
+
+      const result = await runToolContract(iaGetText, { identifier: id });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        source_file: enVtt,
+        source_file_bytes: 259817,
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('This item has 2 readable text files');
+      expect(notice).toContain('ia_get_item with format "Web Video Text Tracks" lists them.');
+      expect(contentText(result)).toContain(notice);
+    });
+
+    it('keeps Closed Caption Text .txt ahead of earlier SubRip .srt in broadcast manifests', async () => {
+      const id = 'DW_20220227_033000_REV_-_The_Global_Auto_and_Mobility_Show';
+      routeMetadata(() =>
+        Response.json({
+          result: [
+            { name: `${id}.asr.js`, format: 'ASR', size: '551679' },
+            { name: `${id}.asr.srt`, format: 'SubRip', size: '34920' },
+            { name: `${id}.asr.txt`, format: 'Closed Caption Text', size: '28241' },
+            { name: `${id}.asr.vtt`, format: 'Web Video Text Tracks', size: '35682' },
+          ],
+        }),
+      );
+      routeDownload(() => new Response('Broadcast transcript text.'));
+
+      const result = await runToolContract(iaGetText, { identifier: id });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        source_file: `${id}.asr.txt`,
+        text: 'Broadcast transcript text.',
+      });
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      expect(notice).toContain('This item has 3 readable text files');
+      expect(notice).toContain(
+        'ia_get_item with format "SubRip", "Closed Caption Text", or "Web Video Text Tracks" lists them.',
+      );
+    });
+
+    it('rejects Metadata-format .srt/.vtt sidecars as no_text_file and invalid_file with zero downloads', async () => {
+      routeMetadata(() =>
+        Response.json({
+          result: [
+            { name: 'clip.mp4', format: 'h.264' },
+            { name: 'clip.srt', format: 'Metadata', size: '120' },
+            { name: 'clip.vtt', format: 'Metadata', size: '140' },
+          ],
+        }),
+      );
+
+      const defaultRes = await runToolContract(iaGetText, { identifier: 'meta-captions' });
+      expect(defaultRes.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'no_text_file' } },
+      });
+
+      const explicitRes = await runToolContract(iaGetText, {
+        identifier: 'meta-captions',
+        file: 'clip.srt',
+      });
+      const recovery = hint(iaGetText.errors, 'invalid_file');
+      expect(explicitRes.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_file', file: 'clip.srt', recovery: { hint: recovery } },
+        },
+      });
+      expect(contentText(explicitRes)).toContain(`Recovery: ${recovery}`);
+      expect(calls(isDownload)).toHaveLength(0);
+    });
+
+    it.each([SRT_FILE, VTT_FILE])(
+      'rejects leaf mode on %s as invalid_file on both surfaces with zero downloads',
+      async (file) => {
+        routeDoctorin();
+
+        const result = await runToolContract(iaGetText, {
+          identifier: DOCTORIN,
+          file,
+          leaf: 0,
+        });
+
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            data: { reason: 'invalid_file' },
+          },
+        });
+        expect(contentText(result)).toContain('DjVuTXT');
+        expect(calls(isDownload)).toHaveLength(0);
+      },
+    );
+  });
 });
 
 describe('archive.org item URLs as identifiers', () => {

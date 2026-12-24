@@ -603,6 +603,16 @@ describe('iaGetText', () => {
         'format "DjVuTXT" lists them, except 2 with no format, listed only in the unfiltered manifest.',
       ],
       [
+        'two caption formats (SubRip and Web Video Text Tracks)',
+        { count: 2, formats: ['SubRip', 'Web Video Text Tracks'], unformatted: 0 },
+        'ia_get_item with format "SubRip" or "Web Video Text Tracks" lists them.',
+      ],
+      [
+        'multi-language Web Video Text Tracks only',
+        { count: 2, formats: ['Web Video Text Tracks'], unformatted: 0 },
+        'ia_get_item with format "Web Video Text Tracks" lists them.',
+      ],
+      [
         'only files with no format',
         { count: 2, formats: [], unformatted: 2 },
         'The unfiltered ia_get_item manifest lists them.',
@@ -716,9 +726,31 @@ describe('iaGetText', () => {
     it('declares invalid_file as InvalidParams with a recovery naming the readable formats and download_url', () => {
       const entry = iaGetText.errors?.find((e) => e.reason === 'invalid_file');
       expect(entry?.code).toBe(JsonRpcErrorCode.InvalidParams);
-      for (const term of ['DjVuTXT', 'Text', 'Plain Text', 'Metadata', 'download_url']) {
+      for (const term of [
+        'DjVuTXT',
+        'Text',
+        'Plain Text',
+        'SubRip',
+        'Web Video Text Tracks',
+        '.srt',
+        '.vtt',
+        'Metadata',
+        'download_url',
+      ]) {
         expect(entry?.recovery).toContain(term);
       }
+    });
+
+    it('documents SubRip and Web Video Text Tracks in tool descriptions, no_text_file, and find cue caveat', () => {
+      const noText = iaGetText.errors?.find((e) => e.reason === 'no_text_file');
+      for (const term of ['SubRip', 'Web Video Text Tracks', '.srt', '.vtt']) {
+        expect(noText?.when).toContain(term);
+        expect(iaGetText.description).toContain(term);
+        expect(iaGetText.input.shape.file.description).toContain(term);
+      }
+      const findDesc = iaGetText.input.shape.find.description ?? '';
+      expect(findDesc).toContain('cue');
+      expect(findDesc).toContain('OCR misreads');
     });
   });
 

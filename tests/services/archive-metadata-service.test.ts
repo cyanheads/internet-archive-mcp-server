@@ -1426,6 +1426,11 @@ describe('ArchiveMetadataService.getTextContent text-file selection', () => {
   const plain = { name: 'plain.txt', format: 'Plain Text' };
   const text = { name: 'info.txt', format: 'Text' };
   const djvu = { name: 'book_djvu.txt', format: 'DjVuTXT' };
+  const srt = { name: 'Doctorin1946.asr.srt', format: 'SubRip' };
+  const vtt = { name: 'Doctorin1946.asr.vtt', format: 'Web Video Text Tracks' };
+  const unformattedTxt = { name: 'notes.txt' };
+  const unformattedSrt = { name: 'captions.srt' };
+  const unformattedVtt = { name: 'captions.vtt' };
 
   it.each([
     ['DjVuTXT over Text, Plain Text, and other .txt files', [caption, plain, text, djvu], djvu],
@@ -1446,6 +1451,53 @@ describe('ArchiveMetadataService.getTextContent text-file selection', () => {
       [djvu, { name: 'vol2_djvu.txt', format: 'DjVuTXT' }],
       djvu,
     ],
+    [
+      'Closed Caption Text .txt over earlier SubRip .srt and WebVTT .vtt (broadcast manifest order)',
+      [srt, vtt, caption],
+      caption,
+    ],
+    [
+      'unformatted .txt over earlier SubRip .srt and WebVTT .vtt',
+      [srt, vtt, unformattedTxt],
+      unformattedTxt,
+    ],
+    [
+      'Closed Caption Text .txt over a .txt file formatted as SubRip',
+      [{ name: 'weird.txt', format: 'SubRip' }, caption],
+      caption,
+    ],
+    ['SubRip over earlier Web Video Text Tracks', [vtt, srt], srt],
+    ['SubRip over earlier unformatted .srt', [unformattedSrt, srt], srt],
+    ['unformatted .srt over earlier Web Video Text Tracks', [vtt, unformattedSrt], unformattedSrt],
+    [
+      'uppercase .SRT over earlier Web Video Text Tracks',
+      [vtt, { name: 'MOVIE.SRT' }],
+      { name: 'MOVIE.SRT' },
+    ],
+    ['Web Video Text Tracks over earlier unformatted .vtt', [unformattedVtt, vtt], vtt],
+    [
+      'the first Web Video Text Tracks file in manifest order when only VTTs exist',
+      [
+        { name: 'event.en.vtt', format: 'Web Video Text Tracks' },
+        { name: 'event.es.vtt', format: 'Web Video Text Tracks' },
+      ],
+      { name: 'event.en.vtt' },
+    ],
+    [
+      'SubRip in any case and without .srt extension',
+      [vtt, { name: 'captions.sub', format: 'subrip' }],
+      { name: 'captions.sub' },
+    ],
+    [
+      'Web Video Text Tracks in any case and without .vtt extension',
+      [{ name: 'captions.track', format: 'WEB VIDEO TEXT TRACKS' }],
+      { name: 'captions.track' },
+    ],
+    [
+      'uppercase unformatted .VTT when no higher tier exists',
+      [{ name: 'a.mp4', format: 'h.264' }, { name: 'MOVIE.VTT' }],
+      { name: 'MOVIE.VTT' },
+    ],
   ])('picks %s by default', async (_label, files, expected) => {
     expect(await defaultPick(files)).toBe(expected.name);
   });
@@ -1465,12 +1517,14 @@ describe('ArchiveMetadataService.getTextContent text-file selection', () => {
     expect(await defaultPick(files)).toBe(expected);
   });
 
-  it('answers an item whose only .txt files are Metadata sidecars as no_text_file, with no download', async () => {
+  it('answers an item whose only .txt, .srt, or .vtt files are Metadata sidecars as no_text_file, with no download', async () => {
     fetchWithTimeout.mockResolvedValueOnce(
       filesBody([
         { name: 'case.pdf', format: 'Text PDF' },
         { name: 'case.11.0.pdf_meta.txt', format: 'Metadata', size: '834' },
         { name: 'case.12.0.pdf_meta.txt', format: 'metadata', size: '702' },
+        { name: 'sidecar.srt', format: 'Metadata', size: '120' },
+        { name: 'sidecar.VTT', format: 'metadata', size: '140' },
       ]),
     );
 
@@ -1482,7 +1536,13 @@ describe('ArchiveMetadataService.getTextContent text-file selection', () => {
         createMockContext({ errors: iaGetText.errors }),
         deadline(),
       ),
-    ).rejects.toMatchObject({ code: JsonRpcErrorCode.NotFound, data: { reason: 'no_text_file' } });
+    ).rejects.toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: expect.stringContaining(
+        'no DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks file and no .txt, .srt, or .vtt file other than Metadata sidecars',
+      ),
+      data: { reason: 'no_text_file' },
+    });
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
   });
 
@@ -1554,7 +1614,11 @@ describe('ArchiveMetadataService.getTextContent text-file selection', () => {
       'has format "Metadata", which is not readable text',
     ],
     ['an image', 'scan_0001.jpg', 'has format "JPEG"'],
-    ['a file with no format and no .txt name', 'LICENSE', 'lists no format and is not a .txt file'],
+    [
+      'a file with no format and no .txt, .srt, or .vtt name',
+      'LICENSE',
+      'lists no format and is not a .txt, .srt, or .vtt file',
+    ],
   ])('rejects %s as invalid_file before any download', async (_label, file, message) => {
     await expect(readVolume(file)).rejects.toMatchObject({
       code: JsonRpcErrorCode.InvalidParams,
@@ -1592,6 +1656,159 @@ describe('ArchiveMetadataService.getTextContent text-file selection', () => {
     );
 
     expect(result).not.toHaveProperty('textFiles');
+  });
+
+  describe('SubRip and WebVTT caption manifests (#139)', () => {
+    const doctorinManifest = [
+      { name: 'Doctorin1946.asr.js', format: 'Unknown', size: '138206' },
+      { name: 'Doctorin1946.asr.srt', format: 'SubRip', size: '14725' },
+      { name: 'Doctorin1946.asr.vtt', format: 'Web Video Text Tracks', size: '14801' },
+      {
+        name: 'Doctorin1946_intermediate_asr.json',
+        format: 'Intermediate ASR JSON',
+        size: '20512',
+      },
+      { name: 'Doctorin1946_whisper_asr.json', format: 'Whisper ASR JSON', size: '292952' },
+      { name: 'Doctorin1946_meta.xml', format: 'Metadata', size: '1685' },
+      { name: 'sidecar.srt', format: 'Metadata', size: '42' },
+      { name: 'sidecar.vtt', format: 'Metadata', size: '42' },
+    ];
+
+    it('defaults to SubRip on a mixed SubRip/WebVTT item and summarizes both caption formats', async () => {
+      const srtBody = '1\n00:00:01,68 --> 00:00:02,48\nWhen\n';
+      fetchWithTimeout.mockResolvedValueOnce(filesBody(doctorinManifest));
+      fetchWithTimeout.mockResolvedValueOnce(new Response(srtBody));
+
+      const result = await buildService().getTextContent(
+        'Doctorin1946',
+        100,
+        0,
+        createMockContext({ errors: iaGetText.errors }),
+        deadline(),
+      );
+
+      expect(result.sourceFile).toBe('Doctorin1946.asr.srt');
+      expect(result.sourceFileBytes).toBe(14725);
+      expect(result.text).toBe(srtBody);
+      expect(result.textFiles).toEqual({
+        count: 2,
+        formats: ['SubRip', 'Web Video Text Tracks'],
+        unformatted: 0,
+      });
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    });
+
+    it('reads an explicit WebVTT file cleanly without textFiles summary', async () => {
+      const vttBody = 'WEBVTT\n\n00:00:01.680 --> 00:00:02.480\nWhen\n';
+      fetchWithTimeout.mockResolvedValueOnce(filesBody(doctorinManifest));
+      fetchWithTimeout.mockResolvedValueOnce(new Response(vttBody));
+
+      const result = await buildService().getTextContent(
+        'Doctorin1946',
+        100,
+        0,
+        createMockContext({ errors: iaGetText.errors }),
+        deadline(),
+        { file: 'Doctorin1946.asr.vtt' },
+      );
+
+      expect(result.sourceFile).toBe('Doctorin1946.asr.vtt');
+      expect(result.sourceFileBytes).toBe(14801);
+      expect(result.text).toBe(vttBody);
+      expect(result).not.toHaveProperty('textFiles');
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    });
+
+    it('counts formatted and unformatted caption files in textFiles summary', async () => {
+      fetchWithTimeout.mockResolvedValueOnce(
+        filesBody([
+          { name: 'captions.srt' },
+          { name: 'captions.vtt', format: 'Web Video Text Tracks' },
+        ]),
+      );
+      fetchWithTimeout.mockResolvedValueOnce(
+        new Response('1\n00:00:00,000 --> 00:00:01,000\nHi\n'),
+      );
+
+      const result = await buildService().getTextContent(
+        'mixed-captions',
+        100,
+        0,
+        createMockContext(),
+        deadline(),
+      );
+
+      expect(result.sourceFile).toBe('captions.srt');
+      expect(result.textFiles).toEqual({
+        count: 2,
+        formats: ['Web Video Text Tracks'],
+        unformatted: 1,
+      });
+    });
+
+    it.each([
+      ['Metadata .srt sidecar', 'sidecar.srt', 'has format "Metadata", which is not readable text'],
+      ['Metadata .vtt sidecar', 'sidecar.vtt', 'has format "Metadata", which is not readable text'],
+      [
+        'Whisper ASR JSON',
+        'Doctorin1946_whisper_asr.json',
+        'has format "Whisper ASR JSON", which is not readable text',
+      ],
+      [
+        'Intermediate ASR JSON',
+        'Doctorin1946_intermediate_asr.json',
+        'has format "Intermediate ASR JSON", which is not readable text',
+      ],
+    ])('rejects explicit %s as invalid_file with no download', async (_label, file, message) => {
+      fetchWithTimeout.mockResolvedValueOnce(filesBody(doctorinManifest));
+
+      await expect(
+        buildService().getTextContent(
+          'Doctorin1946',
+          100,
+          0,
+          createMockContext({ errors: iaGetText.errors }),
+          deadline(),
+          { file },
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        message: expect.stringContaining(message),
+        data: { reason: 'invalid_file', identifier: 'Doctorin1946', file },
+      });
+      expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['Doctorin1946.asr.srt', 'Doctorin1946.asr.vtt'])(
+      'still rejects leaf mode for %s as invalid_file',
+      async (file) => {
+        fetchWithTimeout.mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              metadata: { identifier: 'Doctorin1946' },
+              server: 'ia800100.us.archive.org',
+              dir: '/1/items/Doctorin1946',
+              files: doctorinManifest,
+            }),
+          ),
+        );
+
+        await expect(
+          buildService().getTextContent(
+            'Doctorin1946',
+            100,
+            0,
+            createMockContext({ errors: iaGetText.errors }),
+            deadline(),
+            { file, leaf: 0 },
+          ),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
+          data: { reason: 'invalid_file' },
+        });
+        expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 });
 

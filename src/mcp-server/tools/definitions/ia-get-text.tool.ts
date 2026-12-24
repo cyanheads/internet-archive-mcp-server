@@ -1,5 +1,5 @@
 /**
- * @fileoverview Tool for retrieving readable text content from an Internet Archive text item.
+ * @fileoverview Tool for retrieving readable text or caption content from an Internet Archive item.
  * @module mcp-server/tools/definitions/ia-get-text
  */
 
@@ -35,7 +35,7 @@ const textFilesNotice = ({ count, formats, unformatted }: TextFileSummary): stri
 export const iaGetText = tool('ia_get_text', {
   title: 'Get Internet Archive Item Text',
   description:
-    "Retrieve readable OCR DjVuTXT or plain text from an Internet Archive item, including public-domain books, documents, scanned periodicals, and transcripts. For one scan, pass leaf from ia_search_inside and its source_file as file. Otherwise read one text file: the one file names, or by default the first DjVuTXT file (else Text, Plain Text, or another .txt file). An item can hold several, such as one per volume; a notice then gives the count. Set max_chars for page size, then pass next_continuation as continuation with the same identifier and omit char_offset. Direct char_offset access remains available. To jump to a passage, pass find with a phrase: the page starts at its first match at or after char_offset or the continuation's position, and match_offset reports where; that page's next_continuation, passed back with the same find, searches on from the page's end. To list the DjVuTXT files of an item, call ia_get_item with format \"DjVuTXT\". For a scan page to cite, use ia_search_inside.",
+    'Retrieve readable OCR DjVuTXT, plain text, or SubRip/WebVTT caption files from an Internet Archive item, including public-domain books, documents, scanned periodicals, and audio/video transcripts. For one scan, pass leaf from ia_search_inside and its source_file as file. Otherwise read one text or caption file: the one file names, or by default the first DjVuTXT file (else Text, Plain Text, another .txt file, SubRip/.srt, or Web Video Text Tracks/.vtt). Caption files are returned verbatim with cue numbers and timestamps. An item can hold several, such as one per volume or language; a notice then gives the count. Set max_chars for page size, then pass next_continuation as continuation with the same identifier and omit char_offset. Direct char_offset access remains available. To jump to a passage, pass find with a phrase: the page starts at its first match at or after char_offset or the continuation\'s position, and match_offset reports where; that page\'s next_continuation, passed back with the same find, searches on from the page\'s end. To list an item\'s readable files by format, call ia_get_item with format "DjVuTXT", "SubRip", or "Web Video Text Tracks". For a scan page to cite, use ia_search_inside.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -80,7 +80,7 @@ export const iaGetText = tool('ia_get_text', {
       .string()
       .optional()
       .describe(
-        'The text file to read, named exactly as ia_get_item lists it, e.g. "Strabo 02 Geography 3-5_djvu.txt". It must be readable text: format DjVuTXT, Text, or Plain Text, or a .txt name whose format is not Metadata. Omit to read the default: the first DjVuTXT file, else Text, else Plain Text, else another .txt file. With continuation, omit it or name the file the continuation reads; blank is omitted.',
+        'The text or caption file to read, named exactly as ia_get_item lists it, e.g. "Strabo 02 Geography 3-5_djvu.txt" or "Doctorin1946.asr.srt". It must be readable text: format DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks, or a .txt, .srt, or .vtt name whose format is not Metadata. Omit to read the default: the first DjVuTXT file, else Text, else Plain Text, else another .txt file, else SubRip or .srt, else Web Video Text Tracks or .vtt. With continuation, omit it or name the file the continuation reads; blank is omitted.',
       ),
     find: z
       .string()
@@ -88,7 +88,7 @@ export const iaGetText = tool('ia_get_text', {
       .trim()
       .optional()
       .describe(
-        "A literal phrase of at most 500 characters to find in the file read; the page then starts at its first match at or after char_offset or the continuation's position. Letters match regardless of case, one character to one (ß never matches ss); a whitespace run in the phrase matches any whitespace run in the text, line breaks included; straight and curly single quotes and modifier apostrophe (' \u{2018} \u{2019} \u{201a} \u{201b} \u{02bc}), straight and curly double quotes (\" \u{201c} \u{201d} \u{201e} \u{201f}), and dashes and minus (- \u{2010} \u{2011} \u{2012} \u{2013} \u{2014} \u{2015} \u{2212}: hyphen-minus, hyphen, non-breaking hyphen, figure dash, en dash, em dash, horizontal bar, minus) match one another within each group, one character to one (returned text is unchanged); every other character (including primes, backtick, guillemets, fullwidth quotes, and accents) matches itself. OCR misreads and words hyphenated across line ends break a phrase, so prefer a short, distinctive one. Blank is omitted.",
+        "A literal phrase of at most 500 characters to find in the file read; the page then starts at its first match at or after char_offset or the continuation's position. Letters match regardless of case, one character to one (ß never matches ss); a whitespace run in the phrase matches any whitespace run in the text, line breaks included; straight and curly single quotes and modifier apostrophe (' \u{2018} \u{2019} \u{201a} \u{201b} \u{02bc}), straight and curly double quotes (\" \u{201c} \u{201d} \u{201e} \u{201f}), and dashes and minus (- \u{2010} \u{2011} \u{2012} \u{2013} \u{2014} \u{2015} \u{2212}: hyphen-minus, hyphen, non-breaking hyphen, figure dash, en dash, em dash, horizontal bar, minus) match one another within each group, one character to one (returned text is unchanged); every other character (including primes, backtick, guillemets, fullwidth quotes, and accents) matches itself. OCR misreads, words hyphenated across line ends, and cue numbers or timestamps between caption cues break a phrase, so prefer a short, distinctive one. Blank is omitted.",
       ),
   }),
 
@@ -215,16 +215,16 @@ export const iaGetText = tool('ia_get_text', {
     {
       reason: 'invalid_file',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'file, or the file a download, stream, or storage-node URL names, is not in the item manifest or is not readable text (leaf requires DjVuTXT).',
+      when: 'file, or the file a download, stream, or storage-node URL names, is not in the item manifest or is not readable text or captions (leaf requires DjVuTXT).',
       recovery:
-        'Pass a file name ia_get_item lists with format DjVuTXT, Text, or Plain Text, or a .txt file whose format is not Metadata, or omit file for the default text file; download any other format from its download_url.',
+        'Pass a file name ia_get_item lists with format DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks, or a .txt, .srt, or .vtt file whose format is not Metadata, or omit file for the default readable file; download any other format from its download_url.',
       severity: 'warning',
       thrownBy: 'service',
     },
     {
       reason: 'no_text_file',
       code: JsonRpcErrorCode.NotFound,
-      when: 'A leaf read lacks a DjVuTXT volume or its DjVu XML, or a file read has no readable text file: no DjVuTXT, Text, or Plain Text file, and no .txt file other than Metadata sidecars.',
+      when: 'A leaf read lacks a DjVuTXT volume or its DjVu XML, or a file read has no readable text file: no DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks file, and no .txt, .srt, or .vtt file other than Metadata sidecars.',
       recovery:
         'Use ia_get_item to review the file manifest and find an alternative format for download.',
       severity: 'warning',
