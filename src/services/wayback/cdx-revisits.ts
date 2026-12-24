@@ -1,0 +1,338 @@
+/**
+ * @fileoverview Revisit record detection, CDX filter construction, and digest resolution.
+ * @module services/wayback/cdx-revisits
+ */
+
+import type { CdxRecord } from './cdx-page.js';
+
+/** CDX media type recorded for an unchanged recapture referencing an earlier WARC record. */
+export const REVISIT_MIMETYPE = 'warc/revisit';
+
+/**
+ * Base32 SHA-1 digest of a zero-byte payload. Redirects (301/302), 204s, and empty 200s share
+ * this digest, so a filtered CDX page can hide conflicting statuses; revisits carrying it
+ * must verify through the unfiltered `!statuscode:-` follow-up rather than on-page rows alone.
+ */
+export const EMPTY_BODY_DIGEST = '3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ';
+
+/**
+ * Extra raw CDX rows requested on filtered exact-URL pages so small limits (such as `limit: 1`)
+ * resolve nearby originals on-page in one request and absorb dropped revisits without looping.
+ */
+export const REVISIT_FETCH_CUSHION = 20;
+
+/** Maximum unique unknown revisit digests queried in the single follow-up CDX lookup (avoids HTTP 414). */
+export const MAX_FOLLOWUP_DIGESTS = 30;
+
+/** Maximum rows requested in the single follow-up digest lookup. */
+export const FOLLOWUP_CDX_LIMIT = 1_000;
+
+/**
+ * Java-regex metacharacters. CDX reads a `filter` value as a Java regex, so each is escaped for
+ * a media type or digest to match only itself.
+ */
+const REGEX_METACHARACTERS = /[\\^$.|?*+()[\]{}]/g;
+
+/** Escape Java-regex metacharacters for a CDX `filter` value. */
+function escapeCdxRegex(value: string): string {
+  return value.replace(REGEX_METACHARACTERS, '\\$&');
+}
+
+/** Active revisit-resolution criteria for an exact-URL non-`urlkey` filtered history query. */
+export interface RevisitFilterConfig {
+  /** Lowercased media type when filtering by a non-revisit type; undefined when omitted or `warc/revisit`. */
+  resolvedMimetypeFilter?: string | undefined;
+  /** 3-digit HTTP status code filter when set. */
+  statusFilter?: string | undefined;
+}
+
+/** Observed non-revisit capture metadata for one content digest. */
+export interface DigestInfo {
+  /** Unique normalized media type across non-revisit rows, `'ambiguous'` on disagreement, or undefined. */
+  mimetype: string | 'ambiguous' | undefined;
+  /** Unique HTTP status across non-revisit rows, `'ambiguous'` on disagreement, or undefined. */
+  status: string | 'ambiguous' | undefined;
+}
+
+/** Result of applying resolved digest metadata to a raw CDX page slice. */
+export interface RevisitResolutionResult {
+  /** Whether at least one unresolved row in the consumed prefix fell past `MAX_FOLLOWUP_DIGESTS`. */
+  hitDigestCap: boolean;
+  /** Matching rows (up to `targetCount`), paired with their index in the input slice. */
+  kept: { record: CdxRecord; rawIndex: number }[];
+  /** Revisit rows dropped before `targetCount` because their original metadata could not be uniquely resolved. */
+  unresolvedCount: number;
+}
+
+/** Whether a CDX row is a revisit record (`statuscode: "-"` or `mimetype: "warc/revisit"`). */
+export function isRevisitRecord(record: Pick<CdxRecord, 'statuscode' | 'mimetype'>): boolean {
+  return record.statuscode === '-' || record.mimetype?.toLowerCase() === REVISIT_MIMETYPE;
+}
+
+/**
+ * Normalize a CDX `mimetype` value to match CDX's `(?i)<type>(?:$|;)` filter semantics:
+ * lowercased media type before any `;` parameter separator.
+ */
+export function normalizeMimetype(mimetype: string): string {
+  const semi = mimetype.indexOf(';');
+  return (semi < 0 ? mimetype : mimetype.slice(0, semi)).toLowerCase();
+}
+
+/**
+ * Whether an exact-URL history query needs revisit admission and digest resolution.
+ * Returns `undefined` for wildcards, `collapse: "urlkey"`, unfiltered queries, and
+ * `mimetype_filter: "warc/revisit"` without `status_filter`.
+ */
+export function revisitFilterConfig(
+  params: {
+    collapse?: string | undefined;
+    statusFilter?: string | undefined;
+    mimetypeFilter?: string | undefined;
+  },
+  exact: boolean,
+): RevisitFilterConfig | undefined {
+  if (!exact || (params.collapse ?? 'timestamp:8') === 'urlkey') return;
+  const resolvedMimetypeFilter =
+    params.mimetypeFilter && params.mimetypeFilter !== REVISIT_MIMETYPE
+      ? params.mimetypeFilter
+      : undefined;
+  if (!params.statusFilter && !resolvedMimetypeFilter) return;
+  return {
+    ...(params.statusFilter && { statusFilter: params.statusFilter }),
+    ...(resolvedMimetypeFilter && { resolvedMimetypeFilter }),
+  };
+}
+
+/**
+ * Coverage notice for filtered `collapse: "urlkey"` or wildcard queries, where CDX filters
+ * match original captures only and exclude unchanged `warc/revisit` recaptures.
+ */
+export function originalOnlyFilterNotice(
+  params: {
+    collapse?: string | undefined;
+    statusFilter?: string | undefined;
+    mimetypeFilter?: string | undefined;
+  },
+  exact: boolean,
+): string | undefined {
+  const urlkey = (params.collapse ?? 'timestamp:8') === 'urlkey';
+  if (exact && !urlkey) return;
+  const hasFilter =
+    params.statusFilter !== undefined ||
+    (params.mimetypeFilter !== undefined && params.mimetypeFilter !== REVISIT_MIMETYPE);
+  if (!hasFilter) return;
+  return urlkey
+    ? 'Filtered urlkey listings match original captures only (excluding warc/revisit recaptures), so dates and counts may omit later recaptures.'
+    : 'Filtered wildcard listings match original captures only (excluding warc/revisit recaptures), so results may omit later recaptures.';
+}
+
+/**
+ * CDX `statuscode` filter. Uses a plain capturing group `(<status>|-)` when admitting revisits
+ * because live CDX returns HTTP 500 on `(?:<status>|-)`.
+ */
+export function cdxStatusFilter(status: string, admitRevisits: boolean): string {
+  return admitRevisits ? `statuscode:(${status}|-)` : `statuscode:${status}`;
+}
+
+/**
+ * CDX `mimetype` filter. Matches case-insensitively with `(?i)` up to end-of-field or `;`,
+ * admitting `warc/revisit` alongside the target media type when `admitRevisits` is true.
+ * Places `(?i)` outside the outer group because live CDX returns HTTP 500 on `(?:(?i)...)`.
+ */
+export function cdxMimetypeFilter(mimetype: string, admitRevisits = false): string {
+  const escaped = escapeCdxRegex(mimetype);
+  return admitRevisits
+    ? `mimetype:(?i)(?:${escaped}(?:$|;)|${REVISIT_MIMETYPE})`
+    : `mimetype:(?i)${escaped}(?:$|;)`;
+}
+
+/**
+ * Build the single bounded follow-up CDX query that looks up non-revisit captures for `digests`
+ * across the URL's full history (no `from`, no `collapse`). Includes `timestamp` and `original`
+ * so `readCdxPage` can parse the response directly.
+ */
+export function buildDigestFollowUpParams(
+  url: string,
+  digests: readonly string[],
+): URLSearchParams {
+  const escaped = digests.map(escapeCdxRegex);
+  const [single] = escaped;
+  const pattern = escaped.length === 1 && single !== undefined ? single : `(${escaped.join('|')})`;
+  const qp = new URLSearchParams({
+    url,
+    output: 'json',
+    fl: 'timestamp,original,statuscode,mimetype,digest',
+    limit: String(FOLLOWUP_CDX_LIMIT),
+  });
+  qp.append('filter', `digest:${pattern}`);
+  qp.append('filter', '!statuscode:-');
+  return qp;
+}
+
+/**
+ * Index non-revisit captures by digest into `target` (or a new Map). Disagreement on status
+ * or normalized mimetype across non-revisit rows sharing a digest marks that field `'ambiguous'`.
+ * Pass `skipEmptyBody: true` when indexing a status/mimetype-filtered page so `EMPTY_BODY_DIGEST`
+ * routes to the unfiltered `!statuscode:-` follow-up instead of trusting filtered on-page rows.
+ */
+export function indexNonRevisitDigests(
+  records: readonly CdxRecord[],
+  target: Map<string, DigestInfo> = new Map(),
+  options?: { skipEmptyBody?: boolean },
+): Map<string, DigestInfo> {
+  const skipEmptyBody = options?.skipEmptyBody === true;
+  for (const record of records) {
+    if (!record.digest || isRevisitRecord(record)) continue;
+    if (skipEmptyBody && record.digest.toUpperCase() === EMPTY_BODY_DIGEST) continue;
+    const status = record.statuscode;
+    const mimetype = record.mimetype ? normalizeMimetype(record.mimetype) : undefined;
+    const existing = target.get(record.digest);
+    if (!existing) {
+      target.set(record.digest, { status, mimetype });
+      continue;
+    }
+    if (status !== undefined) {
+      if (existing.status === undefined) existing.status = status;
+      else if (existing.status !== status) existing.status = 'ambiguous';
+    }
+    if (mimetype !== undefined) {
+      if (existing.mimetype === undefined) existing.mimetype = mimetype;
+      else if (existing.mimetype !== mimetype) existing.mimetype = 'ambiguous';
+    }
+  }
+  return target;
+}
+
+type RevisitOutcome =
+  | { kind: 'match'; record: CdxRecord }
+  | { kind: 'mismatch' }
+  | { kind: 'unresolved' }
+  | { kind: 'unknown'; digest: string };
+
+function evaluateRow(
+  record: CdxRecord,
+  digestMap: ReadonlyMap<string, DigestInfo>,
+  config: RevisitFilterConfig,
+): RevisitOutcome {
+  if (!isRevisitRecord(record)) return { kind: 'match', record };
+  if (!record.digest) return { kind: 'unresolved' };
+  const info = digestMap.get(record.digest);
+  if (!info) return { kind: 'unknown', digest: record.digest };
+  if (info.status === 'ambiguous') return { kind: 'unresolved' };
+  if (config.resolvedMimetypeFilter && info.mimetype === 'ambiguous') return { kind: 'unresolved' };
+  if (
+    (config.statusFilter !== undefined && info.status === undefined) ||
+    (config.resolvedMimetypeFilter !== undefined && info.mimetype === undefined)
+  ) {
+    return { kind: 'unknown', digest: record.digest };
+  }
+  if (config.statusFilter !== undefined && info.status !== config.statusFilter) {
+    return { kind: 'mismatch' };
+  }
+  if (
+    config.resolvedMimetypeFilter !== undefined &&
+    info.mimetype !== config.resolvedMimetypeFilter
+  ) {
+    return { kind: 'mismatch' };
+  }
+  return {
+    kind: 'match',
+    record: info.status !== undefined ? { ...record, statuscode: info.status } : record,
+  };
+}
+
+/**
+ * Collect unique unknown revisit digests from the prefix of `rows` needed to guarantee
+ * `targetCount` definite matches, so cushion rows past `limit + 1` matches never trigger a
+ * follow-up lookup.
+ */
+export function collectUnknownDigests(
+  rows: readonly CdxRecord[],
+  onPageMap: ReadonlyMap<string, DigestInfo>,
+  config: RevisitFilterConfig,
+  targetCount: number,
+): string[] {
+  const unknown = new Set<string>();
+  let definiteMatches = 0;
+  for (const row of rows) {
+    if (definiteMatches >= targetCount) break;
+    const outcome = evaluateRow(row, onPageMap, config);
+    if (outcome.kind === 'match') definiteMatches++;
+    else if (outcome.kind === 'unknown') unknown.add(outcome.digest);
+  }
+  return [...unknown];
+}
+
+/**
+ * Filter and resolve revisit rows in `rows` using `digestMap`, stopping once `targetCount`
+ * matching rows are collected. Matching revisits keep `mimetype: "warc/revisit"` and report the
+ * resolved `statuscode`.
+ */
+export function applyRevisitResolution(
+  rows: readonly CdxRecord[],
+  digestMap: ReadonlyMap<string, DigestInfo>,
+  config: RevisitFilterConfig,
+  targetCount: number,
+  overflowDigests?: ReadonlySet<string>,
+): RevisitResolutionResult {
+  const kept: { record: CdxRecord; rawIndex: number }[] = [];
+  let unresolvedCount = 0;
+  let hitDigestCap = false;
+  for (const [rawIndex, row] of rows.entries()) {
+    if (kept.length >= targetCount) break;
+    const outcome = evaluateRow(row, digestMap, config);
+    if (outcome.kind === 'match') {
+      kept.push({ record: outcome.record, rawIndex });
+    } else if (outcome.kind === 'unresolved' || outcome.kind === 'unknown') {
+      unresolvedCount++;
+      if (row.digest && overflowDigests?.has(row.digest)) hitDigestCap = true;
+    }
+  }
+  return { kept, unresolvedCount, hitDigestCap };
+}
+
+/** Notice disclosing revisit rows omitted from a filtered exact-URL page. */
+export function unresolvedRevisitsNotice(
+  unresolvedCount: number,
+  options: { hitDigestCap?: boolean; lookupFailed?: boolean } = {},
+): string | undefined {
+  if (unresolvedCount <= 0) return;
+  const noun = unresolvedCount === 1 ? 'revisit capture' : 'revisit captures';
+  const verb = unresolvedCount === 1 ? 'was' : 'were';
+  const reasons: string[] = [];
+  if (options.lookupFailed) reasons.push('the digest lookup failed');
+  if (options.hitDigestCap) reasons.push('the per-page digest lookup cap was reached');
+  const detail =
+    reasons.length > 0
+      ? ` (${reasons.join('; ')})`
+      : ' (missing or ambiguous original capture metadata)';
+  return `${unresolvedCount} ${noun} could not be resolved against the filter${detail} and ${verb} omitted.`;
+}
+
+/**
+ * Pick the nearest capture from a `queryCdxClosest` window, preferring the first `200` row
+ * or the first revisit row whose digest matches a `200` row and no non-`200` non-revisit row
+ * in the same window. Falls back to `records[0]` when none matches.
+ */
+export function pickCdxClosest(records: readonly CdxRecord[]): CdxRecord | undefined {
+  const digestMap = indexNonRevisitDigests(records);
+  for (const row of records) {
+    if (row.statuscode === '200') return row;
+    if (
+      isRevisitRecord(row) &&
+      row.digest !== undefined &&
+      digestMap.get(row.digest)?.status === '200'
+    ) {
+      return { ...row, statuscode: '200' };
+    }
+  }
+  return records[0];
+}
+
+/** Join non-empty notice clauses into one string, or undefined when none are present. */
+export function joinNotices(first: string, ...rest: (string | undefined)[]): string;
+export function joinNotices(...parts: (string | undefined)[]): string | undefined;
+export function joinNotices(...parts: (string | undefined)[]): string | undefined {
+  const present = parts.filter((part): part is string => Boolean(part));
+  return present.length > 0 ? present.join(' ') : undefined;
+}

@@ -27,6 +27,7 @@ import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshot
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { initWaybackService } from '@/services/wayback/wayback-service.js';
 import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
+import { buildTestPdf } from '../helpers/test-pdf.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -1199,14 +1200,14 @@ describe('ia_find_snapshots collapsed cursor contract', () => {
     expect(paging[1]).toMatchObject({
       from: '20000201000000',
       to: '2002',
-      filter: 'statuscode:200',
+      filter: 'statuscode:(200|-)',
       collapse: 'timestamp:6',
-      limit: '2',
+      limit: '22',
     });
     expect(paging[2]).toMatchObject({
       from: '20000301000000',
       collapse: 'timestamp:6',
-      limit: '11',
+      limit: '31',
     });
     expect(paging.every((p) => !Object.hasOwn(p, 'resumeKey'))).toBe(true);
     const conflict = await runToolContract(definition, {
@@ -1578,12 +1579,12 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
     ['20150906130640', '200', D_5VTQ],
   ];
 
-  /** The same with `filter=statuscode:200`, which CDX applies before the collapse. */
+  /** The same with `status_filter: "200"`, including revisits whose digest resolves to 200 (`20150619101923`). */
   const CHANGES_2015_200 = [
     ['20150103131822', '200', D_ONNC],
     ['20150110014937', '200', D_35IR],
     ['20150523125833', '200', D_ONNC],
-    ['20150629002329', '200', D_35IR],
+    ['20150619101923', '200', D_35IR],
     ['20150816075616', '200', D_7K6Z],
     ['20150906130640', '200', D_5VTQ],
   ];
@@ -1591,9 +1592,9 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
   /**
    * A CDX server over `index`, one URL's uncollapsed rows in index order, answering as CDX
    * answered every captured query of `IANA_2015`: it keeps the rows within from and to that pass
-   * the status filter, starting just past the row a resumeKey names, lists the first of each run
-   * sharing the collapse key, and closes a page that reached limit with a key naming the last row
-   * it read — the next group's first row, which a resumed query then skips.
+   * every `filter` regex, starting just past the row a resumeKey names, lists the first of each run
+   * sharing the collapse key (or all rows when uncollapsed), and closes a page that reached limit
+   * with a key naming the last row it read — the next group's first row, which a resumed query then skips.
    */
   const cdxOver =
     (index: string[][]): FetchMockResponder =>
@@ -1601,28 +1602,43 @@ describe('ia_find_snapshots history mode under digest, urlkey, and every timesta
       const qp = new URL(request.url).searchParams;
       const from = (qp.get('from') ?? '').padEnd(14, '0');
       const to = (qp.get('to') ?? '').padEnd(14, '9');
-      const status = qp.get('filter')?.replace(/^statuscode:/, '');
+      const filters = qp.getAll('filter').map((expr) => {
+        const negate = expr.startsWith('!');
+        const raw = negate ? expr.slice(1) : expr;
+        const colon = raw.indexOf(':');
+        const field = raw.slice(0, colon);
+        const col = HEADER.indexOf(field);
+        const pattern = new RegExp(`^(?:${raw.slice(colon + 1)})`);
+        return { negate, col, pattern };
+      });
+      const matchesFilters = (row: string[]) =>
+        filters.every(({ negate, col, pattern }) => {
+          const hit = pattern.test(row[col] ?? '');
+          return negate ? !hit : hit;
+        });
       const collapse = qp.get('collapse') ?? '';
       const keyOf = (row: string[]) =>
-        collapse === 'digest'
-          ? row[4]
-          : collapse === 'urlkey'
-            ? ''
-            : row[0]!.slice(0, Number(collapse.slice('timestamp:'.length)));
+        !collapse
+          ? undefined
+          : collapse === 'digest'
+            ? row[4]
+            : collapse === 'urlkey'
+              ? ''
+              : row[0]!.slice(0, Number(collapse.slice('timestamp:'.length)));
       const limit = Number(qp.get('limit'));
       const start = qp.has('resumeKey') ? Number(qp.get('resumeKey')) + 1 : 0;
       const listed: string[][] = [];
       let lastKey: string | undefined;
       let lastRead = -1;
       for (const [i, row] of index.entries()) {
-        if (i < start || row[0]! < from || row[0]! > to || (status && row[1] !== status)) continue;
+        if (i < start || row[0]! < from || row[0]! > to || !matchesFilters(row)) continue;
         const key = keyOf(row);
         if (listed.length === limit) {
           lastRead = i;
-          if (key === lastKey) continue;
+          if (key !== undefined && key === lastKey) continue;
           break;
         }
-        if (key !== lastKey) listed.push(row);
+        if (key === undefined || key !== lastKey) listed.push(row);
         lastKey = key;
         lastRead = i;
       }
@@ -2058,7 +2074,7 @@ describe('ia_find_snapshots history mode: an empty list means CDX listed no rows
       expect(Object.fromEntries(new URL(calls(isCdx)[0]!.request.url).searchParams)).toMatchObject({
         from: '2015',
         to: '2015',
-        filter: 'statuscode:301',
+        filter: 'statuscode:(301|-)',
       });
     });
 
@@ -2940,14 +2956,14 @@ describe('ia_get_snapshot by the replay’s media type (#49)', () => {
     );
   });
 
-  it('fails a PDF capture as non_text_capture on both surfaces without reading its body', async () => {
+  it('fails a binary image capture as non_text_capture on both surfaces without reading its body', async () => {
     const replayUrl =
-      'https://web.archive.org/web/20200101164020/https://www.irs.gov/pub/irs-pdf/f1040.pdf';
-    const pdf = tracked('application/pdf', '%PDF-1.7 922 0 obj <</Linearized 1/L 146326>>');
-    routePlain(pdf.respond);
+      'https://web.archive.org/web/20200101164020/https://example.com/assets/logo.png';
+    const png = tracked('image/png', '\x89PNG\r\n\x1a\nIHDR binary payload');
+    routePlain(png.respond);
 
     const result = await runToolContract(iaGetSnapshot, {
-      url: 'https://www.irs.gov/pub/irs-pdf/f1040.pdf',
+      url: 'https://example.com/assets/logo.png',
       timestamp: '20200101164020',
     });
 
@@ -2955,10 +2971,10 @@ describe('ia_get_snapshot by the replay’s media type (#49)', () => {
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
-        message: expect.stringContaining('application/pdf'),
+        message: expect.stringContaining('image/png'),
         data: {
           reason: 'non_text_capture',
-          mediaType: 'application/pdf',
+          mediaType: 'image/png',
           replayUrl,
           recovery: { hint: recovery },
         },
@@ -2968,12 +2984,12 @@ describe('ia_get_snapshot by the replay’s media type (#49)', () => {
       replayUrl,
     );
     const text = contentText(result);
-    expect(text).toContain('application/pdf');
+    expect(text).toContain('image/png');
     expect(text).toContain(`Recovery: ${recovery}`);
-    expect(`${JSON.stringify(result.structuredContent)}${text}`).not.toContain('%PDF');
+    expect(`${JSON.stringify(result.structuredContent)}${text}`).not.toContain('IHDR');
     expect(calls(isReplay)).toHaveLength(1);
-    expect(pdf.stats.cancelled).toBe(true);
-    expect(pdf.stats.pulled).toBeLessThanOrEqual(1);
+    expect(png.stats.cancelled).toBe(true);
+    expect(png.stats.pulled).toBeLessThanOrEqual(1);
   });
 
   it('extracts a text/html capture declaring no charset from the plain form alone, as before', async () => {
@@ -3476,13 +3492,13 @@ describe('ia_get_snapshot paging (#44)', () => {
   it('fails a non-text capture as non_text_capture whatever page it asks for', async () => {
     routeReplay(
       () =>
-        new Response(new TextEncoder().encode('%PDF-1.7'), {
-          headers: { 'content-type': 'application/pdf' },
+        new Response(new TextEncoder().encode('\x89PNG\r\n'), {
+          headers: { 'content-type': 'application/octet-stream' },
         }),
     );
 
     const result = await runToolContract(iaGetSnapshot, {
-      url: 'https://www.irs.gov/pub/irs-pdf/f1040.pdf',
+      url: 'https://example.com/archive.bin',
       timestamp: '20200101164020',
       char_offset: 999_999_999,
       max_chars: 1,
@@ -5537,7 +5553,10 @@ describe('ia_find_snapshots history mode names an inverted from/to range (#91)',
       const query = searchOf(http.calls[0]?.request);
       expect(query.get('from')).toBe(cdxFrom);
       expect(query.get('to')).toBe(to);
-      expect(query.getAll('filter')).toEqual(['statuscode:200', 'mimetype:(?i)text/html(?:$|;)']);
+      expect(query.getAll('filter')).toEqual([
+        'statuscode:(200|-)',
+        'mimetype:(?i)(?:text/html(?:$|;)|warc/revisit)',
+      ]);
     },
   );
 });
@@ -6933,7 +6952,7 @@ describe('as_archived reads archived 4xx/5xx error pages (#123)', () => {
   );
 
   it('fails a non-text archived 404 as non_text_capture with body cancelled unread', async () => {
-    const url = 'https://example.com/missing.pdf';
+    const url = 'https://example.com/missing.png';
     const ts = '20250127092931';
     let cancelled = false;
     routeReplay(
@@ -6950,7 +6969,7 @@ describe('as_archived reads archived 4xx/5xx error pages (#123)', () => {
           {
             status: 404,
             headers: {
-              'content-type': 'application/pdf',
+              'content-type': 'image/png',
               'memento-datetime': 'Mon, 27 Jan 2025 09:29:31 GMT',
             },
           },
@@ -7244,6 +7263,266 @@ describe('as_archived reads archived 4xx/5xx error pages (#123)', () => {
       text: 'hello raw text',
       resolved_timestamp: '20200615120000',
       resolved_status: '200',
+    });
+  });
+
+  describe('ia_get_snapshot PDF extraction (#141)', () => {
+    const PDF_URL = 'https://www.irs.gov/pub/irs-pdf/f1040.pdf';
+    const PDF_TS = '20200101164020';
+    const PLAIN_URL = `https://web.archive.org/web/${PDF_TS}/${PDF_URL}`;
+    const RAW_URL = `https://web.archive.org/web/${PDF_TS}id_/${PDF_URL}`;
+
+    const TWO_PAGE_PDF = buildTestPdf([
+      ['Form 1040 *literal* [ref](x)', 'Standard deduction or itemized deductions'],
+      ['Form 1040 Page 2', 'Tax computation details'],
+    ]);
+
+    it.each([
+      ['application/pdf', false, PLAIN_URL],
+      ['application/pdf; charset=binary', false, PLAIN_URL],
+      ['application/x-pdf', false, PLAIN_URL],
+      ['application/pdf', true, RAW_URL],
+    ])(
+      'extracts %s (as_archived=%s) in one Wayback request with page_count, markers, and escaped Markdown',
+      async (contentType, asArchived, expectedUrl) => {
+        http.route({
+          match: expectedUrl,
+          respond: () =>
+            new Response(new Uint8Array(TWO_PAGE_PDF), {
+              headers: {
+                'content-type': contentType,
+                'memento-datetime': 'Wed, 01 Jan 2020 16:40:20 GMT',
+              },
+            }),
+        });
+
+        const result = await runToolContract(iaGetSnapshot, {
+          url: PDF_URL,
+          timestamp: PDF_TS,
+          ...(asArchived && { as_archived: true }),
+          include_links: true,
+        });
+
+        expect(result.isError).toBeFalsy();
+        const sc = result.structuredContent as {
+          text: string;
+          page_count: number;
+          has_more: boolean;
+          replay_url: string;
+          links: unknown[];
+          total_links: number;
+        };
+        expect(sc.replay_url).toBe(expectedUrl);
+        expect(sc.page_count).toBe(2);
+        expect(sc.has_more).toBe(false);
+        expect(sc.links).toEqual([]);
+        expect(sc.total_links).toBe(0);
+        expect(sc.text).toBe(
+          '--- Page 1 ---\nForm 1040 *literal* [ref](x)\nStandard deduction or itemized deductions\n\n--- Page 2 ---\nForm 1040 Page 2\nTax computation details',
+        );
+        const rendered = contentText(result);
+        expect(rendered).toContain('**Pages:** 2');
+        expect(rendered).toContain('--- Page 1 ---');
+        expect(rendered).toContain('--- Page 2 ---');
+        expect(rendered).toContain('\\*literal\\* \\[ref\\](x)');
+        expect(calls(isReplay)).toHaveLength(1);
+      },
+    );
+
+    it('supports find, paging, and early stop on a PDF capture', async () => {
+      routeReplay(
+        () =>
+          new Response(new Uint8Array(TWO_PAGE_PDF), {
+            headers: { 'content-type': 'application/pdf' },
+          }),
+      );
+
+      const found = await runToolContract(iaGetSnapshot, {
+        url: PDF_URL,
+        timestamp: PDF_TS,
+        find: 'Standard Deduction',
+        max_chars: 25,
+      });
+
+      expect(found.isError).toBeFalsy();
+      const sc = found.structuredContent as {
+        text: string;
+        char_offset: number;
+        match_offset: number;
+        has_more: boolean;
+        page_count: number;
+        total_chars: number;
+        notice?: string;
+      };
+      expect(sc.text).toBe('Standard deduction or ite');
+      expect(sc.char_offset).toBe(sc.match_offset);
+      expect(sc.has_more).toBe(true);
+      expect(sc.page_count).toBe(2);
+      expect(sc.notice).toContain(`char_offset ${sc.match_offset + 25}`);
+      expect(calls(isReplay)).toHaveLength(1);
+    });
+
+    it('returns empty text, page_count, and a no-text-layer notice for an image-only PDF', async () => {
+      const blankPdf = buildTestPdf([[], []]);
+      routeReplay(
+        () =>
+          new Response(new Uint8Array(blankPdf), {
+            headers: { 'content-type': 'application/pdf' },
+          }),
+      );
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: PDF_URL,
+        timestamp: PDF_TS,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        text: '',
+        page_count: 2,
+        has_more: false,
+        total_chars: 0,
+        notice: expect.stringContaining('2-page PDF has no extractable text layer'),
+      });
+      expect((result.structuredContent as { notice: string }).notice).toContain(PLAIN_URL);
+      expect(contentText(result)).toContain('**Pages:** 2');
+      expect(calls(isReplay)).toHaveLength(1);
+    });
+
+    it('fails over-25 MiB Content-Length PDF unread as non_text_capture in one request', async () => {
+      let pulled = 0;
+      let cancelled = false;
+      routeReplay(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>(
+              {
+                pull(controller) {
+                  pulled++;
+                  controller.enqueue(new Uint8Array([0x25, 0x50, 0x44, 0x46]));
+                },
+                cancel() {
+                  cancelled = true;
+                },
+              },
+              { highWaterMark: 0 },
+            ),
+            {
+              headers: {
+                'content-type': 'application/pdf',
+                'content-length': String(30 * 1024 * 1024),
+              },
+            },
+          ),
+      );
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: PDF_URL,
+        timestamp: PDF_TS,
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('25 MiB'),
+          data: { reason: 'non_text_capture', mediaType: 'application/pdf', replayUrl: PLAIN_URL },
+        },
+      });
+      expect(pulled).toBeLessThanOrEqual(1);
+      expect(cancelled).toBe(true);
+      expect(calls(isReplay)).toHaveLength(1);
+    });
+
+    it('fails damaged and 0-byte PDFs as non_text_capture without retrying', async () => {
+      http.route({
+        match: PLAIN_URL,
+        respond: () =>
+          new Response(new TextEncoder().encode('%PDF-1.7 broken'), {
+            headers: { 'content-type': 'application/pdf' },
+          }),
+      });
+
+      const damaged = await runToolContract(iaGetSnapshot, {
+        url: PDF_URL,
+        timestamp: PDF_TS,
+      });
+      expect(damaged.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('damaged or invalid PDF'),
+          data: { reason: 'non_text_capture', replayUrl: PLAIN_URL },
+        },
+      });
+      expect(calls(isReplay)).toHaveLength(1);
+
+      const emptyUrl = 'https://example.com/empty.pdf';
+      const emptyReplay = `https://web.archive.org/web/${PDF_TS}/${emptyUrl}`;
+      http.route({
+        match: emptyReplay,
+        respond: () =>
+          new Response(new Uint8Array(0), {
+            headers: { 'content-type': 'application/pdf' },
+          }),
+      });
+
+      const empty = await runToolContract(iaGetSnapshot, {
+        url: emptyUrl,
+        timestamp: PDF_TS,
+      });
+      expect(empty.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining('0-byte'),
+          data: { reason: 'non_text_capture', replayUrl: emptyReplay },
+        },
+      });
+      expect(calls((req) => req.url === emptyReplay)).toHaveLength(1);
+    });
+
+    it('lets HTML captures finish while a larger PDF parse holds the PDF parse lock', async () => {
+      const htmlUrl = 'https://example.com/page';
+      const htmlReplay = `https://web.archive.org/web/${PDF_TS}/${htmlUrl}`;
+      const largePdf = buildTestPdf(
+        Array.from({ length: 60 }, (_, i) => [`Large PDF page ${i + 1} content block`]),
+      );
+      let pdfDone = false;
+      let htmlFinishedBeforePdf = false;
+
+      http.route({
+        match: PLAIN_URL,
+        respond: () =>
+          new Response(new Uint8Array(largePdf), {
+            headers: { 'content-type': 'application/pdf' },
+          }),
+      });
+      http.route({
+        match: htmlReplay,
+        respond: () =>
+          new Response('<html><body><p>HTML sibling</p></body></html>', {
+            headers: { 'content-type': 'text/html' },
+          }),
+      });
+
+      const pdfPromise = runToolContract(iaGetSnapshot, { url: PDF_URL, timestamp: PDF_TS }).then(
+        (res) => {
+          pdfDone = true;
+          return res;
+        },
+      );
+      const htmlPromise = runToolContract(iaGetSnapshot, { url: htmlUrl, timestamp: PDF_TS }).then(
+        (res) => {
+          htmlFinishedBeforePdf = !pdfDone;
+          return res;
+        },
+      );
+      const [pdfRes, htmlRes] = await Promise.all([pdfPromise, htmlPromise]);
+
+      expect(pdfRes.isError).toBeFalsy();
+      expect(pdfRes.structuredContent).toMatchObject({ page_count: 60 });
+      expect(htmlRes.isError).toBeFalsy();
+      expect(htmlRes.structuredContent).toMatchObject({ text: 'HTML sibling' });
+      expect(htmlRes.structuredContent).not.toHaveProperty('page_count');
+      expect(htmlFinishedBeforePdf).toBe(true);
     });
   });
 });

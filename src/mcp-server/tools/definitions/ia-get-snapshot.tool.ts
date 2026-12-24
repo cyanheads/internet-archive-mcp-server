@@ -172,7 +172,7 @@ const omittedTimestamps = createCounter(
 export const iaGetSnapshot = tool('ia_get_snapshot', {
   title: 'Get Wayback Machine Snapshot Content',
   description:
-    'Read a Wayback capture as text. Supply a timestamp from ia_find_snapshots or a replay_url. A date selects the nearest capture regardless of status. Without a date or capture URL, the latest lookup prefers successful captures. Check resolved_timestamp, resolved_status and replay_url before citing, since redirects can change the page or date. Set as_archived to inspect a captured redirect or read an archived error page. HTML becomes plain text with line breaks and tab-separated table cells. Other text keeps its markup. PDFs, images and other binary files fail as non_text_capture. Set include_links to list link targets or find to start at a phrase. While has_more is true, use the notice’s url, timestamp and char_offset to stay on the same capture. Repeat find to search from the end of the returned page. total_chars counts text scanned so far.',
+    'Read a Wayback capture as text. Supply a timestamp from ia_find_snapshots or a replay_url. A date selects the nearest capture regardless of status. Without a date or capture URL, the latest lookup prefers successful captures. Check resolved_timestamp, resolved_status and replay_url before citing, since redirects can change the page or date. Set as_archived to inspect a captured redirect or read an archived error page. HTML becomes plain text with line breaks and tab-separated table cells. Other text keeps its markup. PDFs up to 25 MiB have their text extracted page by page with page-break markers and page_count; each continuation re-downloads and re-parses the PDF. Images, archives, PDFs over 25 MiB, and encrypted, empty or damaged PDFs fail as non_text_capture. Set include_links to list link targets or find to start at a phrase. While has_more is true, use the notice’s url, timestamp and char_offset to stay on the same capture. Repeat find to search from the end of the returned page. total_chars counts text scanned so far.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -223,7 +223,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .boolean()
       .default(false)
       .describe(
-        'Read the capture as archived. A captured HTTP redirect returns its status, empty text and redirect_target. An HTML refresh sets redirect_target alongside the text. Archived 4xx and 5xx pages return their text, status and a notice, with paging, find and include_links available. Binary bodies still fail as non_text_capture. Wayback refusals still fail. Authored Wayback URLs in links, base URLs and refresh targets are preserved. Wayback can still redirect to a nearby capture or a variant of the same URL such as HTTPS. Check resolved_timestamp and keep as_archived set on later pages.',
+        'Read the capture as archived. A captured HTTP redirect returns its status, empty text and redirect_target. An HTML refresh sets redirect_target alongside the text. Archived 4xx and 5xx pages return their text, status and a notice, with paging, find and include_links available. Non-PDF binary bodies and over-limit, empty, encrypted or damaged PDFs still fail as non_text_capture. Wayback refusals still fail. Authored Wayback URLs in links, base URLs and refresh targets are preserved. Wayback can still redirect to a nearby capture or a variant of the same URL such as HTTPS. Check resolved_timestamp and keep as_archived set on later pages.',
       ),
   }),
 
@@ -231,7 +231,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     text: z
       .string()
       .describe(
-        'Up to max_chars characters starting at char_offset. HTML uses newlines for blocks and breaks, tabs between table cells (including empty ones), and preserves preformatted spacing. Inline tags add no spaces except between adjacent words around links outside CJK text. Other whitespace collapses. Character references are decoded. Scripts, styles, comments, ordinary templates and inline elements hidden by hidden or display:none are omitted. Shadow-root templates, hidden blocks and content hidden by CSS classes or stylesheets can remain. Plain text, JSON, XML and JavaScript retain markup and line breaks. Paging and find can reach beyond 4 MiB.',
+        'Up to max_chars characters starting at char_offset. HTML uses newlines for blocks and breaks, tabs between table cells (including empty ones), and preserves preformatted spacing. Inline tags add no spaces except between adjacent words around links outside CJK text. Other whitespace collapses. Character references are decoded. Scripts, styles, comments, ordinary templates and inline elements hidden by hidden or display:none are omitted. Shadow-root templates, hidden blocks and content hidden by CSS classes or stylesheets can remain. Plain text, JSON, XML and JavaScript retain markup and line breaks. PDFs up to 25 MiB are extracted page by page with --- Page N --- markers; image-only PDFs return empty text with a notice. Paging and find can reach beyond 4 MiB.',
       ),
     char_offset: z
       .number()
@@ -258,6 +258,14 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .number()
       .describe(
         'Characters scanned (UTF-16 code units). This count can grow on later pages until the scan reaches the end.',
+      ),
+    page_count: z
+      .number()
+      .int()
+      .positive()
+      .optional()
+      .describe(
+        'Total number of pages in a PDF capture. Omitted for HTML, plain-text, and redirect captures.',
       ),
     replay_url: z
       .string()
@@ -314,7 +322,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
       .string()
       .optional()
       .describe(
-        'With as_archived, states when the site served a 4xx or 5xx error page and the returned text is that error page (not emitted for 3xx redirects). Names the timestamp, HTTP status and target of each archived redirect followed. The text comes from the capture served for the final target. Also reports an over-limit max_chars or a scan stopped before EOF. When has_more is true, gives the url, timestamp, char_offset and any enabled include_links or as_archived for the next page. Without find, a positive offset at or past the end names the final length or says the text is empty. A find miss names the url, timestamp, starting offset and as_archived when enabled.',
+        'With as_archived, states when the site served a 4xx or 5xx error page and the returned text is that error page (not emitted for 3xx redirects). Names the timestamp, HTTP status and target of each archived redirect followed. The text comes from the capture served for the final target. Also reports an over-limit max_chars, an image-only PDF with no extractable text layer (naming page count and replay_url), or a scan stopped before EOF. When has_more is true, gives the url, timestamp, char_offset and any enabled include_links or as_archived for the next page. Without find, a positive offset at or past the end names the final length or says the text is empty. A find miss names the url, timestamp, starting offset and as_archived when enabled.',
       ),
   },
 
@@ -354,15 +362,15 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     {
       reason: 'non_text_capture',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The capture Wayback served is not text — a PDF, image, archive, or other non-text media type — so it holds no text to return.',
+      when: 'The capture Wayback served is an image, archive, or other non-text media type, or a PDF that exceeds 25 MiB, is empty (0 bytes), is password-protected (encrypted), or is damaged and cannot be read.',
       recovery:
-        'Download the original file from the replay URL the message names, or use ia_find_snapshots in history mode to find a capture of this URL whose mimetype is HTML or another text type.',
+        'Download the original file from the replay URL the message names, or use ia_find_snapshots in history mode to find another capture of this URL whose mimetype is HTML, text, or a readable PDF.',
       severity: 'warning',
     },
     {
       reason: 'content_fetch_failed',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Wayback was unreachable, slow, rate-limited or unable to supply the latest capture or its unmodified text. Also covers an incomplete search or unread page at the deadline (normally 55 s), a temporary storage failure or a required HTML attribute over 4,194,304 characters.',
+      when: 'Wayback was unreachable, slow, rate-limited or unable to supply the latest capture or its unmodified text. Also covers a PDF download or text extraction that does not finish within the call deadline, an incomplete search or unread page at the deadline (normally 55 s), a temporary storage failure or a required HTML attribute over 4,194,304 characters.',
       recovery: 'The Wayback Machine is temporarily unavailable; retry in a few seconds.',
     },
   ],
@@ -462,6 +470,12 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
           `The capture${redirectChain(content.redirects, code)}, and the text comes from the capture Wayback served for that URL (replay_url).`,
         );
       }
+      if (content.pdfNoTextLayer) {
+        const pages = content.pageCount !== undefined ? `${content.pageCount}-page ` : '';
+        notices.push(
+          `This ${pages}PDF has no extractable text layer; view or download the original at ${code(content.replayUrl)}.`,
+        );
+      }
       if (content.truncatedAtBytes !== undefined) {
         const bytes = content.truncatedAtBytes.toLocaleString('en-US');
         const scope = content.page?.provisionalBase
@@ -532,6 +546,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
         max_chars: maxChars,
         has_more: hasMore,
         total_chars: totalChars,
+        ...(content.pageCount !== undefined && { page_count: content.pageCount }),
         ...(content.links && {
           links: missed ? [] : linksOnPage(content.links, charOffset, nextOffset, totalChars),
           total_links: content.page?.totalLinks ?? content.links.length,
@@ -543,7 +558,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
         err instanceof McpError &&
         err.code === JsonRpcErrorCode.NotFound
       ) {
-        const { captureTimestamp, deadEnd, mediaType, redirects, replayUrl, status } =
+        const { captureTimestamp, deadEnd, detail, mediaType, redirects, replayUrl, status } =
           err.data ?? {};
         if (deadEnd !== undefined) {
           const end = deadEnd as RedirectDeadEnd;
@@ -569,7 +584,10 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
           );
         }
         if (mediaType !== undefined) {
-          const served = `is ${mediaType}, not text, so it has no text to return; the original file is at ${replayUrl}.`;
+          const served =
+            typeof detail === 'string'
+              ? `${detail}; the original file is at ${replayUrl}.`
+              : `is ${mediaType}, not text, so it has no text to return; the original file is at ${replayUrl}.`;
           throw ctx.fail(
             'non_text_capture',
             redirects
@@ -640,9 +658,11 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     const count = (n: number) => n.toLocaleString('en-US');
     const matchOffset =
       result.match_offset === undefined ? '' : ` | **Match Offset:** ${count(result.match_offset)}`;
+    const pages =
+      result.page_count === undefined ? '' : ` | **Pages:** ${count(result.page_count)}`;
     const lines: string[] = [
       `**Replay URL:** ${markdownLink(result.replay_url, result.replay_url)}`,
-      `**Resolved Timestamp:** ${escapeMarkdownInline(result.resolved_timestamp)} | **Status:** ${escapeMarkdownInline(result.resolved_status)}`,
+      `**Resolved Timestamp:** ${escapeMarkdownInline(result.resolved_timestamp)} | **Status:** ${escapeMarkdownInline(result.resolved_status)}${pages}`,
       ...(result.redirect_target === undefined
         ? []
         : [`**Redirect Target:** ${markdownLink(result.redirect_target, result.redirect_target)}`]),

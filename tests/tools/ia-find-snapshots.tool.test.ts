@@ -984,12 +984,23 @@ describe('iaFindSnapshots', () => {
         );
       });
 
-      it('describes what a revisit row is, which a filter for the page’s own type leaves out', () => {
+      it('describes revisit resolution on exact URLs, direct warc/revisit matching, and original-only urlkey/wildcard filtering', () => {
         const described = iaFindSnapshots.input.shape.mimetype_filter.description ?? '';
 
         expect(described).toContain('history mode only');
         expect(described).toContain('"warc/revisit"');
         expect(described).toContain('"unk"');
+        expect(described).toContain('original captures only');
+        expect(iaFindSnapshots.input.shape.status_filter.description).toContain('"warc/revisit"');
+        expect(iaFindSnapshots.input.shape.status_filter.description).toContain(
+          'original captures only',
+        );
+        expect(iaFindSnapshots.input.shape.collapse.description).toContain(
+          'original captures only',
+        );
+        expect(
+          iaFindSnapshots.output.shape.snapshots.element.shape.statuscode.description,
+        ).toContain('resolved status code');
       });
 
       it('advertises a JSON Schema pattern that accepts what the server accepts', () => {

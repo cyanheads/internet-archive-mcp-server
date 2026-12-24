@@ -292,7 +292,28 @@ describe('fetchContent following replay redirects (#63)', () => {
     serve({
       [REQUESTED]: archived(301, PROMPT_TS, `/web/${PROMPT_TS}/${TARGET}`),
       [TARGET_AT_TS]: nearest(SERVED),
-      [SERVED]: page('%PDF-1.7', 'application/pdf'),
+      [SERVED]: page('\x89PNG\r\n\x1a\n', 'image/png'),
+    });
+
+    const err = await failure(fetchContent(REQUESTED));
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: {
+        mediaType: 'image/png',
+        replayUrl: SERVED,
+        redirects: [{ status: 301, captureTimestamp: PROMPT_TS, target: TARGET }],
+      },
+    });
+    expect(err.data).not.toHaveProperty('deadEnd');
+    expect(requested()).toEqual([REQUESTED, TARGET_AT_TS, SERVED]);
+  });
+
+  it('fails a damaged PDF reached through an archived redirect as non-text, carrying the redirects passed', async () => {
+    serve({
+      [REQUESTED]: archived(301, PROMPT_TS, `/web/${PROMPT_TS}/${TARGET}`),
+      [TARGET_AT_TS]: nearest(SERVED),
+      [SERVED]: page('%PDF-1.7 damaged', 'application/pdf'),
     });
 
     const err = await failure(fetchContent(REQUESTED));
@@ -302,6 +323,7 @@ describe('fetchContent following replay redirects (#63)', () => {
       data: {
         mediaType: 'application/pdf',
         replayUrl: SERVED,
+        detail: expect.stringContaining('damaged or invalid'),
         redirects: [{ status: 301, captureTimestamp: PROMPT_TS, target: TARGET }],
       },
     });

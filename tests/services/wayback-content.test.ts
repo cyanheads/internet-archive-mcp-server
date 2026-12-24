@@ -45,6 +45,7 @@ import {
   expectLinearDoubling,
   expectLinearScaling,
 } from '../helpers/cpu-time.js';
+import { buildTestPdf } from '../helpers/test-pdf.js';
 
 const SNAPSHOT = 'https://web.archive.org/web/20120601000000/https://www.nasa.gov';
 
@@ -1146,16 +1147,16 @@ describe('fetchContent media-type routing (#49)', () => {
   });
 
   it.each([
-    ['application/pdf', 'application/pdf'],
+    ['application/zip', 'application/zip'],
     ['image/png', 'image/png'],
     ['application/octet-stream', 'application/octet-stream'],
-    ['Application/PDF; name="f1040.pdf"', 'application/pdf'],
+    ['Image/PNG; name="shot.png"', 'image/png'],
     ['application/constructor', 'application/constructor'],
     ['__proto__/__proto__', '__proto__/__proto__'],
   ])('fails a %s capture as non-text without reading its body', async (contentType, mediaType) => {
-    const pdf = tracked(latin1('%PDF-1.7\r%\xe2\xe3\xcf\xd3\r\n922 0 obj\r<</Linearized'));
+    const binary = tracked(latin1('\x89PNG\r\n\x1a\nIHDR'));
 
-    const err = await fetchServed(SNAPSHOT, served(pdf.stream, { contentType })).catch(
+    const err = await fetchServed(SNAPSHOT, served(binary.stream, { contentType })).catch(
       (e: unknown) => e,
     );
 
@@ -1166,7 +1167,47 @@ describe('fetchContent media-type routing (#49)', () => {
     });
     expect(err).not.toHaveProperty('data.redirects');
     expect(requestedUrls()).toEqual([SNAPSHOT]);
-    expect(pdf.stats).toEqual({ pulled: 0, cancelled: true });
+    expect(binary.stats).toEqual({ pulled: 0, cancelled: true });
+  });
+
+  it.each(['application/pdf', 'Application/PDF; charset=binary', 'application/x-pdf'])(
+    'extracts a %s capture directly from the served response in one request',
+    async (contentType) => {
+      const minimalPdf = buildTestPdf([['Archived PDF text']]);
+
+      const result = await fetchServed(SNAPSHOT, served(minimalPdf, { contentType }));
+
+      expect(result).toMatchObject({
+        text: '--- Page 1 ---\nArchived PDF text',
+        pageCount: 1,
+        replayUrl: SNAPSHOT,
+        status: '200',
+      });
+      expect(requestedUrls()).toEqual([SNAPSHOT]);
+    },
+  );
+
+  it('cancels an over-25 MiB PDF unread and fails as NotFound in one request', async () => {
+    const oversized = tracked(latin1('%PDF-1.7'));
+
+    const err = await fetchServed(
+      SNAPSHOT,
+      served(oversized.stream, {
+        contentType: 'application/pdf',
+        headers: { 'content-length': String(26 * 1024 * 1024) },
+      }),
+    ).catch((e: unknown) => e);
+
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      data: {
+        mediaType: 'application/pdf',
+        replayUrl: SNAPSHOT,
+        detail: expect.stringContaining('25 MiB'),
+      },
+    });
+    expect(requestedUrls()).toEqual([SNAPSHOT]);
+    expect(oversized.stats).toEqual({ pulled: 0, cancelled: true });
   });
 });
 
@@ -1376,12 +1417,32 @@ describe('fetchContent as archived (#87)', () => {
     const err = await fetchWith(
       { asArchived: true },
       REPLAY,
-      served(latin1('%PDF-1.7'), { contentType: 'application/pdf' }),
+      served(latin1('\x89PNG\r\n\x1a\n'), { contentType: 'image/png' }),
     ).catch((e: unknown) => e);
 
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
-      data: { mediaType: 'application/pdf', replayUrl: RAW },
+      data: { mediaType: 'image/png', replayUrl: RAW },
+    });
+    expect(requestedUrls()).toEqual([RAW]);
+  });
+
+  it('extracts a PDF as archived from its id_ URL in one request, with links: [] when requested', async () => {
+    const minimalPdf = buildTestPdf([['As archived PDF']]);
+
+    const result = await fetchWith(
+      { asArchived: true, links: true },
+      REPLAY,
+      served(minimalPdf, { contentType: 'application/pdf' }),
+    );
+
+    expect(result).toMatchObject({
+      text: '--- Page 1 ---\nAs archived PDF',
+      pageCount: 1,
+      replayUrl: RAW,
+      timestamp: '20250203014353',
+      status: '200',
+      links: [],
     });
     expect(requestedUrls()).toEqual([RAW]);
   });

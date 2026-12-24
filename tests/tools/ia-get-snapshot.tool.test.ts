@@ -288,16 +288,16 @@ describe('iaGetSnapshot', () => {
   it('fails a non-text capture as non_text_capture naming its media type and replay URL, on both surfaces', async () => {
     const { notFound } = await import('@cyanheads/mcp-ts-core/errors');
     const replayUrl =
-      'https://web.archive.org/web/20200101164020/https://www.irs.gov/pub/irs-pdf/f1040.pdf';
-    const nonText = notFound(`The capture at ${replayUrl} is application/pdf, not text.`, {
-      mediaType: 'application/pdf',
+      'https://web.archive.org/web/20200101164020/https://example.com/assets/logo.png';
+    const nonText = notFound(`The capture at ${replayUrl} is image/png, not text.`, {
+      mediaType: 'image/png',
       replayUrl,
     });
     mockService.buildReplayUrl.mockReturnValue(replayUrl);
     mockService.fetchContent.mockRejectedValue(nonText);
 
     const result = await runToolContract(iaGetSnapshot, {
-      url: 'https://www.irs.gov/pub/irs-pdf/f1040.pdf',
+      url: 'https://example.com/assets/logo.png',
       timestamp: '20200101164020',
     });
 
@@ -307,10 +307,10 @@ describe('iaGetSnapshot', () => {
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
-        message: expect.stringMatching(/application\/pdf.*not text/),
+        message: expect.stringMatching(/image\/png.*not text/),
         data: {
           reason: 'non_text_capture',
-          mediaType: 'application/pdf',
+          mediaType: 'image/png',
           replayUrl,
           recovery: { hint: recovery },
         },
@@ -319,7 +319,7 @@ describe('iaGetSnapshot', () => {
     const { message } = (result.structuredContent as { error: { message: string } }).error;
     expect(message).toContain(replayUrl);
     const text = result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
-    expect(text).toContain('application/pdf');
+    expect(text).toContain('image/png');
     expect(text).toContain(`Recovery: ${recovery}`);
   });
 
@@ -1618,20 +1618,20 @@ describe('iaGetSnapshot', () => {
       [
         'served without a redirect, in the message it has always had',
         undefined,
-        `The capture of ${URL_ASKED} that Wayback served is application/pdf, not text, so it has no text to return; the original file is at ${SERVED}.`,
+        `The capture of ${URL_ASKED} that Wayback served is image/png, not text, so it has no text to return; the original file is at ${SERVED}.`,
       ],
       [
         'reached through an archived redirect, opening with the redirect',
         [TO_TARGET],
-        `The capture of ${URL_ASKED} at ${ASKED_AT} is an archived HTTP 301 redirect to http://redirected.example.org/; the capture Wayback served for that URL is application/pdf, not text, so it has no text to return; the original file is at ${SERVED}.`,
+        `The capture of ${URL_ASKED} at ${ASKED_AT} is an archived HTTP 301 redirect to http://redirected.example.org/; the capture Wayback served for that URL is image/png, not text, so it has no text to return; the original file is at ${SERVED}.`,
       ],
     ])('fails a non-text capture %s, on both surfaces', async (_label, redirects, message) => {
       mockService.buildReplayUrl.mockReturnValue(
         `https://web.archive.org/web/${ASKED_AT}/${URL_ASKED}`,
       );
       mockService.fetchContent.mockRejectedValue(
-        notFound(`The capture at ${SERVED} is application/pdf, not text.`, {
-          mediaType: 'application/pdf',
+        notFound(`The capture at ${SERVED} is image/png, not text.`, {
+          mediaType: 'image/png',
           replayUrl: SERVED,
           ...(redirects && { redirects }),
         }),
@@ -1646,7 +1646,7 @@ describe('iaGetSnapshot', () => {
           message,
           data: {
             reason: 'non_text_capture',
-            mediaType: 'application/pdf',
+            mediaType: 'image/png',
             replayUrl: SERVED,
             recovery: { hint },
           },
@@ -2917,6 +2917,130 @@ describe('iaGetSnapshot', () => {
       const sc = result.structuredContent as { notice?: string };
       if (hasNotice) expect(sc.notice).toContain(`HTTP ${status} error page`);
       else expect(sc.notice).toBeUndefined();
+    });
+  });
+
+  describe('PDF snapshot surface (#141)', () => {
+    const PDF_URL = 'https://www.irs.gov/pub/irs-pdf/f1040.pdf';
+    const PDF_TS = '20200101164020';
+    const PDF_REPLAY = `https://web.archive.org/web/${PDF_TS}/${PDF_URL}`;
+    const textOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+      result.content.map((b) => (b as { text?: string }).text ?? '').join('\n');
+
+    it('surfaces page_count on structuredContent and **Pages:** N in content[], keeping page markers unescaped', async () => {
+      const pdfText = '--- Page 1 ---\nForm 1040\n\n--- Page 2 ---\nPage 2';
+      mockService.buildReplayUrl.mockReturnValue(PDF_REPLAY);
+      mockService.fetchContent.mockResolvedValue({
+        text: pdfText,
+        replayUrl: PDF_REPLAY,
+        timestamp: PDF_TS,
+        status: '200',
+        pageCount: 2,
+        page: { totalChars: pdfText.length },
+      });
+
+      const result = await runToolContract(iaGetSnapshot, { url: PDF_URL, timestamp: PDF_TS });
+
+      expect(result.structuredContent).toMatchObject({
+        text: pdfText,
+        page_count: 2,
+        has_more: false,
+        total_chars: pdfText.length,
+      });
+      const rendered = textOf(result);
+      expect(rendered).toContain(
+        '**Resolved Timestamp:** 20200101164020 | **Status:** 200 | **Pages:** 2',
+      );
+      expect(rendered).toContain('--- Page 1 ---');
+      expect(rendered).toContain('--- Page 2 ---');
+    });
+
+    it('omits page_count and **Pages:** on non-PDF captures', async () => {
+      const htmlReplay = 'https://web.archive.org/web/20200101164020/https://example.com/';
+      mockService.buildReplayUrl.mockReturnValue(htmlReplay);
+      mockService.fetchContent.mockResolvedValue({
+        text: 'Hello',
+        replayUrl: htmlReplay,
+        timestamp: PDF_TS,
+        status: '200',
+      });
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: 'https://example.com/',
+        timestamp: PDF_TS,
+      });
+
+      expect(result.structuredContent).not.toHaveProperty('page_count');
+      expect(textOf(result)).not.toContain('**Pages:**');
+    });
+
+    it('emits a no-text-layer notice naming replay_url for image-only PDFs on both surfaces', async () => {
+      mockService.buildReplayUrl.mockReturnValue(PDF_REPLAY);
+      mockService.fetchContent.mockResolvedValue({
+        text: '',
+        replayUrl: PDF_REPLAY,
+        timestamp: PDF_TS,
+        status: '200',
+        pageCount: 3,
+        pdfNoTextLayer: true,
+        page: { totalChars: 0 },
+      });
+
+      const result = await runToolContract(iaGetSnapshot, { url: PDF_URL, timestamp: PDF_TS });
+
+      expect(result.structuredContent).toMatchObject({
+        text: '',
+        page_count: 3,
+        has_more: false,
+        total_chars: 0,
+        notice: expect.stringContaining('3-page PDF has no extractable text layer'),
+      });
+      expect((result.structuredContent as { notice: string }).notice).toContain(PDF_REPLAY);
+      const rendered = textOf(result);
+      expect(rendered).toContain('**Pages:** 3');
+      expect(rendered).toContain('no extractable text layer');
+      expect(rendered).toContain(PDF_REPLAY);
+    });
+
+    it('formats PDF-specific non_text_capture details (over-cap, encrypted, damaged) with redirects preserved', async () => {
+      const { notFound } = await import('@cyanheads/mcp-ts-core/errors');
+      mockService.buildReplayUrl.mockReturnValue(PDF_REPLAY);
+      mockService.fetchContent.mockRejectedValue(
+        notFound(`The capture at ${PDF_REPLAY} is a password-protected (encrypted) PDF.`, {
+          mediaType: 'application/pdf',
+          replayUrl: PDF_REPLAY,
+          detail: 'is a password-protected (encrypted) PDF, so its text cannot be extracted',
+          redirects: [
+            {
+              status: 301,
+              captureTimestamp: PDF_TS,
+              target: 'https://www.irs.gov/pub/irs-pdf/f1040.pdf',
+            },
+          ],
+        }),
+      );
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: 'https://example.com/old.pdf',
+        timestamp: PDF_TS,
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.NotFound,
+          message: expect.stringContaining(
+            `archived HTTP 301 redirect to https://www.irs.gov/pub/irs-pdf/f1040.pdf; the capture Wayback served for that URL is a password-protected (encrypted) PDF, so its text cannot be extracted; the original file is at ${PDF_REPLAY}.`,
+          ),
+          data: {
+            reason: 'non_text_capture',
+            mediaType: 'application/pdf',
+            replayUrl: PDF_REPLAY,
+          },
+        },
+      });
+      const rendered = textOf(result);
+      expect(rendered).toContain('password-protected (encrypted) PDF');
+      expect(rendered).toContain(PDF_REPLAY);
     });
   });
 });

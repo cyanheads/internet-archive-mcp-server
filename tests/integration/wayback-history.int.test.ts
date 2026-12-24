@@ -366,8 +366,115 @@ it.each(['digest', 'timestamp:14', 'timestamp:8', 'timestamp:0', 'urlkey'])(
       const q = new URL(c.request.url).searchParams;
       expect(q.get('sort')).toBe('reverse');
       expect(q.get('from')).toBe('2024');
-      expect(q.getAll('filter')).toEqual(['statuscode:200', 'mimetype:(?i)text/html(?:$|;)']);
+      expect(q.getAll('filter')).toEqual(
+        collapse === 'urlkey'
+          ? ['statuscode:200', 'mimetype:(?i)text/html(?:$|;)']
+          : ['statuscode:(200|-)', 'mimetype:(?i)(?:text/html(?:$|;)|warc/revisit)'],
+      );
       expect(q.has('resumeKey')).toBe(false);
     }
   },
 );
+
+it('encodes every * as %2A in outbound CDX URLs and filters at the HTTP boundary (#137)', async () => {
+  const epaRows = [
+    [
+      'timestamp',
+      'statuscode',
+      'mimetype',
+      'original',
+      'digest',
+      'length',
+      'endtimestamp',
+      'groupcount',
+      'uniqcount',
+    ],
+    [
+      '20161004190440',
+      '200',
+      'text/html',
+      'https://www.epa.gov/climate-change',
+      'GH4PDT3P5YXCTZG3V7AILI37NBZO7RMX',
+      '9029',
+      '20261222015422',
+      '68137',
+      '6201',
+    ],
+  ];
+  http.route({ match: () => true, respond: () => Response.json(epaRows) });
+  const result = await history({
+    url: 'https://www.epa.gov/climate-change/*',
+    collapse: 'urlkey',
+    status_filter: '200',
+    mimetype_filter: 'text/html',
+    limit: 5,
+  })({});
+
+  expect(result.isError, text(result)).toBeFalsy();
+  expect(http.calls).toHaveLength(1);
+  const rawUrl = http.calls[0]!.request.url;
+  const queryPart = rawUrl.slice(rawUrl.indexOf('?') + 1);
+  expect(queryPart).not.toContain('*');
+  expect(queryPart).toContain('url=https%3A%2F%2Fwww.epa.gov%2Fclimate-change%2F%2A');
+  expect(queryPart).toContain('%2A');
+  expect(new URL(rawUrl).searchParams.get('url')).toBe('https://www.epa.gov/climate-change/*');
+  expect(new URL(rawUrl).searchParams.getAll('filter')).toEqual([
+    'statuscode:200',
+    'mimetype:(?i)text/html(?:$|;)',
+    'urlkey:[^)]*\\)/climate-change(?:$|[/?]).*',
+  ]);
+  expect(result.structuredContent).toMatchObject({
+    notice: expect.stringContaining('Filtered urlkey listings match original captures only'),
+  });
+  expect(text(result)).toContain('Filtered urlkey listings match original captures only');
+});
+
+it('resolves exact-URL revisits and surfaces unresolved notices on both structuredContent and content[] (#136)', async () => {
+  const p1 = 'https://www.irs.gov/pub/irs-pdf/p1.pdf';
+  const dPdf = 'IT65GEMZULF5YK2C5KS5Q2WE2QRLO7UM';
+  const dEmpty = '3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ';
+  http.route({
+    match: () => true,
+    respond: (r) => {
+      const filters = new URL(r.url).searchParams.getAll('filter');
+      if (filters.some((f) => f.startsWith('digest:'))) {
+        return Response.json([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20200101000000', p1, '302', 'unk', dEmpty],
+          ['20200102000000', p1, '301', 'text/plain', dEmpty],
+        ]);
+      }
+      return Response.json([
+        ['timestamp', 'statuscode', 'mimetype', 'original', 'digest', 'length'],
+        ['20261218023517', '-', 'warc/revisit', p1, dPdf, '953'],
+        ['20261215000000', '-', 'warc/revisit', p1, dEmpty, '500'],
+        ['20261212011551', '200', 'application/pdf', p1, dPdf, '276543'],
+      ]);
+    },
+  });
+
+  const result = await history({
+    url: p1,
+    order: 'newest',
+    to: '20261219',
+    status_filter: '200',
+    mimetype_filter: 'application/pdf',
+    limit: 5,
+  })({});
+
+  expect(result.isError, text(result)).toBeFalsy();
+  expect(http.calls).toHaveLength(2);
+  const data = iaFindSnapshots.output.parse(result.structuredContent);
+  expect(data.snapshots.map((s) => [s.timestamp, s.statuscode, s.mimetype])).toEqual([
+    ['20261218023517', '200', 'warc/revisit'],
+    ['20261212011551', '200', 'application/pdf'],
+  ]);
+  expect(result.structuredContent).toMatchObject({
+    notice: expect.stringContaining('1 revisit capture could not be resolved'),
+  });
+  const rendered = text(result);
+  expect(rendered).toContain('## 20261218023517');
+  expect(rendered).toContain('**Status:** 200');
+  expect(rendered).toContain('**MIME:** warc/revisit');
+  expect(rendered).toContain('1 revisit capture could not be resolved');
+});

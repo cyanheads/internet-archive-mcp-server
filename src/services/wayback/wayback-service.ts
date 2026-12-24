@@ -40,6 +40,23 @@ import {
 } from '../upstream-errors.js';
 import { CdxRecord, readCdxPage } from './cdx-page.js';
 import { cdxPathFilter, isCdxPathSibling } from './cdx-path-filter.js';
+import {
+  applyRevisitResolution,
+  buildDigestFollowUpParams,
+  cdxMimetypeFilter,
+  cdxStatusFilter,
+  collectUnknownDigests,
+  indexNonRevisitDigests,
+  joinNotices,
+  MAX_FOLLOWUP_DIGESTS,
+  originalOnlyFilterNotice,
+  pickCdxClosest,
+  REVISIT_FETCH_CUSHION,
+  type RevisitFilterConfig,
+  revisitFilterConfig,
+  unresolvedRevisitsNotice,
+} from './cdx-revisits.js';
+import { extractPdfSnapshot, readPdfBytes } from './pdf-snapshot.js';
 import { type ReplayOptions, readReplay } from './read-replay.js';
 import type { ReplayResult } from './replay-page.js';
 import type {
@@ -177,23 +194,6 @@ const STORAGE_OUTAGES: readonly JsonRpcErrorCode[] = [
   JsonRpcErrorCode.ServiceUnavailable,
   JsonRpcErrorCode.Timeout,
 ];
-
-/**
- * Java-regex metacharacters. CDX reads a `filter` value as a Java regex, so each is escaped for
- * a media type to match only itself.
- */
-const REGEX_METACHARACTERS = /[\\^$.|?*+()[\]{}]/g;
-
-/**
- * The CDX `mimetype` filter for one media type. CDX matches a filter value as a case-sensitive
- * regex anchored only at the field's start (`application/p` matches `application/pdf`), so the
- * value is escaped, matched in any case with `(?i)`, and ended at the field's end or at the `;`
- * that opens its parameters (the index holds `application/http;msgtype=response`). One global
- * replace over a single-character class: linear in the value, which the schema caps at 255.
- */
-function cdxMimetypeFilter(mimetype: string): string {
-  return `mimetype:(?i)${mimetype.replace(REGEX_METACHARACTERS, '\\$&')}(?:$|;)`;
-}
 
 /**
  * Where a resumed `digest` page starts within the second it resumes at: the digest of the
@@ -749,11 +749,12 @@ export class WaybackService {
     let query = params;
     let original = params;
     let digestResume: (DigestResume & { timestamp: string }) | undefined;
+    let resumedViaRawKey = false;
     const token = params.resumeKey;
     const serverCursor = token?.startsWith(HISTORY_CURSOR_PREFIX);
     if (token && serverCursor) {
       const stored = await readHistoryCursor(token, params, ctx);
-      if (!('nextTimestamp' in stored)) {
+      if (!('nextTimestamp' in stored) && cdxMatchType(stored.url) !== 'exact') {
         return this.wildcardHistory(
           { ...stored, limit: params.limit, resumeKey: stored.cdxResumeKey },
           ctx,
@@ -762,13 +763,22 @@ export class WaybackService {
         );
       }
       original = stored;
-      if (stored.digestResume)
-        digestResume = { ...stored.digestResume, timestamp: stored.nextTimestamp };
-      query = {
-        ...stored,
-        limit: params.limit,
-        [stored.order === 'newest' ? 'to' : 'from']: stored.nextTimestamp,
-      };
+      if ('nextTimestamp' in stored) {
+        if (stored.digestResume)
+          digestResume = { ...stored.digestResume, timestamp: stored.nextTimestamp };
+        query = {
+          ...stored,
+          limit: params.limit,
+          [stored.order === 'newest' ? 'to' : 'from']: stored.nextTimestamp,
+        };
+      } else {
+        resumedViaRawKey = true;
+        query = {
+          ...stored,
+          limit: params.limit,
+          resumeKey: stored.cdxResumeKey,
+        };
+      }
     }
     const collapse = query.collapse ?? 'timestamp:8';
     const exact = cdxMatchType(query.url) === 'exact';
@@ -778,34 +788,101 @@ export class WaybackService {
         { reason: 'wildcard_url', ...ctx.recoveryFor('wildcard_url') },
       );
     }
+    const revisitConfig = revisitFilterConfig(query, exact);
+    const originalOnlyNotice = originalOnlyFilterNotice(query, exact);
     if ((token && !serverCursor) || !ctx.state) {
-      const result = await this.historyPage(query, ctx, deadline);
-      const notice = exact ? LEGACY_HISTORY_NOTICE : WILDCARD_HISTORY_NOTICE;
-      if (!ctx.state && result.resumeKey) {
+      const page = await this.historyPage(query, ctx, deadline);
+      const { records, notice: revisitNotice } = revisitConfig
+        ? await this.resolveRevisits(
+            query.url,
+            page.records,
+            page.records,
+            revisitConfig,
+            Number.POSITIVE_INFINITY,
+            ctx,
+            deadline,
+          )
+        : { records: page.records, notice: undefined };
+      const baseNotice = exact ? LEGACY_HISTORY_NOTICE : WILDCARD_HISTORY_NOTICE;
+      if (!ctx.state && page.resumeKey) {
         return {
-          ...result,
-          notice: storageFallbackNotice(historyQuery(query), notice),
+          ...page,
+          records,
+          notice: joinNotices(
+            storageFallbackNotice(historyQuery(query), baseNotice),
+            revisitNotice,
+            originalOnlyNotice,
+          ),
         };
       }
-      return { ...result, ...((token || result.resumeKey) && { notice }) };
+      const notice = joinNotices(
+        token || page.resumeKey ? baseNotice : undefined,
+        revisitNotice,
+        originalOnlyNotice,
+      );
+      return { ...page, records, ...(notice && { notice }) };
     }
-    if (!exact) return this.wildcardHistory(query, ctx, deadline);
+    if (!exact) return this.wildcardHistory(query, ctx, deadline, undefined, originalOnlyNotice);
     const limit = query.limit ?? 100;
     // At most the rows earlier pages returned at the resumed second, and one collapsed capture.
     const droppable = digestResume ? digestResume.returned + 1 : 0;
-    const page = await this.historyPage({ ...query, limit: limit + 1 + droppable }, ctx, deadline);
-    const records = digestResume ? resumedDigestRows(page.records, digestResume) : page.records;
-    const dropped = page.records.length - records.length;
+    const cushion = revisitConfig ? REVISIT_FETCH_CUSHION : 0;
+    const page = await this.historyPage(
+      { ...query, limit: limit + 1 + droppable + cushion },
+      ctx,
+      deadline,
+    );
+    const rawRecords = digestResume ? resumedDigestRows(page.records, digestResume) : page.records;
+    const dropped = page.records.length - rawRecords.length;
+    const resolved = revisitConfig
+      ? await this.resolveRevisits(
+          query.url,
+          page.records,
+          rawRecords,
+          revisitConfig,
+          limit + 1,
+          ctx,
+          deadline,
+        )
+      : {
+          records: rawRecords,
+          rawIndices: undefined,
+          notice: undefined,
+        };
+    const records = resolved.records;
+    const revisitNotice = resolved.notice;
     const lookahead = records[limit];
-    if (!lookahead)
+    const bound = historyQuery(original);
+    if (!lookahead) {
+      if (revisitConfig && page.resumeKey) {
+        const key = await storeHistoryCursor({ ...bound, cdxResumeKey: page.resumeKey }, ctx);
+        if (key) {
+          return {
+            records,
+            resumeKey: key,
+            notice: joinNotices(LEGACY_HISTORY_NOTICE, revisitNotice),
+          };
+        }
+        return {
+          records,
+          resumeKey: page.resumeKey,
+          notice: joinNotices(storageFallbackNotice(bound, LEGACY_HISTORY_NOTICE), revisitNotice),
+        };
+      }
+      const notice = joinNotices(
+        resumedViaRawKey || page.resumeKey ? LEGACY_HISTORY_NOTICE : undefined,
+        revisitNotice,
+        originalOnlyNotice,
+      );
       return {
         ...page,
         records,
-        ...(page.resumeKey && { notice: LEGACY_HISTORY_NOTICE }),
+        ...(notice && { notice }),
       };
+    }
+    const lookaheadRawIndex = resolved.rawIndices?.[limit] ?? limit;
     const returned = records.slice(0, limit);
     // Preserve original bounds in the cursor, separately from the inclusive seek bound.
-    const bound = historyQuery(original);
     const key = await storeHistoryCursor(
       {
         ...bound,
@@ -813,26 +890,35 @@ export class WaybackService {
         ...(collapse === 'digest' && {
           digestResume: {
             digest: lookahead.digest,
-            // The listing's rows at the lookahead's second before it: this page's, plus those
-            // earlier pages returned when this page resumed at that same second.
+            // Raw CDX rows at the lookahead's second ahead of lookahead (including any dropped
+            // revisits), plus those earlier pages returned when this page resumed at that second.
             returned:
-              returned.filter((r) => r.timestamp === lookahead.timestamp).length +
+              rawRecords
+                .slice(0, lookaheadRawIndex)
+                .filter((r) => r.timestamp === lookahead.timestamp).length +
               (digestResume?.timestamp === lookahead.timestamp ? digestResume.returned : 0),
           } satisfies DigestResume,
         }),
       },
       ctx,
     );
-    if (key) return { records: returned, resumeKey: key };
-    // Re-query at the original limit, plus the rows a resumed digest page dropped ahead of it,
-    // so CDX's key loses no extra row.
+    const pageNotice = joinNotices(
+      resumedViaRawKey ? LEGACY_HISTORY_NOTICE : undefined,
+      revisitNotice,
+      originalOnlyNotice,
+    );
+    if (key)
+      return { records: returned, resumeKey: key, ...(pageNotice && { notice: pageNotice }) };
+    // Re-query at the raw prefix preceding lookahead (including digest-dropped rows and dropped
+    // revisits) so CDX's key points directly to lookahead without skipping or repeating rows.
     return this.recoverHistoryKey(
       query,
       bound,
       returned,
-      page.records.slice(0, limit + dropped),
+      page.records.slice(0, lookaheadRawIndex + dropped),
       ctx,
       deadline,
+      joinNotices(revisitNotice, originalOnlyNotice),
     );
   }
 
@@ -845,9 +931,15 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
     carried?: CdxRecord,
+    originalOnlyNotice = originalOnlyFilterNotice(query, false),
   ): Promise<CdxHistoryResult> {
     const prefix = carried && !isCdxPathSibling(query.url, carried.original) ? [carried] : [];
-    if (carried && !query.resumeKey) return { records: prefix, notice: WILDCARD_HISTORY_NOTICE };
+    if (carried && !query.resumeKey) {
+      return {
+        records: prefix,
+        notice: joinNotices(WILDCARD_HISTORY_NOTICE, originalOnlyNotice),
+      };
+    }
 
     const slots = (query.limit ?? 100) - prefix.length;
     const page = await this.historyPage({ ...query, limit: slots + 1 }, ctx, deadline);
@@ -857,15 +949,34 @@ export class WaybackService {
     let cursor: HistoryCursor;
     if (extra) cursor = { ...bound, carried: extra, cdxResumeKey: page.resumeKey };
     else if (page.resumeKey) cursor = { ...bound, cdxResumeKey: page.resumeKey };
-    else return { records, ...(query.resumeKey && { notice: WILDCARD_HISTORY_NOTICE }) };
+    else {
+      const notice = joinNotices(
+        query.resumeKey ? WILDCARD_HISTORY_NOTICE : undefined,
+        originalOnlyNotice,
+      );
+      return { records, ...(notice && { notice }) };
+    }
     const key = await storeHistoryCursor(cursor, ctx);
-    if (key) return { records, resumeKey: key, notice: WILDCARD_HISTORY_NOTICE };
+    if (key) {
+      return {
+        records,
+        resumeKey: key,
+        notice: joinNotices(WILDCARD_HISTORY_NOTICE, originalOnlyNotice),
+      };
+    }
 
     // The key past an unstored lookahead skips that row. At zero slots the incoming key already
     // points to it. Otherwise request exactly the visible rows under the same call deadline.
     const resumeKey = !extra ? page.resumeKey : slots === 0 ? query.resumeKey : undefined;
     if (resumeKey) {
-      return { records, resumeKey, notice: storageFallbackNotice(bound, WILDCARD_HISTORY_NOTICE) };
+      return {
+        records,
+        resumeKey,
+        notice: joinNotices(
+          storageFallbackNotice(bound, WILDCARD_HISTORY_NOTICE),
+          originalOnlyNotice,
+        ),
+      };
     }
     return this.recoverHistoryKey(
       query,
@@ -874,6 +985,7 @@ export class WaybackService {
       page.records.slice(0, slots),
       ctx,
       deadline,
+      originalOnlyNotice,
     );
   }
 
@@ -888,6 +1000,7 @@ export class WaybackService {
     expected: CdxRecord[],
     ctx: Context,
     deadline: CallDeadline,
+    extraNotice?: string,
   ): Promise<CdxHistoryResult> {
     const wildcard = cdxMatchType(query.url) !== 'exact';
     let failure = 'CDX did not return a matching key.';
@@ -897,9 +1010,12 @@ export class WaybackService {
         return {
           records,
           resumeKey: raw.resumeKey,
-          notice: storageFallbackNotice(
-            bound,
-            wildcard ? WILDCARD_HISTORY_NOTICE : LEGACY_HISTORY_NOTICE,
+          notice: joinNotices(
+            storageFallbackNotice(
+              bound,
+              wildcard ? WILDCARD_HISTORY_NOTICE : LEGACY_HISTORY_NOTICE,
+            ),
+            extraNotice,
           ),
         };
       }
@@ -917,7 +1033,71 @@ export class WaybackService {
     const warning = wildcard && query.resumeKey ? ` ${WILDCARD_HISTORY_NOTICE}` : '';
     return {
       records,
-      notice: `CDX listed another capture, but cursor storage is unavailable and this page has no continuation. ${failure} Restart later with the same url and ${historyFields(bound)}.${warning}`,
+      notice: joinNotices(
+        `CDX listed another capture, but cursor storage is unavailable and this page has no continuation. ${failure} Restart later with the same url and ${historyFields(bound)}.${warning}`,
+        extraNotice,
+      ),
+    };
+  }
+
+  /**
+   * Resolve revisit records on an exact-URL filtered page from on-page non-revisit rows first,
+   * then at most one bounded CDX follow-up query for unknown digests. Transient follow-up
+   * failures degrade remaining unknown revisits to unresolved with a notice; caller
+   * cancellation always propagates.
+   */
+  private async resolveRevisits(
+    url: string,
+    allPageRows: readonly CdxRecord[],
+    sliceRows: readonly CdxRecord[],
+    config: RevisitFilterConfig,
+    targetCount: number,
+    ctx: Context,
+    deadline: CallDeadline,
+  ): Promise<{ records: CdxRecord[]; rawIndices: number[]; notice: string | undefined }> {
+    const digestMap = indexNonRevisitDigests(allPageRows, undefined, { skipEmptyBody: true });
+    const unknown = collectUnknownDigests(sliceRows, digestMap, config, targetCount);
+    const toQuery = unknown.slice(0, MAX_FOLLOWUP_DIGESTS);
+    const overflow =
+      unknown.length > MAX_FOLLOWUP_DIGESTS
+        ? new Set(unknown.slice(MAX_FOLLOWUP_DIGESTS))
+        : undefined;
+    let lookupFailed = false;
+    if (toQuery.length > 0) {
+      const qp = buildDigestFollowUpParams(url, toQuery);
+      try {
+        deadline.assertTimeLeft();
+        const followUp = await this.retry(CDX_API, ctx, deadline, ({ signal }) =>
+          this.queryCdx(qp, ctx, { signal, timeoutMs: deadline.remainingMs() }),
+        );
+        indexNonRevisitDigests(followUp.records, digestMap);
+      } catch (err) {
+        if (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled) {
+          throw err;
+        }
+        ctx.signal.throwIfAborted();
+        if (!(err instanceof McpError)) {
+          throw err;
+        }
+        lookupFailed = true;
+        ctx.log.warning('Revisit digest follow-up failed; omitting unresolved revisits', {
+          url,
+          digestCount: toQuery.length,
+          reason: err.data?.reason,
+        });
+      }
+    }
+    const { kept, unresolvedCount, hitDigestCap } = applyRevisitResolution(
+      sliceRows,
+      digestMap,
+      config,
+      targetCount,
+      overflow,
+    );
+    return {
+      records: kept.map((entry) => entry.record),
+      rawIndices: kept.map((entry) => entry.rawIndex),
+      notice: unresolvedRevisitsNotice(unresolvedCount, { hitDigestCap, lookupFailed }),
     };
   }
 
@@ -927,6 +1107,8 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
   ): Promise<CdxHistoryResult> {
+    const exact = cdxMatchType(params.url) === 'exact';
+    const revisitConfig = revisitFilterConfig(params, exact);
     const qp = new URLSearchParams({
       url: params.url,
       output: 'json',
@@ -942,8 +1124,18 @@ export class WaybackService {
     if (params.to) qp.set('to', params.to);
     if (params.order === 'newest') qp.set('sort', 'reverse');
     // CDX ANDs its filters, so each is a separate `filter` parameter.
-    if (params.statusFilter) qp.append('filter', `statuscode:${params.statusFilter}`);
-    if (params.mimetypeFilter) qp.append('filter', cdxMimetypeFilter(params.mimetypeFilter));
+    if (params.statusFilter) {
+      qp.append('filter', cdxStatusFilter(params.statusFilter, revisitConfig !== undefined));
+    }
+    if (params.mimetypeFilter) {
+      qp.append(
+        'filter',
+        cdxMimetypeFilter(
+          params.mimetypeFilter,
+          revisitConfig?.resolvedMimetypeFilter !== undefined,
+        ),
+      );
+    }
     const pathFilter = cdxPathFilter(params.url);
     if (pathFilter) qp.append('filter', pathFilter);
     if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
@@ -962,7 +1154,10 @@ export class WaybackService {
    *
    * The replay's `Content-Type` decides the read before any body byte is taken. An HTML
    * page, or a capture with no media type, is read from the replay itself and stripped to
-   * its text. Any other text type — `text/*`, JSON, XML, JavaScript, a `+xml` or `+json`
+   * its text. A PDF (`application/pdf`, `application/x-pdf`) is downloaded directly from the
+   * served response up to 25 MiB (checking `Content-Length` pre-read and streamed bytes) and
+   * parsed page by page behind a single-flight lock outside the retry loop. Any other text
+   * type — `text/*`, JSON, XML, JavaScript, a `+xml` or `+json`
    * type — has its replay body cancelled unread, because that form rewrites the URLs inside
    * it, and is read as stored from the capture's `id_` form in a second request with the
    * same retries, within what remains of the call's `deadline`. A body of any other type is
@@ -1053,6 +1248,18 @@ export class WaybackService {
           ),
         };
       }
+      if (kind === 'pdf') {
+        const pdfBytes = await readPdfBytes(
+          response,
+          { mediaType: mediaType as string, replayUrl, redirects },
+          deadline,
+          ctx.signal,
+        );
+        return {
+          ...capture,
+          pdf: { bytes: pdfBytes, mediaType: mediaType as string },
+        };
+      }
       await response.body?.cancel();
       if (kind === 'other') {
         throw notFound(`The capture at ${replayUrl} is ${mediaType}, not text.`, {
@@ -1066,7 +1273,22 @@ export class WaybackService {
     const read =
       'body' in served
         ? { body: served.body, timestamp: undefined }
-        : await this.readRawText(served.replayUrl, served.guessedCharset, ctx, deadline, options);
+        : 'pdf' in served
+          ? {
+              body: await extractPdfSnapshot(
+                served.pdf.bytes,
+                {
+                  mediaType: served.pdf.mediaType,
+                  replayUrl: served.replayUrl,
+                  redirects: served.redirects,
+                },
+                options,
+                deadline,
+                ctx.signal,
+              ),
+              timestamp: undefined,
+            }
+          : await this.readRawText(served.replayUrl, served.guessedCharset, ctx, deadline, options);
 
     return {
       ...read.body,
@@ -1443,13 +1665,13 @@ export class WaybackService {
         sort: 'closest',
         limit: String(CDX_CLOSEST_WINDOW),
         output: 'json',
-        fl: 'timestamp,original,statuscode',
+        fl: 'timestamp,original,statuscode,digest',
       }),
       ctx,
       { signal: ctx.signal, timeoutMs },
     );
 
-    const capture = records.find((row) => row.statuscode === '200') ?? records[0];
+    const capture = pickCdxClosest(records);
     if (!capture) return;
     return {
       snapshotUrl: this.buildReplayUrl(capture.timestamp, capture.original),
@@ -1468,7 +1690,9 @@ export class WaybackService {
     ctx: Context,
     limits: RequestLimits,
   ): Promise<CdxHistoryResult> {
-    const response = await this.fetchUpstream(`${CDX_BASE}?${params}`, CDX_API, ctx, {
+    // URLSearchParams leaves `*` unencoded; CDX serves `%2A` reliably while literal `*` frequently stalls or 503s.
+    const serialized = params.toString().replaceAll('*', '%2A');
+    const response = await this.fetchUpstream(`${CDX_BASE}?${serialized}`, CDX_API, ctx, {
       ...limits,
       target: params.get('url') ?? '',
     });
@@ -2137,13 +2361,20 @@ function mediaTypeOf(contentType: string | null): string | undefined {
   return type?.includes('/') ? type : undefined;
 }
 
+/** Media types parsed as archived PDFs. */
+const PDF_MEDIA_TYPES = new Set(['application/pdf', 'application/x-pdf']);
+
 /**
  * How a replay body is read: an HTML page, or a capture with no media type, is
- * extracted as HTML; another text type is read as stored; anything else holds no text.
+ * extracted as HTML; a PDF is extracted page by page; another text type is read
+ * as stored; anything else holds no text.
  */
-function bodyKind(mediaType: string | undefined): 'html' | 'text' | 'other' {
+function bodyKind(mediaType: string | undefined): 'html' | 'text' | 'pdf' | 'other' {
   if (!mediaType || mediaType === 'text/html' || mediaType === 'application/xhtml+xml') {
     return 'html';
+  }
+  if (PDF_MEDIA_TYPES.has(mediaType)) {
+    return 'pdf';
   }
   return mediaType.startsWith('text/') ||
     mediaType.endsWith('+xml') ||

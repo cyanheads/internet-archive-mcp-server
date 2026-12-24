@@ -74,7 +74,7 @@ function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): str
 export const iaFindSnapshots = tool('ia_find_snapshots', {
   title: 'Find Wayback Machine Snapshots',
   description:
-    'Find Wayback captures of a URL. Mode "closest" returns the nearest capture at any HTTP status, including redirects and archived errors, or the latest when undated. A notice warns when the result favors successful captures and a nearer non-2xx capture may exist. Use an exact URL here. A wildcard url, ending in "*" or starting with "*.", fails as wildcard_url. Mode "history" lists captures by date, status and media type. Daily collapse is the default. Choose "timestamp:14" for each distinct second, "digest" for changes or "urlkey" for one row per URL with available dates and counts. For the last successful capture by a date, use an exact URL with order "newest", to, status_filter "200" and limit 1. Continue with resume_key, even after a short page. History returns up to 10,000 rows per call and explains empty pages in notice.',
+    'Find Wayback captures of a URL. Mode "closest" returns the nearest capture at any HTTP status, including redirects and archived errors, or the latest when undated. A notice warns when the result favors successful captures and a nearer non-2xx capture may exist. Use an exact URL here. A wildcard url, ending in "*" or starting with "*.", fails as wildcard_url. Mode "history" lists captures by date, status and media type. Daily collapse is the default. Choose "timestamp:14" for each distinct second, "digest" for changes or "urlkey" for one row per URL with available dates and counts. For the last successful capture by a date, use an exact URL with order "newest", to, status_filter "200" and limit 1; exact-URL filters include unchanged warc/revisit recaptures whose digest resolves to the filter. Continue with resume_key, even after a short page. History returns up to 10,000 rows per call and explains empty pages and omitted unresolved revisits in notice.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
 
   input: z.object({
@@ -118,7 +118,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       ])
       .optional()
       .describe(
-        'Filter CDX results to a specific HTTP status code (history mode only). Must be a 3-digit numeric code. Example: "200" to return only successful captures.',
+        'Filter CDX results to a specific HTTP status code (history mode only). Must be a 3-digit numeric code. Example: "200" to return only successful captures. On exact-URL non-urlkey queries, unchanged "warc/revisit" recaptures are included with their resolved statuscode when their digest resolves unambiguously; unresolved revisits are dropped and counted in notice. Under collapse "urlkey" or a wildcard url, filtering matches original captures only.',
       ),
     mimetype_filter: z
       .union([
@@ -132,7 +132,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       ])
       .optional()
       .describe(
-        'Filter CDX results to one media type (history mode only): "type/subtype" as CDX lists it, such as "application/pdf", matched in any case and whether or not CDX lists parameters after it, or "unk" for captures CDX recorded no usable type for. A recapture of unchanged content is a "warc/revisit" row, which a filter for the page\'s own type leaves out. It applies alongside status_filter, before the collapse: with collapse "urlkey", a url ending in "*" lists each URL under the prefix that has a capture of that type.',
+        'Filter CDX results to one media type (history mode only): "type/subtype" as CDX lists it, such as "application/pdf", matched in any case and whether or not CDX lists parameters after it, or "unk" for captures CDX recorded no usable type for. On exact-URL non-urlkey queries, unchanged "warc/revisit" recaptures are included (keeping mimetype "warc/revisit") when their digest resolves unambiguously to the requested type; unresolved revisits are dropped and counted in notice. Passing "warc/revisit" directly matches revisit rows without resolving their type away. Under collapse "urlkey" or a wildcard url, filtering matches original captures only. Applies alongside status_filter, before the collapse: with collapse "urlkey", a url ending in "*" lists each URL under the prefix that has an original capture of that type.',
       ),
     order: z
       .enum(['oldest', 'newest', ''])
@@ -155,7 +155,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       ])
       .optional()
       .describe(
-        'Group consecutive captures. The status_filter applies before the collapse. Omitted or blank means "timestamp:8" (daily). "timestamp:N" groups by the first N digits (4 year, 6 month, 10 hour, "timestamp:14" second), and an N above 14 reads as 14. "timestamp:0" lists only the first capture in range in the selected order. "digest" keys on content and starts a new row when earlier content returns. Use status_filter "200" to exclude redirects. "urlkey" lists one row per URL with dates and counts where known. Each group shows its first capture in the selected order, so newest gives the end of an unchanged run.',
+        'Group consecutive captures. The status_filter applies before the collapse. Omitted or blank means "timestamp:8" (daily). "timestamp:N" groups by the first N digits (4 year, 6 month, 10 hour, "timestamp:14" second), and an N above 14 reads as 14. "timestamp:0" lists only the first capture in range in the selected order. "digest" keys on content and starts a new row when earlier content returns. Use status_filter "200" to exclude redirects. "urlkey" lists one row per URL with dates and counts where known; when filtered by status_filter or mimetype_filter, urlkey dates and counts cover original captures only (excluding warc/revisit recaptures). Each group shows its first capture in the selected order, so newest gives the end of an unchanged run.',
       ),
     resume_key: z
       .string()
@@ -199,7 +199,9 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
             statuscode: z
               .string()
               .optional()
-              .describe('HTTP status code at time of capture ("-" for a revisit record).'),
+              .describe(
+                'HTTP status code at time of capture ("-" for an unfiltered revisit record; resolved status code for a revisit matched by a history filter or closest fallback).',
+              ),
             mimetype: z
               .string()
               .optional()
@@ -245,7 +247,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .string()
       .optional()
       .describe(
-        'Explains ignored fields, a closest result that may favor a 2xx capture over a nearer non-2xx one, or why a history page is empty. Check for capped limits, continuation steps, storage failures and possible gaps at wildcard or raw-key page boundaries.',
+        'Explains ignored fields, a closest result that may favor a 2xx capture over a nearer non-2xx one, why a history page is empty, omitted unresolved revisits, or original-capture-only coverage on filtered urlkey or wildcard listings. Check for capped limits, continuation steps, storage failures and possible gaps at wildcard or raw-key page boundaries.',
       ),
   },
 

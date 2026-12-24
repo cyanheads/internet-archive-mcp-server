@@ -94,8 +94,12 @@ export interface SnapshotContent {
     totalLinks?: number;
     provisionalBase?: boolean;
   };
+  /** Total page count of a PDF capture; absent on HTML, plain-text, and redirect captures. */
+  pageCount?: number | undefined;
   /** The scan ran short of time after reaching the requested offset. */
   partial?: boolean;
+  /** True when a PDF capture has no extractable text on any page (e.g. a scanned image PDF). */
+  pdfNoTextLayer?: boolean | undefined;
   /**
    * The archived redirects the replay followed to the served capture, in order; absent when
    * it passed through none. Wayback's own redirects to a nearest capture are not listed.

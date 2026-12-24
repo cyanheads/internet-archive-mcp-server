@@ -496,6 +496,9 @@ describe('WaybackService exact collapsed continuation', () => {
 
   const WILDCARD_NOTICE =
     'CDX raw continuation pages a wildcard url and can omit the row at each page boundary or return it as a later capture of the same URL; a limit that holds the whole listing (up to 10,000 rows) avoids both.';
+  const URLKEY_ORIGINAL_ONLY_NOTICE =
+    'Filtered urlkey listings match original captures only (excluding warc/revisit recaptures), so dates and counts may omit later recaptures.';
+  const WILDCARD_URLKEY_FILTERED_NOTICE = `${WILDCARD_NOTICE} ${URLKEY_ORIGINAL_ONLY_NOTICE}`;
   const LEGACY_NOTICE =
     'CDX raw continuation can omit captures at page boundaries. Restarting without resume_key pages an exact URL through server resume keys, which omit none on a stable index.';
 
@@ -565,7 +568,7 @@ describe('WaybackService exact collapsed continuation', () => {
     expect(result).toEqual({
       records: [expect.objectContaining({ timestamp: '20000101000000' })],
       resumeKey: 'NEXT_RAW_KEY',
-      notice: WILDCARD_NOTICE,
+      notice: WILDCARD_URLKEY_FILTERED_NOTICE,
     });
     expect(Object.fromEntries(requestedUrl(0).searchParams)).toMatchObject({
       url: 'example.com/*',
@@ -598,11 +601,11 @@ describe('WaybackService exact collapsed continuation', () => {
     expect(result).toEqual({
       records: [expect.objectContaining({ timestamp: '20150601000000' })],
     });
-    expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:200']);
+    expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:(200|-)']);
     expect(Object.fromEntries(requestedUrl(0).searchParams)).toMatchObject({
       from: '20150601000000',
       collapse: 'timestamp:8',
-      limit: '6',
+      limit: '26',
     });
   });
 
@@ -656,11 +659,15 @@ describe('WaybackService exact collapsed continuation', () => {
         const q = requestedUrl(index).searchParams;
         expect(q.get('sort')).toBe(exact ? 'reverse' : null);
         expect(q.get('to')).toBe('2015');
-        expect(q.getAll('filter')).toEqual([
-          'statuscode:200',
-          'mimetype:(?i)text/html(?:$|;)',
-          ...(exact ? [] : ['urlkey:[^)]*\\)/docs(?:$|[/?]).*']),
-        ]);
+        expect(q.getAll('filter')).toEqual(
+          exact
+            ? ['statuscode:(200|-)', 'mimetype:(?i)(?:text/html(?:$|;)|warc/revisit)']
+            : [
+                'statuscode:200',
+                'mimetype:(?i)text/html(?:$|;)',
+                'urlkey:[^)]*\\)/docs(?:$|[/?]).*',
+              ],
+        );
       }
     },
   );
@@ -794,7 +801,7 @@ describe('WaybackService exact collapsed continuation', () => {
     );
     expect(first.records.map((r) => r.timestamp)).toEqual(['20000101000000', '20000201000000']);
     expect(first.resumeKey).toMatch(/^ia-history-v1\//);
-    expect(requestedUrl(0).searchParams.get('limit')).toBe('3');
+    expect(requestedUrl(0).searchParams.get('limit')).toBe('23');
     fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20000301000000')]));
     const next = await svc.fetchHistory(
       { url: 'example.com', limit: 5, resumeKey: first.resumeKey },
@@ -805,20 +812,23 @@ describe('WaybackService exact collapsed continuation', () => {
     expect(Object.fromEntries(requestedUrl(1).searchParams)).toMatchObject({
       from: '20000301000000',
       to: '2001',
-      filter: 'statuscode:200',
+      filter: 'statuscode:(200|-)',
       collapse: 'timestamp:6',
-      limit: '6',
+      limit: '26',
     });
     expect(requestedUrl(1).searchParams.has('resumeKey')).toBe(false);
   });
 
   describe('a mimetype filter (#81)', () => {
     it.each([
-      ['application/pdf', 'mimetype:(?i)application/pdf(?:$|;)'],
-      ['image/svg+xml', 'mimetype:(?i)image/svg\\+xml(?:$|;)'],
-      ['application/vnd.ms-excel', 'mimetype:(?i)application/vnd\\.ms-excel(?:$|;)'],
-      ['unk', 'mimetype:(?i)unk(?:$|;)'],
-      ['x-a^b$c/d', 'mimetype:(?i)x-a\\^b\\$c/d(?:$|;)'],
+      ['application/pdf', 'mimetype:(?i)(?:application/pdf(?:$|;)|warc/revisit)'],
+      ['image/svg+xml', 'mimetype:(?i)(?:image/svg\\+xml(?:$|;)|warc/revisit)'],
+      [
+        'application/vnd.ms-excel',
+        'mimetype:(?i)(?:application/vnd\\.ms-excel(?:$|;)|warc/revisit)',
+      ],
+      ['unk', 'mimetype:(?i)(?:unk(?:$|;)|warc/revisit)'],
+      ['x-a^b$c/d', 'mimetype:(?i)(?:x-a\\^b\\$c/d(?:$|;)|warc/revisit)'],
     ])('sends %s beside the status filter as a second filter: %s', async (mimetype, sent) => {
       fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20000101000000')]));
 
@@ -827,7 +837,7 @@ describe('WaybackService exact collapsed continuation', () => {
         createMockContext({ errors: iaFindSnapshots.errors }),
       );
 
-      expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:200', sent]);
+      expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:(200|-)', sent]);
     });
 
     it('percent-encodes the escaped media type, its + included, and sends no status filter it was not given', async () => {
@@ -872,7 +882,7 @@ describe('WaybackService exact collapsed continuation', () => {
 
       expect(next.records.map((r) => r.timestamp)).toEqual(['20000201000000']);
       expect(requestedUrl(1).searchParams.getAll('filter')).toEqual([
-        'mimetype:(?i)application/pdf(?:$|;)',
+        'mimetype:(?i)(?:application/pdf(?:$|;)|warc/revisit)',
       ]);
     });
   });
@@ -911,14 +921,14 @@ describe('WaybackService exact collapsed continuation', () => {
       const first = await svc.fetchHistory({ ...QUERY, limit: 1 }, ctx);
       expect(timestamps(first)).toEqual(['20151109000000']);
       expect(first.resumeKey).toMatch(/^ia-history-v1\//);
-      expect(first.notice).toBe(WILDCARD_NOTICE);
+      expect(first.notice).toBe(WILDCARD_URLKEY_FILTERED_NOTICE);
       const last = await svc.fetchHistory(
         { url: QUERY.url, limit: 1, resumeKey: first.resumeKey },
         ctx,
       );
       expect(timestamps(last)).toEqual(['20150102000000']);
       expect(last.resumeKey).toBeUndefined();
-      expect(last.notice).toBe(WILDCARD_NOTICE);
+      expect(last.notice).toBe(WILDCARD_URLKEY_FILTERED_NOTICE);
       expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
     });
 
@@ -1055,7 +1065,7 @@ describe('WaybackService exact collapsed continuation', () => {
       expect(first).toEqual({
         records: [expect.objectContaining({ timestamp: '20150101000000' })],
         resumeKey: expect.stringMatching(/^ia-history-v1\/[0-9a-f-]{36}$/),
-        notice: WILDCARD_NOTICE,
+        notice: WILDCARD_URLKEY_FILTERED_NOTICE,
       });
       expect(await ctx.state.get(first.resumeKey!)).toEqual({
         ...QUERY,
@@ -1068,7 +1078,7 @@ describe('WaybackService exact collapsed continuation', () => {
       );
       expect(second.resumeKey).toMatch(/^ia-history-v1\//);
       expect(second.resumeKey).not.toBe(first.resumeKey);
-      expect(second.notice).toBe(WILDCARD_NOTICE);
+      expect(second.notice).toBe(WILDCARD_URLKEY_FILTERED_NOTICE);
       expect(await ctx.state.get(second.resumeKey!)).toEqual({
         ...QUERY,
         cdxResumeKey: 'RAW_2',
@@ -1077,7 +1087,7 @@ describe('WaybackService exact collapsed continuation', () => {
       const last = await svc.fetchHistory({ ...QUERY, resumeKey: second.resumeKey }, ctx);
       expect(last).toEqual({
         records: [expect.objectContaining({ timestamp: '20150301000000' })],
-        notice: WILDCARD_NOTICE,
+        notice: WILDCARD_URLKEY_FILTERED_NOTICE,
       });
 
       expect([0, 1, 2].map((n) => requestedUrl(n).searchParams.getAll('filter'))).toEqual([
@@ -1156,7 +1166,7 @@ describe('WaybackService exact collapsed continuation', () => {
       expect(result).toEqual({
         records: [expect.objectContaining({ timestamp: '20150101000000' })],
         resumeKey: 'RAW_1',
-        notice: `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and collapse "urlkey", from "2015", to "2016", status_filter "200", mimetype_filter "application/pdf". ${WILDCARD_NOTICE}`,
+        notice: `History cursor storage is unavailable, so resume_key is CDX's own key, which holds no query: pass it with the same url and collapse "urlkey", from "2015", to "2016", status_filter "200", mimetype_filter "application/pdf". ${WILDCARD_URLKEY_FILTERED_NOTICE}`,
       });
       expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
       expect(requestedUrl(0).searchParams.get('limit')).toBe('2');
@@ -1692,6 +1702,48 @@ describe('WaybackService.findClosest resolution', () => {
 
     await expect(findClosest('nasa.gov', '20200101')).resolves.toMatchObject({
       timestamp: '20200101215134',
+      status: '200',
+    });
+  });
+
+  it('counts a revisit as 200 in the CDX closest window only when its digest matches a 200 and no non-200 row (#136)', async () => {
+    const p1 = 'https://www.irs.gov/pub/irs-pdf/p1.pdf';
+    const dPdf = 'IT65GEMZULF5YK2C5KS5Q2WE2QRLO7UM';
+    const dEmpty = '3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ';
+    fetchWithTimeout
+      .mockResolvedValueOnce(availability({ archived_snapshots: {} }))
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'digest'],
+          ['20261218023517', p1, '-', dPdf],
+          ['20261212011551', p1, '200', dPdf],
+          ['20261019060338', 'http://www.irs.gov/pub/irs-pdf/p1.pdf', '301', dEmpty],
+        ]),
+      );
+
+    await expect(findClosest(p1, '20261219')).resolves.toMatchObject({
+      timestamp: '20261218023517',
+      status: '200',
+      snapshotUrl: `https://web.archive.org/web/20261218023517/${p1}`,
+    });
+    expect(requestedUrl(1).searchParams.get('fl')).toBe('timestamp,original,statuscode,digest');
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+
+    // Ambiguous digest (both 200 and 301 in the 10-row window): skip the revisit, pick the 200.
+    fetchWithTimeout
+      .mockResolvedValueOnce(availability({ archived_snapshots: {} }))
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'digest'],
+          ['20261218023517', p1, '-', dEmpty],
+          ['20261212011551', p1, '200', dEmpty],
+          ['20261019060338', p1, '301', dEmpty],
+          ['20261015102312', p1, '200', dPdf],
+        ]),
+      );
+
+    await expect(findClosest(p1, '20261219')).resolves.toMatchObject({
+      timestamp: '20261212011551',
       status: '200',
     });
   });
@@ -3177,5 +3229,453 @@ describe('WaybackService service-thrown reasons carry the caller’s recovery hi
         });
       }
     });
+  });
+});
+
+describe('queryCdx percent-encodes * as %2A in outbound CDX query strings (#137)', () => {
+  it.each([
+    ['directory prefix /*', 'https://www.epa.gov/climate-change/*', 'urlkey'],
+    ['broad prefix *', 'https://www.nps.gov/yose/learn*', 'urlkey'],
+    ['domain wildcard *.', '*.example.com', 'urlkey'],
+    ['literal mid-URL *', 'https://example.com/a*b', 'timestamp:8'],
+  ] as const)(
+    'encodes every * as %2A in raw URL and filter regexes for %s while decoding unchanged',
+    async (_label, targetUrl, collapse) => {
+      fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20200101000000')]));
+
+      await buildService().fetchHistory(
+        {
+          url: targetUrl,
+          collapse,
+          statusFilter: '200',
+          mimetypeFilter: 'text/html',
+          limit: 5,
+        },
+        createMockContext({ errors: iaFindSnapshots.errors }),
+      );
+
+      const rawUrl = fetchWithTimeout.mock.calls[0]?.[0] as string;
+      const queryPart = rawUrl.slice(rawUrl.indexOf('?') + 1);
+      expect(queryPart).not.toContain('*');
+      expect(queryPart).toContain('%2A');
+      const parsed = new URL(rawUrl);
+      expect(parsed.searchParams.get('url')).toBe(targetUrl);
+    },
+  );
+});
+
+describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
+  const P1 = 'https://www.irs.gov/pub/irs-pdf/p1.pdf';
+  const D_PDF = 'IT65GEMZULF5YK2C5KS5Q2WE2QRLO7UM';
+
+  it('returns the latest revisit capture with resolved statuscode "200" in 1 CDX request for the p1.pdf repro', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      cdxResponse([
+        CDX_HEADER,
+        ['20261218023517', '-', 'warc/revisit', P1, D_PDF, '953'],
+        ['20261212011551', '200', 'application/pdf', P1, D_PDF, '276543'],
+        ['20261201043028', '-', 'warc/revisit', P1, D_PDF, '957'],
+        ['20261111164228', '200', 'application/pdf', P1, D_PDF, '276542'],
+        [],
+        [RESUME_KEY],
+      ]),
+    );
+
+    const result = await buildService().fetchHistory(
+      { url: P1, order: 'newest', to: '20261219', statusFilter: '200', limit: 1 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+    expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:(200|-)']);
+    expect(result.records).toEqual([
+      {
+        timestamp: '20261218023517',
+        statuscode: '200',
+        mimetype: 'warc/revisit',
+        original: P1,
+        digest: D_PDF,
+        length: '953',
+      },
+    ]);
+    expect(result.resumeKey).toMatch(/^ia-history-v1\//);
+    expect(result.notice).toBeUndefined();
+  });
+
+  it('resolves unknown digests via at most one follow-up query, drops multi-status/non-matching revisits, and counts unresolved ones in notice', async () => {
+    const D_EMPTY = '3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ';
+    const D_301 = 'REDIRECTDIGEST000000000000000001';
+    const D_MISSING = 'MISSINGDIGEST0000000000000000002';
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, D_PDF, '953'],
+          ['20261217000000', '-', 'warc/revisit', P1, D_301, '512'],
+          ['20261216000000', '-', 'warc/revisit', P1, D_EMPTY, '512'],
+          ['20261215000000', '-', 'warc/revisit', P1, D_MISSING, '512'],
+        ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20261212011551', P1, '200', 'application/pdf', D_PDF],
+          ['20261110000000', P1, '301', 'text/html', D_301],
+          ['20261019060338', P1, '302', 'unk', D_EMPTY],
+          ['20261018060338', P1, '301', 'text/plain', D_EMPTY],
+        ]),
+      );
+
+    const result = await buildService().fetchHistory(
+      {
+        url: P1,
+        order: 'newest',
+        from: '20261215',
+        to: '20261219',
+        statusFilter: '200',
+        mimetypeFilter: 'application/pdf',
+        limit: 5,
+      },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    const followUpParams = requestedUrl(1).searchParams;
+    expect(followUpParams.get('fl')).toBe('timestamp,original,statuscode,mimetype,digest');
+    expect(followUpParams.has('from')).toBe(false);
+    expect(followUpParams.has('to')).toBe(false);
+    expect(followUpParams.has('collapse')).toBe(false);
+    expect(followUpParams.getAll('filter')).toEqual([
+      `digest:(${D_PDF}|${D_301}|${D_EMPTY}|${D_MISSING})`,
+      '!statuscode:-',
+    ]);
+    expect(result.records).toEqual([
+      {
+        timestamp: '20261218023517',
+        statuscode: '200',
+        mimetype: 'warc/revisit',
+        original: P1,
+        digest: D_PDF,
+        length: '953',
+      },
+    ]);
+    // D_301 is a clean non-match; D_EMPTY (multi-status) and D_MISSING count as 2 unresolved.
+    expect(result.notice).toBe(
+      '2 revisit captures could not be resolved against the filter (missing or ambiguous original capture metadata) and were omitted.',
+    );
+  });
+
+  it('preserves mimetype_filter "warc/revisit" without resolving its type away, both alone and with status_filter', async () => {
+    // Alone: no revisit resolution, no over-fetch, verbatim warc/revisit filter.
+    fetchWithTimeout.mockResolvedValueOnce(
+      cdxResponse([CDX_HEADER, ['20261218023517', '-', 'warc/revisit', P1, D_PDF, '953']]),
+    );
+    const alone = await buildService().fetchHistory(
+      { url: P1, mimetypeFilter: 'warc/revisit', limit: 2 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
+    expect(requestedUrl(0).searchParams.getAll('filter')).toEqual([
+      'mimetype:(?i)warc/revisit(?:$|;)',
+    ]);
+    expect(requestedUrl(0).searchParams.get('limit')).toBe('3');
+    expect(alone.records[0]).toMatchObject({ statuscode: '-', mimetype: 'warc/revisit' });
+
+    // With status_filter "200": resolves status via follow-up while keeping mimetype "warc/revisit".
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, ['20261218023517', '-', 'warc/revisit', P1, D_PDF, '953']]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20261212011551', P1, '200', 'application/pdf', D_PDF],
+        ]),
+      );
+    const withStatus = await buildService().fetchHistory(
+      { url: P1, statusFilter: '200', mimetypeFilter: 'warc/revisit', limit: 2 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(3);
+    expect(requestedUrl(1).searchParams.getAll('filter')).toEqual([
+      'statuscode:(200|-)',
+      'mimetype:(?i)warc/revisit(?:$|;)',
+    ]);
+    expect(withStatus.records).toEqual([
+      expect.objectContaining({
+        timestamp: '20261218023517',
+        statuscode: '200',
+        mimetype: 'warc/revisit',
+      }),
+    ]);
+  });
+
+  it('caps follow-up digests at 30 and counts overflow digests as unresolved in notice', async () => {
+    const revisitRows = Array.from({ length: 32 }, (_, i) => [
+      `202601010000${String(i + 10).padStart(2, '0')}`,
+      '-',
+      'warc/revisit',
+      P1,
+      `DIGEST_${String(i).padStart(2, '0')}`,
+      '500',
+    ]);
+    fetchWithTimeout
+      .mockResolvedValueOnce(cdxResponse([CDX_HEADER, ...revisitRows]))
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20250101000000', P1, '200', 'application/pdf', 'DIGEST_00'],
+        ]),
+      );
+
+    const result = await buildService().fetchHistory(
+      { url: P1, statusFilter: '200', limit: 50 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    const digestFilter = requestedUrl(1)
+      .searchParams.getAll('filter')
+      .find((f) => f.startsWith('digest:'))!;
+    expect(digestFilter.split('|')).toHaveLength(30);
+    expect(digestFilter).not.toContain('DIGEST_30');
+    expect(digestFilter).not.toContain('DIGEST_31');
+    expect(result.records).toHaveLength(1);
+    expect(result.notice).toContain('31 revisit captures could not be resolved');
+    expect(result.notice).toContain('per-page digest lookup cap was reached');
+  });
+
+  it('degrades transient follow-up failures to unresolved with notice while rethrowing caller cancellation', async () => {
+    // Transient 429 on follow-up: keep already-verified non-revisit row and disclose omitted revisit.
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, 'D_UNKNOWN', '953'],
+          ['20261212011551', '200', 'application/pdf', P1, D_PDF, '276543'],
+        ]),
+      )
+      .mockRejectedValueOnce(await upstreamError(429));
+
+    const degraded = await buildService().fetchHistory(
+      { url: P1, statusFilter: '200', limit: 5 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+    expect(degraded.records.map((r) => r.timestamp)).toEqual(['20261212011551']);
+    expect(degraded.notice).toBe(
+      '1 revisit capture could not be resolved against the filter (the digest lookup failed) and was omitted.',
+    );
+
+    // Caller cancellation during follow-up: must propagate, never degrade.
+    const controller = new AbortController();
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, ['20261218023517', '-', 'warc/revisit', P1, 'D_UNKNOWN', '953']]),
+      )
+      .mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(requestCancelled('aborted'));
+      });
+
+    await expect(
+      buildService().fetchHistory(
+        { url: P1, statusFilter: '200', limit: 5 },
+        createMockContext({ errors: iaFindSnapshots.errors, signal: controller.signal }),
+      ),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+  });
+
+  it('preserves continuation when all rows drop on a page with a CDX resumeKey and continues cleanly on resume_key alone', async () => {
+    const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+    const svc = buildService();
+    fetchWithTimeout
+      // Page 1: only a 301-revisit row + CDX resumeKey
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, 'D_301', '500'],
+          [],
+          ['CDX_KEY_NEXT'],
+        ]),
+      )
+      // Follow-up for D_301 -> 301 (clean mismatch, dropped)
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20261001000000', P1, '301', 'text/html', 'D_301'],
+        ]),
+      )
+      // Page 2 via stored server cursor: resumes from CDX_KEY_NEXT with bound status_filter
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261212011551', '200', 'application/pdf', P1, D_PDF, '276543'],
+        ]),
+      );
+
+    const first = await svc.fetchHistory({ url: P1, statusFilter: '200', limit: 1 }, ctx);
+    expect(first.records).toEqual([]);
+    expect(first.resumeKey).toMatch(/^ia-history-v1\//);
+    expect(first.notice).toContain('can omit captures');
+
+    const second = await svc.fetchHistory({ url: P1, limit: 1, resumeKey: first.resumeKey }, ctx);
+    expect(second.records.map((r) => r.timestamp)).toEqual(['20261212011551']);
+    expect(second.resumeKey).toBeUndefined();
+    expect(requestedUrl(2).searchParams.get('resumeKey')).toBe('CDX_KEY_NEXT');
+    expect(requestedUrl(2).searchParams.getAll('filter')).toEqual(['statuscode:(200|-)']);
+  });
+
+  it('counts raw pre-lookahead rows at lookahead.timestamp for digestResume and recovers storage fallback at raw lookaheadRawIndex', async () => {
+    const SECOND = '20261218023517';
+    const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+    const svc = buildService();
+    // At SECOND: kept A (200), dropped revisit BAD (301), lookahead B (200).
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          [SECOND, '200', 'application/pdf', P1, 'D_A', '100'],
+          [SECOND, '-', 'warc/revisit', P1, 'D_BAD', '50'],
+          [SECOND, '200', 'application/pdf', P1, 'D_B', '100'],
+        ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20260101000000', P1, '301', 'text/html', 'D_BAD'],
+        ]),
+      );
+
+    const page1 = await svc.fetchHistory(
+      { url: P1, collapse: 'digest', statusFilter: '200', limit: 1 },
+      ctx,
+    );
+    expect(page1.records.map((r) => r.digest)).toEqual(['D_A']);
+    // 2 raw rows at SECOND preceded lookahead D_B (D_A + dropped D_BAD).
+    expect(await ctx.state.get(page1.resumeKey!)).toMatchObject({
+      nextTimestamp: SECOND,
+      digestResume: { digest: 'D_B', returned: 2 },
+    });
+
+    // Storage outage fallback on the same shape must re-query at raw lookaheadRawIndex (2, not 1).
+    const outageCtx = createMockContext({ errors: iaFindSnapshots.errors });
+    vi.spyOn(outageCtx.state, 'set').mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ServiceUnavailable, 'store down'),
+    );
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          [SECOND, '200', 'application/pdf', P1, 'D_A', '100'],
+          [SECOND, '-', 'warc/revisit', P1, 'D_BAD', '50'],
+          [SECOND, '200', 'application/pdf', P1, 'D_B', '100'],
+        ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20260101000000', P1, '301', 'text/html', 'D_BAD'],
+        ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          [SECOND, '200', 'application/pdf', P1, 'D_A', '100'],
+          [SECOND, '-', 'warc/revisit', P1, 'D_BAD', '50'],
+          [],
+          ['RECOVERED_KEY'],
+        ]),
+      );
+
+    const fallback = await svc.fetchHistory(
+      { url: P1, collapse: 'digest', statusFilter: '200', limit: 1 },
+      outageCtx,
+    );
+    expect(fallback.records.map((r) => r.digest)).toEqual(['D_A']);
+    expect(fallback.resumeKey).toBe('RECOVERED_KEY');
+    expect(requestedUrl(4).searchParams.get('limit')).toBe('2');
+  });
+
+  it('notes original-capture-only coverage on exact-URL collapse "urlkey" when filtered, keeping original filters', async () => {
+    fetchWithTimeout.mockResolvedValueOnce(
+      cdxResponse([
+        [...CDX_HEADER, 'endtimestamp', 'groupcount', 'uniqcount'],
+        [
+          '20160101000000',
+          '200',
+          'application/pdf',
+          P1,
+          D_PDF,
+          '276543',
+          '20261212011551',
+          '346',
+          '10',
+        ],
+      ]),
+    );
+
+    const result = await buildService().fetchHistory(
+      { url: P1, collapse: 'urlkey', statusFilter: '200', limit: 5 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+
+    expect(requestedUrl(0).searchParams.getAll('filter')).toEqual(['statuscode:200']);
+    expect(requestedUrl(0).searchParams.get('limit')).toBe('6');
+    expect(result.notice).toContain('Filtered urlkey listings match original captures only');
+  });
+
+  it('routes empty-body digest 3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ through unfiltered follow-up even when a 200 row is on-page', async () => {
+    const EMPTY_DIGEST = '3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ';
+    // Case 1: filtered page has an empty-body 200 + revisit, while off-page history also has an empty-body 301.
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, EMPTY_DIGEST, '500'],
+          ['20261212011551', '200', 'text/html', P1, EMPTY_DIGEST, '400'],
+        ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20261212011551', P1, '200', 'text/html', EMPTY_DIGEST],
+          ['20261101000000', P1, '301', 'unk', EMPTY_DIGEST],
+        ]),
+      );
+
+    const ambiguous = await buildService().fetchHistory(
+      { url: P1, order: 'newest', statusFilter: '200', limit: 5 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    expect(ambiguous.records.map((r) => r.timestamp)).toEqual(['20261212011551']);
+    expect(ambiguous.notice).toContain('1 revisit');
+
+    // Case 2: unfiltered follow-up confirms all empty-body captures are 200 → revisit is admitted cleanly.
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, EMPTY_DIGEST, '500'],
+          ['20261212011551', '200', 'text/html', P1, EMPTY_DIGEST, '400'],
+        ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20261212011551', P1, '200', 'text/html', EMPTY_DIGEST],
+        ]),
+      );
+
+    const unique200 = await buildService().fetchHistory(
+      { url: P1, order: 'newest', statusFilter: '200', limit: 5 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(4);
+    expect(unique200.records.map((r) => [r.timestamp, r.statuscode])).toEqual([
+      ['20261218023517', '200'],
+      ['20261212011551', '200'],
+    ]);
+    expect(unique200.notice).toBeUndefined();
   });
 });
