@@ -46,6 +46,7 @@ import {
   cdxMimetypeFilter,
   cdxStatusFilter,
   collectUnknownDigests,
+  digestFilter,
   indexNonRevisitDigests,
   joinNotices,
   MAX_FOLLOWUP_DIGESTS,
@@ -56,7 +57,7 @@ import {
   revisitFilterConfig,
   unresolvedRevisitsNotice,
 } from './cdx-revisits.js';
-import { extractPdfSnapshot, readPdfBytes } from './pdf-snapshot.js';
+import { extractPdfSnapshot, pdfDownloadExpired, readPdfBytes } from './pdf-snapshot.js';
 import { type ReplayOptions, readReplay } from './read-replay.js';
 import type { ReplayResult } from './replay-page.js';
 import type {
@@ -174,6 +175,10 @@ const replayDuration = createHistogram(
 /** Cursor keys use the tenant-scoped store; expiry is in seconds. */
 const HISTORY_CURSOR_PREFIX = 'ia-history-v1/';
 const HISTORY_CURSOR_TTL = 3_600;
+/** Each repeat may expose another non-matching revisit in the same time group. */
+const MAX_COLLAPSE_RETRIES = 2;
+const INCOMPLETE_COLLAPSE =
+  'The time grouping may hide matching captures behind non-matching revisits. Narrow the date range or try collapse "timestamp:14".';
 /** The continuation notice for an exact URL paged by a CDX key the server did not issue. */
 const LEGACY_HISTORY_NOTICE =
   'CDX raw continuation can omit captures at page boundaries. Restarting without resume_key pages an exact URL through server resume keys, which omit none on a stable index.';
@@ -309,10 +314,21 @@ async function storeHistoryCursor(
     await ctx.state.set(key, cursor, { ttl: HISTORY_CURSOR_TTL });
     return key;
   } catch (error) {
-    ctx.signal.throwIfAborted();
     if (!(error instanceof McpError) || !STORAGE_OUTAGES.includes(error.code)) throw error;
+    ctx.signal.throwIfAborted();
     return;
   }
+}
+
+/** An optional CDX read may fail without invalidating the last verified page. */
+function checkHistoryFallback(error: unknown, signal: AbortSignal): asserts error is McpError {
+  if (
+    !(error instanceof McpError) ||
+    error.code === JsonRpcErrorCode.RequestCancelled ||
+    (error.data?.reason !== 'cdx_unavailable' && error.data?.reason !== 'no_snapshot_available')
+  )
+    throw error;
+  signal.throwIfAborted();
 }
 
 /**
@@ -791,18 +807,17 @@ export class WaybackService {
     const revisitConfig = revisitFilterConfig(query, exact);
     const originalOnlyNotice = originalOnlyFilterNotice(query, exact);
     if ((token && !serverCursor) || !ctx.state) {
-      const page = await this.historyPage(query, ctx, deadline);
-      const { records, notice: revisitNotice } = revisitConfig
-        ? await this.resolveRevisits(
-            query.url,
-            page.records,
-            page.records,
-            revisitConfig,
-            Number.POSITIVE_INFINITY,
-            ctx,
-            deadline,
-          )
-        : { records: page.records, notice: undefined };
+      const {
+        page,
+        records,
+        notice: revisitNotice,
+      } = await this.readHistorySlice(
+        query,
+        revisitConfig,
+        Number.POSITIVE_INFINITY,
+        ctx,
+        deadline,
+      );
       const baseNotice = exact ? LEGACY_HISTORY_NOTICE : WILDCARD_HISTORY_NOTICE;
       if (!ctx.state && page.resumeKey) {
         return {
@@ -820,37 +835,28 @@ export class WaybackService {
         revisitNotice,
         originalOnlyNotice,
       );
-      return { ...page, records, ...(notice && { notice }) };
+      return {
+        ...page,
+        records,
+        ...(notice && { notice }),
+        ...(revisitNotice && !records.length && { unconfirmed: true }),
+      };
     }
     if (!exact) return this.wildcardHistory(query, ctx, deadline, undefined, originalOnlyNotice);
     const limit = query.limit ?? 100;
     // At most the rows earlier pages returned at the resumed second, and one collapsed capture.
     const droppable = digestResume ? digestResume.returned + 1 : 0;
     const cushion = revisitConfig ? REVISIT_FETCH_CUSHION : 0;
-    const page = await this.historyPage(
+    const resolved = await this.readHistorySlice(
       { ...query, limit: limit + 1 + droppable + cushion },
+      revisitConfig,
+      limit + 1,
       ctx,
       deadline,
+      digestResume,
     );
-    const rawRecords = digestResume ? resumedDigestRows(page.records, digestResume) : page.records;
+    const { page, rawRecords, records, notice: revisitNotice } = resolved;
     const dropped = page.records.length - rawRecords.length;
-    const resolved = revisitConfig
-      ? await this.resolveRevisits(
-          query.url,
-          page.records,
-          rawRecords,
-          revisitConfig,
-          limit + 1,
-          ctx,
-          deadline,
-        )
-      : {
-          records: rawRecords,
-          rawIndices: undefined,
-          notice: undefined,
-        };
-    const records = resolved.records;
-    const revisitNotice = resolved.notice;
     const lookahead = records[limit];
     const bound = historyQuery(original);
     if (!lookahead) {
@@ -877,6 +883,7 @@ export class WaybackService {
       return {
         ...page,
         records,
+        ...(revisitNotice && !records.length && { unconfirmed: true }),
         ...(notice && { notice }),
       };
     }
@@ -919,6 +926,7 @@ export class WaybackService {
       ctx,
       deadline,
       joinNotices(revisitNotice, originalOnlyNotice),
+      resolved.exclusions,
     );
   }
 
@@ -1001,11 +1009,17 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
     extraNotice?: string,
+    exclusions?: readonly string[],
   ): Promise<CdxHistoryResult> {
     const wildcard = cdxMatchType(query.url) !== 'exact';
     let failure = 'CDX did not return a matching key.';
     try {
-      const raw = await this.historyPage({ ...query, limit: expected.length }, ctx, deadline);
+      const raw = await this.historyPage(
+        { ...query, limit: expected.length },
+        ctx,
+        deadline,
+        exclusions,
+      );
       if (raw.resumeKey && isDeepStrictEqual(raw.records, expected)) {
         return {
           records,
@@ -1020,12 +1034,7 @@ export class WaybackService {
         };
       }
     } catch (error) {
-      ctx.signal.throwIfAborted();
-      if (
-        !(error instanceof McpError) ||
-        (error.data?.reason !== 'cdx_unavailable' && error.data?.reason !== 'no_snapshot_available')
-      )
-        throw error;
+      checkHistoryFallback(error, ctx.signal);
       failure = deadline.isExpiry(error.cause)
         ? `The key request ran out of time at the ${deadline.budgetSeconds} s call deadline.`
         : 'The CDX key request failed.';
@@ -1038,6 +1047,65 @@ export class WaybackService {
         extraNotice,
       ),
     };
+  }
+
+  /**
+   * CDX applies collapse after its own filters, before we can tell whether a revisit
+   * qualified. Re-run the same listing without proven mismatches so the next capture
+   * in each affected time group can compete. Keep indices and continuation from the
+   * same listing. Digest grouping has no alternate digest within a group.
+   */
+  private async readHistorySlice(
+    params: FetchHistoryParams,
+    config: RevisitFilterConfig | undefined,
+    targetCount: number,
+    ctx: Context,
+    deadline: CallDeadline,
+    resume?: DigestResume & { timestamp: string },
+  ) {
+    const read = async (exclusions: string[]) => {
+      const page = await this.historyPage(params, ctx, deadline, exclusions);
+      const rawRecords = resume ? resumedDigestRows(page.records, resume) : page.records;
+      const matches = config
+        ? await this.resolveRevisits(
+            params.url,
+            page.records,
+            rawRecords,
+            config,
+            targetCount,
+            ctx,
+            deadline,
+          )
+        : { records: rawRecords, rawIndices: undefined, notice: undefined, mismatches: undefined };
+      return { page, rawRecords, exclusions, ...matches };
+    };
+    let current = await read([]);
+    if (params.collapse === 'digest') return current;
+    const excluded = new Set<string>();
+    for (let round = 0; current.mismatches?.size; round++) {
+      for (const digest of current.mismatches) excluded.add(digest);
+      if (
+        round === MAX_COLLAPSE_RETRIES ||
+        excluded.size > MAX_FOLLOWUP_DIGESTS ||
+        excluded.size === current.exclusions.length ||
+        deadline.remainingMs() <= 1
+      )
+        break;
+      try {
+        const next = await read([...excluded]);
+        // The index can change between requests. A short re-read must retain known matches.
+        if (next.records.length < targetCount) {
+          const times = new Set(next.records.map((row) => row.timestamp));
+          if (current.records.some((row) => !times.has(row.timestamp))) break;
+        }
+        current = next;
+      } catch (error) {
+        checkHistoryFallback(error, ctx.signal);
+        break;
+      }
+    }
+    if (current.mismatches?.size) current.notice = joinNotices(current.notice, INCOMPLETE_COLLAPSE);
+    return current;
   }
 
   /**
@@ -1054,7 +1122,7 @@ export class WaybackService {
     targetCount: number,
     ctx: Context,
     deadline: CallDeadline,
-  ): Promise<{ records: CdxRecord[]; rawIndices: number[]; notice: string | undefined }> {
+  ) {
     const digestMap = indexNonRevisitDigests(allPageRows, undefined, { skipEmptyBody: true });
     const unknown = collectUnknownDigests(sliceRows, digestMap, config, targetCount);
     const toQuery = unknown.slice(0, MAX_FOLLOWUP_DIGESTS);
@@ -1087,7 +1155,7 @@ export class WaybackService {
         });
       }
     }
-    const { kept, unresolvedCount, hitDigestCap } = applyRevisitResolution(
+    const { kept, mismatches, unresolvedCount, hitDigestCap } = applyRevisitResolution(
       sliceRows,
       digestMap,
       config,
@@ -1095,6 +1163,7 @@ export class WaybackService {
       overflow,
     );
     return {
+      mismatches,
       records: kept.map((entry) => entry.record),
       rawIndices: kept.map((entry) => entry.rawIndex),
       notice: unresolvedRevisitsNotice(unresolvedCount, { hitDigestCap, lookupFailed }),
@@ -1106,6 +1175,7 @@ export class WaybackService {
     params: FetchHistoryParams,
     ctx: Context,
     deadline: CallDeadline,
+    exclusions: readonly string[] = [],
   ): Promise<CdxHistoryResult> {
     const exact = cdxMatchType(params.url) === 'exact';
     const revisitConfig = revisitFilterConfig(params, exact);
@@ -1136,6 +1206,7 @@ export class WaybackService {
         ),
       );
     }
+    if (exclusions.length) qp.append('filter', `!${digestFilter(exclusions)}`);
     const pathFilter = cdxPathFilter(params.url);
     if (pathFilter) qp.append('filter', pathFilter);
     if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
@@ -1204,7 +1275,10 @@ export class WaybackService {
   ): Promise<SnapshotContent> {
     const { asArchived = false, links = false } = options;
     const start = asArchived ? rawReplayUrl(snapshotUrl) : snapshotUrl;
-    const served = await this.retry(REPLAY, ctx, deadline, async (limits) => {
+    // The retry clock can expire before readPdfBytes rejects. Retain only the current attempt's headers.
+    let download: { replayUrl: string; headers: Headers } | undefined;
+    const served = await this.attempts(ctx, deadline, async (limits) => {
+      download = undefined;
       const replay = await this.followReplay(start, ctx, deadline, limits, asArchived);
       if (!('response' in replay)) {
         const { replayUrl, status, target } = replay;
@@ -1249,6 +1323,7 @@ export class WaybackService {
         };
       }
       if (kind === 'pdf') {
+        download = { replayUrl, headers: response.headers };
         const pdfBytes = await readPdfBytes(
           response,
           { mediaType: mediaType as string, replayUrl, redirects },
@@ -1269,6 +1344,11 @@ export class WaybackService {
         });
       }
       return capture;
+    }).catch((err: unknown) => {
+      if (download && deadline.isExpiry(err)) {
+        throw pdfDownloadExpired(download.replayUrl, download.headers, deadline, err);
+      }
+      throw transportError(err, REPLAY.name, deadline, declaredReason(REPLAY, ctx));
     });
     const read =
       'body' in served
@@ -1402,7 +1482,7 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
     first: RequestLimits,
-    asArchived = false,
+    asArchived?: boolean,
   ): Promise<ServedReplay | ArchivedRedirectReplay> {
     const requested = new Set<string>();
     const redirects: ArchivedRedirect[] = [];
@@ -1414,6 +1494,8 @@ export class WaybackService {
       try {
         const response = await this.fetchUpstream(current, REPLAY, ctx, {
           ...limits,
+          // readRawText omits asArchived. Its second request is always a text read.
+          ...(asArchived !== undefined && { pdfTimeoutMs: deadline.remainingMs() }),
           ...(asArchived && { acceptArchivedError: true }),
         });
         return { response, replayUrl: waybackUrl(current) ?? current, redirects };
@@ -1575,7 +1657,8 @@ export class WaybackService {
   ): McpError {
     const answers = [failure, fallbackErr].filter((err) => err !== undefined);
     const limited = answers.find((err) => err.data?.status === 429);
-    const { retryAfter } = (limited ?? answers.find((err) => err.data?.retryAfter))?.data ?? {};
+    const { retryAfter } =
+      (limited ?? answers.find((err) => err.data?.retryAfter !== undefined))?.data ?? {};
     const refused = answers.length > 0 && answers.every((err) => err.data?.retryable === false);
     const nearby = nearbyCaptures(timestamp);
     const hint = limited
@@ -1720,7 +1803,7 @@ export class WaybackService {
   }
 
   /**
-   * `fetchWithTimeout` (or `fetchReplay` for closest-mode probes and `asArchived` replays) with
+   * `fetchWithTimeout` for lookups or `fetchReplay` for replays, with
    * an upstream 5xx, 408, 425, or 429 rethrown as `api`'s declared
    * reason. It runs inside the caller's retry closure. A 5xx, 408, or 425 keeps the fields
    * the retry loop reads (`retryAfter`, `retryable`) and is retried like a 5xx, so the error
@@ -1745,35 +1828,31 @@ export class WaybackService {
       signal,
       target = url,
       method,
+      pdfTimeoutMs,
       acceptArchivedError = false,
       discardBody = false,
     }: RequestLimits & {
       acceptArchivedError?: boolean;
       discardBody?: boolean;
       method?: 'GET' | 'HEAD';
+      pdfTimeoutMs?: number;
       target?: string;
     },
   ): Promise<Response> {
-    const direct = api === REPLAY && (method !== undefined || acceptArchivedError || discardBody);
     try {
-      return direct
+      return api === REPLAY
         ? await this.fetchReplay(url, ctx, {
             timeoutMs,
             signal,
             method: method ?? 'GET',
+            pdfTimeoutMs,
             acceptArchivedError,
             discardBody,
           })
         : await fetchWithTimeout(url, timeoutMs, ctx, {
             headers: this.headers,
             signal,
-            ...(api === REPLAY
-              ? {
-                  redirect: 'manual' as const,
-                  expectedStatuses: REPLAY_EXPECTED_STATUSES,
-                  errorHeaders: [MEMENTO_DATETIME, 'location'],
-                }
-              : { expectedStatuses: [...NOT_SERVED] }),
+            expectedStatuses: [...NOT_SERVED],
           });
     } catch (err) {
       const status = statusOf(err);
@@ -1803,8 +1882,9 @@ export class WaybackService {
   }
 
   /**
-   * Direct `fetch` for replay calls that `fetchWithTimeout` cannot satisfy — closest-mode
-   * probes (which cancel bodies unread even on non-2xx) and `asArchived` replays (which return
+   * Ordinary replays keep the framework's compressed-body checks. The service timer bounds
+   * headers and non-PDF bodies, while the framework timer bounds the entire exchange.
+   * Direct `fetch` handles closest-mode probes (which discard bodies) and `asArchived` replays (which return
    * 400–599 responses carrying `Memento-Datetime` without throwing). Preserves `User-Agent`,
    * `redirect: 'manual'`, an `AbortController` + `unref?.()` `setTimeout` composed with `signal`
    * via `AbortSignal.any` (avoiding `AbortSignal.timeout()` for Bun stdio compatibility), a
@@ -1819,12 +1899,14 @@ export class WaybackService {
       timeoutMs,
       signal,
       method,
+      pdfTimeoutMs,
       acceptArchivedError,
       discardBody,
     }: RequestLimits & {
       acceptArchivedError: boolean;
       discardBody: boolean;
       method: 'GET' | 'HEAD';
+      pdfTimeoutMs: number | undefined;
     },
   ): Promise<Response> {
     const redacted = redactUrl(url);
@@ -1887,20 +1969,29 @@ export class WaybackService {
     let deadlineFollowsBody = false;
     let responseFailure: McpError | undefined;
     const classify = (error: unknown): McpError => {
+      if (error instanceof McpError && !controller.signal.aborted) return error;
       if (fetchSignal.aborted) {
         return fetchSignal.reason === timeoutReason ? timeoutFailure() : abortedFailure();
       }
       return networkFailure(error);
     };
     const started = performance.now();
+    const direct = acceptArchivedError || discardBody;
     let statusCode: number | undefined;
     try {
-      const response = await fetch(url, {
+      const init = {
         method,
         headers: this.headers,
-        redirect: 'manual',
+        redirect: 'manual' as const,
         signal: fetchSignal,
-      });
+      };
+      const response = direct
+        ? await fetch(url, init)
+        : await fetchWithTimeout(url, pdfTimeoutMs ?? timeoutMs, ctx, {
+            ...init,
+            expectedStatuses: REPLAY_EXPECTED_STATUSES,
+            errorHeaders: [MEMENTO_DATETIME, 'location'],
+          });
       const { status } = response;
       statusCode = status;
       const isArchivedError =
@@ -1926,7 +2017,7 @@ export class WaybackService {
         });
         throw responseFailure;
       }
-      logger.debug(`Successfully fetched ${redacted}. Status: ${status}`, ctx);
+      if (direct) logger.debug(`Successfully fetched ${redacted}. Status: ${status}`, ctx);
       if (discardBody) {
         await response.body?.cancel().catch(() => undefined);
         if (fetchSignal.aborted && fetchSignal.reason !== timeoutReason) {
@@ -1936,6 +2027,13 @@ export class WaybackService {
         return response;
       }
       if (!response.body || NULL_BODY_STATUS.has(status)) return response;
+      // Only a confirmed PDF can outlive the request timer.
+      if (
+        pdfTimeoutMs !== undefined &&
+        bodyKind(mediaTypeOf(response.headers.get('content-type'))) === 'pdf'
+      ) {
+        return response;
+      }
       deadlineFollowsBody = true;
       timeoutId.unref?.();
       return withBodyDeadline(response, response.body, {
@@ -1947,11 +2045,13 @@ export class WaybackService {
       throw classify(error);
     } finally {
       if (!deadlineFollowsBody) clearTimeout(timeoutId);
-      replayDuration.record((performance.now() - started) / 1000, {
-        'http.request.method': method,
-        'server.address': new URL(url).hostname,
-        ...(statusCode && { 'http.response.status_code': statusCode }),
-      });
+      if (direct) {
+        replayDuration.record((performance.now() - started) / 1000, {
+          'http.request.method': method,
+          'server.address': new URL(url).hostname,
+          ...(statusCode && { 'http.response.status_code': statusCode }),
+        });
+      }
     }
   }
 
@@ -2078,29 +2178,34 @@ function withBodyDeadline(
 ): Response {
   const source = body.getReader();
   let cancelled = false;
-  const monitored = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const { done, value } = await source.read();
-        if (cancelled) return;
-        if (done) {
+  // The framework stream already buffers a chunk. Pull only on demand to keep the same
+  // read-ahead bound when the caller discards a body or stops at a page boundary.
+  const monitored = new ReadableStream<Uint8Array>(
+    {
+      async pull(controller) {
+        try {
+          const { done, value } = await source.read();
+          if (cancelled) return;
+          if (done) {
+            deadline.settle();
+            controller.close();
+            return;
+          }
+          controller.enqueue(value);
+        } catch (error) {
+          if (cancelled) return;
           deadline.settle();
-          controller.close();
-          return;
+          controller.error(deadline.classify(error));
         }
-        controller.enqueue(value);
-      } catch (error) {
-        if (cancelled) return;
+      },
+      cancel(reason) {
+        cancelled = true;
         deadline.settle();
-        controller.error(deadline.classify(error));
-      }
+        return source.cancel(reason);
+      },
     },
-    cancel(reason) {
-      cancelled = true;
-      deadline.settle();
-      return source.cancel(reason);
-    },
-  });
+    { highWaterMark: 0 },
+  );
   const wrapped = new Response(monitored, {
     status: response.status,
     statusText: response.statusText,

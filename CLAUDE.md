@@ -2,9 +2,9 @@
 
 **Server:** internet-archive-mcp-server
 **Version:** 0.8.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -118,7 +118,7 @@ const ServerConfigSchema = z.object({
   clampLimits: z.stringbool().default(true).describe('Serve larger page sizes at the per-call cap.'),
   allowOmittedTimestamp: z.stringbool().default(true).describe('Read an omitted ia_get_snapshot timestamp as blank.'),
   userAgent: z.string().optional().describe('Custom User-Agent string for IA API requests.'),
-  requestTimeoutMs: z.coerce.number().int().positive().default(30_000).describe('Timeout for each upstream HTTP request, in milliseconds. A whole tool call or resource read ends within 55 s, or within this timeout when it is longer (ia_search_full_text and ia_find_snapshots history use the full call deadline).'),
+  requestTimeoutMs: z.coerce.number().int().positive().default(30_000).describe('The per-request timeout in milliseconds covers headers and body. CDX history, full-text and broadcast searches, and PDF bodies after the replay headers use the remaining call budget of max(55 s, IA_REQUEST_TIMEOUT_MS).'),
   maxSnapshotChars: z.coerce.number().int().min(1).default(50_000).describe('Default and maximum characters per ia_get_text and ia_get_snapshot page (a larger max_chars is served at it).'),
 });
 
@@ -236,19 +236,21 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 
 ## Structure
 
-**Surface:** 7 tools, 3 services (`WaybackService`, `ArchiveSearchService`, `ArchiveMetadataService`), 1 resource (`ia://item/{identifier}`), and 1 published skill (`skills/internet-archive-guide/SKILL.md`).
+**Surface:** 8 tools, 3 services (`WaybackService`, `ArchiveSearchService`, `ArchiveMetadataService`), 1 resource (`ia://item/{identifier}`), and 1 published skill (`skills/internet-archive-guide/SKILL.md`).
 
 ```text
 src/
   index.ts                              # createApp() entry point (wires lookupIdentifiers into initArchiveMetadataService)
   config/
+    input-handling.ts                   # blankAsUnset: false for both createApp and tool contract tests
+    input-handling.ts                   # Preserve rejected blank scan and year filters
     server-config.ts                    # IA_USER_AGENT, IA_REQUEST_TIMEOUT_MS, IA_MAX_SNAPSHOT_CHARS, IA_CLAMP_LIMITS, IA_ALLOW_OMITTED_TIMESTAMP, pageSizeInput()
   services/
     upstream-errors.ts                  # Shared transport/429 classification + retry predicate
     call-deadline.ts                    # One deadline per tool/resource call: 55 s, or IA_REQUEST_TIMEOUT_MS when longer
     html-text.ts                        # HTML → plain text (markup scan + line builder + decodePageReferences/decodeReferences) and anchors/base/meta refresh
     html-entities.ts                    # NAMED_CHARACTER_REFERENCES and 106-entry LEGACY_NAMED_CHARACTER_REFERENCES
-    normalize-quotes.ts                 # Linear-time normalization of matched typographic double quotes (ia_search_items, ia_search_full_text, ia_search_inside)
+    normalize-quotes.ts                 # Linear-time normalization of matched typographic double quotes (ia_search_items, ia_search_full_text, ia_search_broadcasts, ia_search_inside)
     string-or-list.ts                   # The string-or-list rule for Archive record fields (item metadata, search rows, full-text hit fields)
     phrase-matcher.ts                   # Streaming literal find for ia_get_text and ia_get_snapshot (simple case folding + foldPunctuation 16 quote/dash variants)
     scan-storage.ts                     # Private temporary SQLite storage for large scans
@@ -265,7 +267,9 @@ src/
       html-charset.ts                   # Archived-page charset detection + decoding
       types.ts                          # Wayback domain types
     archive-search/
-      archive-search-service.ts         # ArchiveSearchService — Solr Advanced Search, Full-Text Search, lookupIdentifiers
+      archive-search-service.ts         # ArchiveSearchService — Solr Advanced Search, Full-Text Search, Broadcast Search, lookupIdentifiers
+      broadcasts.ts                     # TV caption and radio transcript search, validated player links
+      search-query.ts                   # Query preparation, escaping and inclusive dates
       full-text.ts                      # ia-pub-fts-api parsing, error extraction, derived DjVuTXT filename, paired {{{/}}} stripping
       ignored-search-term.ts            # Iterative linear-time detector for punctuation- or symbol-only terms dropped upstream
       without-favorites.ts              # Filter personal collection lists in both search indexes
@@ -280,13 +284,14 @@ src/
       read-text-page.ts                 # UTF-16 pages with UTF-8 byte checkpoints, at an offset or at a phrase's first match
       types.ts                          # Metadata, review, and text-content domain types
   mcp-server/
-    tools/labelled-field.ts             # Labelled string-or-list fields (optional per-value renderer) and item heading (ia_get_item, ia_search_items, ia_search_full_text)
+    tools/labelled-field.ts             # Labelled string-or-list fields (optional per-value renderer) and item heading (ia_get_item, ia_search_items, ia_search_full_text, ia_search_broadcasts)
     tools/page-size.ts                  # Page size clamping and notices
     tools/search-filters.ts             # Shared MEDIATYPES, MEDIATYPE_BY_SPELLING, and collectionIdentifier (ia_search_items, ia_search_full_text)
     tools/definitions/
       ia-find-snapshots.tool.ts         # ia_find_snapshots
       ia-get-snapshot.tool.ts           # ia_get_snapshot
       ia-search-items.tool.ts           # ia_search_items
+      ia-search-broadcasts.tool.ts      # ia_search_broadcasts
       ia-search-full-text.tool.ts       # ia_search_full_text
       ia-get-item.tool.ts               # ia_get_item
       ia-get-text.tool.ts               # ia_get_text
@@ -301,10 +306,10 @@ src/
 
 - **No circular service imports (`lookupIdentifiers`):** `src/index.ts` `setup()` wires `getArchiveSearchService().lookupIdentifiers` into the optional 3rd parameter of `initArchiveMetadataService` (`IdentifierLookupFn`). `ArchiveMetadataService` imports only types from `archive-search/types.ts`.
 - **Direct `fetchReplay` for non-2xx replay responses:** `WaybackService.fetchReplay` uses `fetch` directly (with `AbortController`, `unref?.()` timer composed via `AbortSignal.any`, and `withBodyDeadline` `ReadableStream` wrapper skipping 204/205/304) for closest-mode probes and `as_archived` 400–599 responses carrying `Memento-Datetime`, because `fetchWithTimeout` throws on non-2xx. Keep `readRawText` for `as_archived: false` non-HTML text captures.
-- **Bounded single-flight PDF extraction (`pdf-snapshot.ts`):** `ia_get_snapshot` reads `application/pdf` and `application/x-pdf` captures directly from the served response in one Wayback request (for both `as_archived: false` and `true`) with a 25 MiB cap (`Content-Length` pre-read and streamed bytes), parsing page by page via `unpdf` behind a single-flight abortable mutex outside the retry loop (isolated from HTML/text calls). Over-cap, 0-byte, encrypted, or damaged PDFs fail non-retried as `non_text_capture`; deadline expiry fails as `content_fetch_failed`.
+- **Bounded single-flight PDF extraction (`pdf-snapshot.ts`):** `ia_get_snapshot` reads `application/pdf` and `application/x-pdf` captures directly from the served response in one Wayback request (for both `as_archived: false` and `true`) with a 25 MiB cap (`Content-Length` pre-read and streamed bytes), parsing page by page via `unpdf` behind a single-flight abortable mutex outside the retry loop (isolated from HTML/text calls). Over-cap, 0-byte, encrypted, or damaged PDFs fail non-retried as `non_text_capture`; deadline expiry fails as `content_fetch_failed`. Predefined CJK character maps load locally. After PDF headers arrive, the call deadline governs the body.
 - **Scoped HTML reference decoding:** `decodePageReferences` (106 WHATWG legacy names + numeric references valid without `;`, linear `indexOf('&')` scan) applies only to `PageLines.text`. Attribute values and `descriptionToText` remain strictly `;`-terminated via `decodeReferences`.
-- **`find` punctuation folding vs query quote normalization:** `foldPunctuation` in `phrase-matcher.ts` folds 16 BMP quote/dash variants 1:1 to `'`, `"`, or `-` after the `< 0x80` fast path and before lazy `buildFoldTable()` (leaving guillemets, primes, backtick, fullwidth quotes, accents, `…`, and `--` exact). `normalizeQuotes` in `normalize-quotes.ts` normalizes outermost matched typographic double quotes (including guillemets and fullwidth `＂`) in `ia_search_items`, `ia_search_full_text`, and `ia_search_inside` queries.
-- **Limits and timeouts:** `IA_CLAMP_LIMITS` (via `pageSizeInput`) governs `ia_search_items.rows` (2,500), `ia_search_full_text.limit` (100), `ia_get_item.max_files` (3,000), `ia_find_snapshots.limit` (10,000), and `ia_search_inside.limit` (2,000); `ia_get_item.max_reviews` is uncapped and unaffected. `IA_REQUEST_TIMEOUT_MS` sets the per-request timeout. `ia_search_full_text` uses the whole call budget for one attempt. Each `ia_find_snapshots` history request uses the remaining budget, including on retries and cursor recovery. The budget is `max(55 s, IA_REQUEST_TIMEOUT_MS)`.
+- **`find` punctuation folding vs query quote normalization:** `foldPunctuation` in `phrase-matcher.ts` folds 16 BMP quote/dash variants 1:1 to `'`, `"`, or `-` after the `< 0x80` fast path and before lazy `buildFoldTable()` (leaving guillemets, primes, backtick, fullwidth quotes, accents, `…`, and `--` exact). `normalizeQuotes` in `normalize-quotes.ts` normalizes outermost matched typographic double quotes (including guillemets and fullwidth `＂`) in `ia_search_items`, `ia_search_full_text`, `ia_search_broadcasts`, and `ia_search_inside` queries.
+- **Limits and timeouts:** `IA_CLAMP_LIMITS` (via `pageSizeInput`) governs `ia_search_items.rows` (2,500), `ia_search_full_text.limit` and `ia_search_broadcasts.limit` (100 each), `ia_get_item.max_files` (3,000), `ia_find_snapshots.limit` (10,000), and `ia_search_inside.limit` (2,000); `ia_get_item.max_reviews` is uncapped and unaffected. `IA_REQUEST_TIMEOUT_MS` sets the per-request timeout. `ia_search_broadcasts` uses the remaining call budget once. `ia_search_full_text` shares that budget with one retry for a transient 500, 502, 503 or 504 within five seconds. Each `ia_find_snapshots` history request uses the remaining budget, including on retries and cursor recovery. The budget is `max(55 s, IA_REQUEST_TIMEOUT_MS)`.
 
 ---
 
@@ -392,7 +397,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -467,7 +472,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] This server disables `blankAsUnset` so a blank `leaf` or year bound cannot silently widen a read. Accept blanks explicitly where they mean omitted. Use `runToolContract` from `tests/helpers/run-tool-contract.ts` to exercise the same argument repairs as the server.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

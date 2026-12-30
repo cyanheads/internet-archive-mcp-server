@@ -1,10 +1,9 @@
 /**
  * @fileoverview The deadline one tool or resource call runs under: 55 s, or `IA_REQUEST_TIMEOUT_MS`
  * when that is longer, started by the handler before any request and passed to each service
- * method it calls. Full-text search and CDX history use the full remaining budget.
- * Other requests get the request timeout or what remains,
- * whichever is less, and every retry ladder runs under `withRetry`'s `deadlineMs` set to what
- * remains, so the call settles before the 60 s an MCP SDK client waits by default.
+ * method it calls. Full-text and broadcast searches, CDX history and PDF bodies after
+ * the replay headers can use the entire remaining budget. Other requests get the lesser
+ * of the request timeout and what remains. Retries share the same deadline.
  * @module services/call-deadline
  */
 

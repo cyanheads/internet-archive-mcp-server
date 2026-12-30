@@ -3,8 +3,9 @@
  * @module services/archive-search/types
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import type { Context, z } from '@cyanheads/mcp-ts-core';
 import type { CallDeadline } from '../call-deadline.js';
+import type { fullTextCounts } from './full-text.js';
 
 /** Result of a single unretried case-insensitive `identifier:` lookup. */
 export interface IdentifierLookup {
@@ -122,6 +123,8 @@ export interface FullTextHit {
 
 /** Paginated results from the Internet Archive full-text search index. */
 export interface FullTextSearchResult {
+  /** Query-wide terms aggregations, when requested and present. */
+  counts?: z.infer<typeof fullTextCounts>;
   /** Indexed-file hits returned for this slice. */
   hits: FullTextHit[];
   /** Total matching indexed files reported by the index (may exceed the 10,000-hit paging window). */

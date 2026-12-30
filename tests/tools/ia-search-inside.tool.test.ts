@@ -3,10 +3,11 @@
  * @module tests/tools/ia-search-inside.tool.test
  */
 
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import { iaSearchInside } from '@/mcp-server/tools/definitions/ia-search-inside.tool.js';
 import { bookVolume, insidePage } from '@/services/archive-metadata/book-reader.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const input = iaSearchInside.input.parse({ identifier: 'book', query: 'needle' });
 const ctx = createMockContext({ errors: iaSearchInside.errors });

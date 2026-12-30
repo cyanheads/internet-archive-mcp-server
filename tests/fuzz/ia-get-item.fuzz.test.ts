@@ -4,7 +4,7 @@
  * @module tests/fuzz/ia-get-item.fuzz.test
  */
 
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { expect, it, vi } from 'vitest';
 
 vi.mock('@/services/archive-metadata/archive-metadata-service.js', async (importOriginal) => ({
@@ -14,11 +14,11 @@ vi.mock('@/services/archive-metadata/archive-metadata-service.js', async (import
   getArchiveMetadataService: vi.fn(),
 }));
 
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { fuzzTool } from '@cyanheads/mcp-ts-core/testing/fuzz';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { getArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
 import type { ArchiveItem } from '@/services/archive-metadata/types.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const FORMATS = ['JPEG Thumb', 'DjVuTXT', 'Text PDF', 'VBR MP3', 'Metadata'];
 
@@ -196,7 +196,7 @@ it('keeps ia_get_item safe across generated and adversarial inputs', async () =>
 
 it('returns exactly the requested slice of the filtered manifest on both surfaces', async () => {
   await fc.assert(
-    fc.asyncProperty(
+    fc.property(
       fc.oneof(fc.integer({ min: 1, max: CAP }), fc.integer({ min: CAP + 1, max: 300_000 })),
       fc.integer({ min: 0, max: 220 }),
       formatArb,
@@ -241,7 +241,7 @@ it('keeps each file on its own line whatever its details hold, on both surfaces'
     { requiredKeys: [] },
   );
   await fc.assert(
-    fc.asyncProperty(fc.array(details, { minLength: 1, maxLength: 8 }), async (entries) => {
+    fc.property(fc.array(details, { minLength: 1, maxLength: 8 }), async (entries) => {
       const files = entries.map((d, i) => ({
         name: `track_${i}.mp3`,
         downloadUrl: `https://archive.org/download/audio/track_${i}.mp3`,
@@ -277,12 +277,12 @@ it('keeps each file on its own line whatever its details hold, on both surfaces'
           original,
         })),
       );
-      // Each detail reads back from content[] in render order; CommonMark reads CR and CRLF as LF.
+      // Numeric references preserve carriage returns through CommonMark's line normalization.
       expect(renderedDetails(result)).toEqual(
         entries.map((d) =>
           (['title', 'track', 'length', 'source', 'original'] as const).flatMap((key) => {
             const value = d[key];
-            return value === undefined ? [] : [[key, value.replace(/\r\n?/g, '\n')]];
+            return value === undefined ? [] : [[key, value]];
           }),
         ),
       );
@@ -318,7 +318,7 @@ it('returns any mix of the nine provenance fields as stored and reads each back 
     requiredKeys: [],
   }) as fc.Arbitrary<Partial<Record<keyof typeof PROVENANCE_LABELS, string | string[]>>>;
   await fc.assert(
-    fc.asyncProperty(provenance, async (fields) => {
+    fc.property(provenance, async (fields) => {
       mockService.getItem.mockResolvedValueOnce({
         metadata: { identifier: 'provenance', title: 'Provenance', other_fields: [], ...fields },
         files: [],
@@ -329,17 +329,12 @@ it('returns any mix of the nine provenance fields as stored and reads each back 
       expect(result.isError).toBeFalsy();
       const sc = result.structuredContent as Record<string, unknown>;
       for (const key of keys) expect(sc[key]).toEqual(fields[key]);
-      // A one-value list renders inline like a string; CommonMark reads CR and CRLF as LF.
-      const lf = (v: string) => v.replace(/\r\n?/g, '\n');
+      // A one-value list renders inline like a string.
       const rendered = renderedFields(result);
       for (const key of keys) {
         const stored = fields[key];
         expect(rendered[PROVENANCE_LABELS[key]]).toEqual(
-          stored === undefined
-            ? undefined
-            : typeof stored === 'string' || stored.length === 1
-              ? lf([stored].flat()[0] as string)
-              : stored.map(lf),
+          Array.isArray(stored) && stored.length === 1 ? stored[0] : stored,
         );
       }
     }),
@@ -349,7 +344,7 @@ it('returns any mix of the nine provenance fields as stored and reads each back 
 
 it('walks every page by the advertised next offset and reassembles the filtered manifest', async () => {
   await fc.assert(
-    fc.asyncProperty(fc.integer({ min: 1, max: 80 }), formatArb, async (max_files, format) => {
+    fc.property(fc.integer({ min: 1, max: 80 }), formatArb, async (max_files, format) => {
       const collected: string[] = [];
       let offset = 0;
       for (let pages = 0; pages < 200; pages++) {
@@ -375,7 +370,7 @@ it('walks every page by the advertised next offset and reassembles the filtered 
 
 it('walks a manifest past the cap by the advertised next offset under any max_files', async () => {
   await fc.assert(
-    fc.asyncProperty(
+    fc.property(
       fc.oneof(fc.integer({ min: 1, max: CAP }), fc.integer({ min: CAP + 1, max: 300_000 })),
       fc.integer({ min: 0, max: largeManifest.length + 50 }),
       async (max_files, start) => {
@@ -417,7 +412,7 @@ it('walks every review page by the advertised review_offset without altering fil
     body: `Body ${i}`,
   }));
   await fc.assert(
-    fc.asyncProperty(fc.integer({ min: 1, max: 30 }), async (max_reviews) => {
+    fc.property(fc.integer({ min: 1, max: 30 }), async (max_reviews) => {
       const collected: string[] = [];
       let offset = 0;
       for (let pages = 0; pages < 30; pages++) {

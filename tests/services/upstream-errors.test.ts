@@ -150,7 +150,7 @@ describe('transportError under the call deadline', () => {
   it('reports a 429 that completed as the deadline ran out as the 429', async () => {
     const deadline = startCallDeadline(caller.signal);
     const limited = rateLimitError(
-      new McpError(JsonRpcErrorCode.RateLimited, 'HTTP 429', { status: 429, retryAfter: '60' }),
+      new McpError(JsonRpcErrorCode.RateLimited, 'HTTP 429', { status: 429, retryAfter: 60 }),
       UPSTREAM,
       UPSTREAM,
       'example_unavailable',

@@ -426,20 +426,29 @@ describe('fetchContent following replay redirects (#63)', () => {
     },
   );
 
-  it('sends every later hop with the signal of the attempt’s first request', async () => {
+  it('propagates caller cancellation to every hop despite their separate header timers', async () => {
+    const controller = new AbortController();
     serve({
       [REQUESTED]: archived(301, PROMPT_TS, `/web/${PROMPT_TS}/${TARGET}`),
       [TARGET_AT_TS]: nearest(SERVED),
-      [SERVED]: page('<p>home page</p>'),
+      [SERVED]: (request) =>
+        new Promise((_, reject) => {
+          request.signal.addEventListener('abort', () => reject(request.signal.reason));
+          controller.abort();
+        }),
     });
 
-    await fetchContent(REQUESTED);
+    const err = await failure(fetchContent(REQUESTED, controller.signal));
+    expect(err.code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(requested()).toEqual([REQUESTED, TARGET_AT_TS, SERVED]);
 
     const signals = fetchWithTimeout.mock.calls.map(([, , , options]) => options.signal);
     expect(signals).toHaveLength(3);
-    expect(signals[0]).toBeInstanceOf(AbortSignal);
-    expect(signals[1]).toBe(signals[0]);
-    expect(signals[2]).toBe(signals[0]);
+    for (const signal of signals) {
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal.aborted).toBe(true);
+      expect(signal.reason).toBe(signals[0].reason);
+    }
   });
 
   it('follows ten redirects, the most a chain may have', async () => {
@@ -961,7 +970,8 @@ describe('fetchContent following replay redirects (#63)', () => {
 
       await fetchContent(REQUESTED);
 
-      expect(fetchWithTimeout.mock.calls.map((c) => c[1])).toEqual([30_000, 15_000]);
+      // The transport covers a potential PDF body. Each header wait has its own shorter timer.
+      expect(fetchWithTimeout.mock.calls.map((c) => c[1])).toEqual([55_000, 15_000]);
     });
 
     it('sends no further hop once the deadline has passed', async () => {

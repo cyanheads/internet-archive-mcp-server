@@ -4,6 +4,7 @@
  * @module services/wayback/pdf-snapshot
  */
 
+import { fileURLToPath } from 'node:url';
 import {
   McpError,
   notFound,
@@ -20,6 +21,13 @@ import type { ArchivedRedirect, SnapshotContent } from './types.js';
 
 /** Maximum PDF size read or parsed (25 MiB). */
 export const MAX_PDF_BYTES = 25 * 1024 * 1024;
+
+// Source runs use the development dependency. Installed builds carry only its packed maps.
+const cMapUrl = fileURLToPath(
+  import.meta.url.endsWith('.ts')
+    ? new URL('./cmaps/', import.meta.resolve('pdfjs-dist/package.json'))
+    : new URL('../../cmaps/', import.meta.url),
+);
 
 const EMPTY_PDF_DETAIL = 'is an empty (0-byte) PDF, so it has no text to return';
 const OVERSIZED_PDF_DETAIL = `is a PDF larger than the 25 MiB (${MAX_PDF_BYTES.toLocaleString('en-US')} bytes) limit`;
@@ -170,6 +178,33 @@ export function createPdfParseMutex(): PdfParseMutex {
 /** Shared single-flight mutex serializing PDF parses across concurrent snapshot calls. */
 const defaultPdfParseMutex = createPdfParseMutex();
 
+function declaredPdfBytes(headers: Headers): number | undefined {
+  const length = headers.get('content-length')?.trim();
+  return length !== undefined && /^\d+$/.test(length) ? Number(length) : undefined;
+}
+
+/** Report the served capture even when the retry deadline aborts the download first. */
+export function pdfDownloadExpired(
+  replayUrl: string,
+  headers: Headers,
+  deadline: CallDeadline,
+  cause: unknown,
+): McpError {
+  const bytes = declaredPdfBytes(headers);
+  const size =
+    bytes === undefined ? 'size unknown' : `${bytes.toLocaleString('en-US')} bytes declared`;
+  return serviceUnavailable(
+    `The PDF download (${size}) did not finish within the ${deadline.budgetSeconds} s call deadline.`,
+    {
+      retryable: false,
+      recovery: {
+        hint: `Download the PDF directly from ${replayUrl} or use ia_find_snapshots to choose another capture.`,
+      },
+    },
+    { cause },
+  );
+}
+
 /**
  * Download an archived PDF response body into a plain `Uint8Array`, enforcing the 25 MiB cap
  * on `Content-Length` before reading any byte and on streamed (including decompressed) bytes
@@ -188,17 +223,14 @@ export async function readPdfBytes(
   }
   deadline.assertTimeLeft();
 
-  const rawLength = response.headers.get('content-length')?.trim();
-  if (rawLength !== undefined && /^\d+$/.test(rawLength)) {
-    const declaredBytes = Number(rawLength);
-    if (declaredBytes > MAX_PDF_BYTES) {
-      await response.body?.cancel().catch(() => undefined);
-      const mib = (declaredBytes / (1024 * 1024)).toFixed(1);
-      throw nonTextPdfError(
-        meta,
-        `is a ${mib} MiB (${declaredBytes.toLocaleString('en-US')} bytes) PDF, which exceeds the 25 MiB (${MAX_PDF_BYTES.toLocaleString('en-US')} bytes) limit`,
-      );
-    }
+  const declaredBytes = declaredPdfBytes(response.headers);
+  if (declaredBytes !== undefined && declaredBytes > MAX_PDF_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
+    const mib = (declaredBytes / (1024 * 1024)).toFixed(1);
+    throw nonTextPdfError(
+      meta,
+      `is a ${mib} MiB (${declaredBytes.toLocaleString('en-US')} bytes) PDF, which exceeds the 25 MiB (${MAX_PDF_BYTES.toLocaleString('en-US')} bytes) limit`,
+    );
   }
 
   const reader = response.body?.getReader();
@@ -382,7 +414,7 @@ async function parsePdfPages(
 
   let pdfProxy: Awaited<ReturnType<typeof getDocumentProxy>>;
   try {
-    pdfProxy = await getDocumentProxy(pdfBytes, { verbosity: 0 });
+    pdfProxy = await getDocumentProxy(pdfBytes, { verbosity: 0, cMapUrl, cMapPacked: true });
   } catch (err) {
     throw classifyPdfParseError(err, meta);
   }

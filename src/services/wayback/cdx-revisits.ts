@@ -60,6 +60,8 @@ export interface RevisitResolutionResult {
   hitDigestCap: boolean;
   /** Matching rows (up to `targetCount`), paired with their index in the input slice. */
   kept: { record: CdxRecord; rawIndex: number }[];
+  /** Digests resolved to non-matches in the consumed prefix, never ambiguous or unknown ones. */
+  mismatches: Set<string>;
   /** Revisit rows dropped before `targetCount` because their original metadata could not be uniquely resolved. */
   unresolvedCount: number;
 }
@@ -146,8 +148,14 @@ export function cdxMimetypeFilter(mimetype: string, admitRevisits = false): stri
     : `mimetype:(?i)${escaped}(?:$|;)`;
 }
 
+/** CDX uses Java regular expressions for both positive and negated digest filters. */
+export function digestFilter(digests: readonly string[]): string {
+  const escaped = digests.map(escapeCdxRegex);
+  return `digest:${escaped.length === 1 ? escaped[0] : `(${escaped.join('|')})`}`;
+}
+
 /**
- * Build the single bounded follow-up CDX query that looks up non-revisit captures for `digests`
+ * Build the bounded follow-up CDX query that looks up non-revisit captures for `digests`
  * across the URL's full history (no `from`, no `collapse`). Includes `timestamp` and `original`
  * so `readCdxPage` can parse the response directly.
  */
@@ -155,16 +163,13 @@ export function buildDigestFollowUpParams(
   url: string,
   digests: readonly string[],
 ): URLSearchParams {
-  const escaped = digests.map(escapeCdxRegex);
-  const [single] = escaped;
-  const pattern = escaped.length === 1 && single !== undefined ? single : `(${escaped.join('|')})`;
   const qp = new URLSearchParams({
     url,
     output: 'json',
     fl: 'timestamp,original,statuscode,mimetype,digest',
     limit: String(FOLLOWUP_CDX_LIMIT),
   });
-  qp.append('filter', `digest:${pattern}`);
+  qp.append('filter', digestFilter(digests));
   qp.append('filter', '!statuscode:-');
   return qp;
 }
@@ -205,7 +210,7 @@ export function indexNonRevisitDigests(
 
 type RevisitOutcome =
   | { kind: 'match'; record: CdxRecord }
-  | { kind: 'mismatch' }
+  | { kind: 'mismatch'; digest: string }
   | { kind: 'unresolved' }
   | { kind: 'unknown'; digest: string };
 
@@ -227,13 +232,13 @@ function evaluateRow(
     return { kind: 'unknown', digest: record.digest };
   }
   if (config.statusFilter !== undefined && info.status !== config.statusFilter) {
-    return { kind: 'mismatch' };
+    return { kind: 'mismatch', digest: record.digest };
   }
   if (
     config.resolvedMimetypeFilter !== undefined &&
     info.mimetype !== config.resolvedMimetypeFilter
   ) {
-    return { kind: 'mismatch' };
+    return { kind: 'mismatch', digest: record.digest };
   }
   return {
     kind: 'match',
@@ -276,6 +281,7 @@ export function applyRevisitResolution(
   overflowDigests?: ReadonlySet<string>,
 ): RevisitResolutionResult {
   const kept: { record: CdxRecord; rawIndex: number }[] = [];
+  const mismatches = new Set<string>();
   let unresolvedCount = 0;
   let hitDigestCap = false;
   for (const [rawIndex, row] of rows.entries()) {
@@ -283,12 +289,14 @@ export function applyRevisitResolution(
     const outcome = evaluateRow(row, digestMap, config);
     if (outcome.kind === 'match') {
       kept.push({ record: outcome.record, rawIndex });
-    } else if (outcome.kind === 'unresolved' || outcome.kind === 'unknown') {
+    } else if (outcome.kind === 'mismatch') {
+      mismatches.add(outcome.digest);
+    } else {
       unresolvedCount++;
       if (row.digest && overflowDigests?.has(row.digest)) hitDigestCap = true;
     }
   }
-  return { kept, unresolvedCount, hitDigestCap };
+  return { kept, mismatches, unresolvedCount, hitDigestCap };
 }
 
 /** Notice disclosing revisit rows omitted from a filtered exact-URL page. */

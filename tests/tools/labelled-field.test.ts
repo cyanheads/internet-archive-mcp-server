@@ -79,7 +79,7 @@ describe('pushLabelledField', () => {
       '',
       '- ',
       '- Photocopy\\\nMode of access: Internet',
-      '- Afganistan&#32;&#32;',
+      '- Afganistan &#32;',
       '- AT\\&amp;T',
       '- \\- dash',
       '- \\*\\*bold\\*\\*',
@@ -135,7 +135,7 @@ describe('pushItemHeading', () => {
 
   it('keeps a title holding a line break out of the heading', () => {
     expect(itemHeading('First\nline', 'x', 1)).toEqual(['First\\\nline']);
-    expect(itemHeading(['First\r\nline'], 'x', 2)).toEqual(['First\\\nline']);
+    expect(itemHeading(['First\r\nline'], 'x', 2)).toEqual(['First&#13;\\\nline']);
   });
 
   it('falls back to the identifier for two or more titles and lists them under Title', () => {

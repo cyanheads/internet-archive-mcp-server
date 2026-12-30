@@ -4,11 +4,12 @@
  */
 
 import { JsonRpcErrorCode, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 vi.mock('@/services/archive-search/archive-search-service.js', () => ({
   getArchiveSearchService: vi.fn(),
@@ -74,6 +75,25 @@ const forwardedMediatype = () => {
   const [params] = mockService.search.mock.calls[0] as [{ mediatype?: string }];
   return params.mediatype;
 };
+
+it('rejects oversized limit in strict mode without advertising that alias', async () => {
+  vi.stubEnv('IA_CLAMP_LIMITS', 'false');
+  vi.resetModules();
+  try {
+    const { iaSearchItems: freshTool } = await import(
+      '@/mcp-server/tools/definitions/ia-search-items.tool.js'
+    );
+    const input = { query: 'smith', limit: 2501 };
+    const result = await runToolContract(freshTool, input);
+    expect(errorOf(result).data.reason).toBe('invalid_arguments');
+    expect(contentText(result)).toContain('Request at most 2500 per call.');
+    expect(freshTool.input.shape).not.toHaveProperty('limit');
+    expect(mockService.search).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  }
+});
 
 describe('iaSearchItems blank query', () => {
   it.each([

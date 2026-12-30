@@ -14,7 +14,6 @@ import {
   createInMemoryStorage,
   createMockContext,
   type FetchMockResponder,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +26,7 @@ import { ignoredSearchTerm } from '@/services/archive-search/ignored-search-term
 import { type CallDeadline, startCallDeadline } from '@/services/call-deadline.js';
 import { cpuMsPerCall, expectLinearDoubling } from '../helpers/cpu-time.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -2508,6 +2508,28 @@ describe('ia_search_items rows above the 2500 cap', () => {
     },
   );
 
+  it('applies the regular rows rules to limit', async () => {
+    routeSearch(0);
+    const input = { query: 'smith', limit: 2501 };
+    const result = await runToolContract(iaSearchItems, input);
+    expect(sentPaging()).toEqual([{ rows: '2500', page: '1' }]);
+    expect(result.structuredContent).toMatchObject({ rows: 2500 });
+    expect(contentText(result)).toContain('rows 2501');
+    const rejected = await runToolContract(iaSearchItems, { ...input, page: 2 });
+    expect(errorOf(rejected).data.reason).toBe('rows_over_cap');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([5, 6])('rejects limit beside rows %i', async (rows) => {
+    const input = { query: 'smith', limit: 5, rows };
+    const result = await runToolContract(iaSearchItems, input);
+    expect(contentText(result)).toContain('limit is an alias of rows');
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { recovery: { hint: expect.stringContaining('limit is an alias of rows') } } },
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
   it.each([10_000, 10_001])('serves rows %i at 2500', async (rows) => {
     routeSearch(75_700, docs(2500));
 
@@ -2988,32 +3010,38 @@ describe('ia_search_items Advanced Search error bodies', () => {
   });
 
   it.each([
-    [
-      'an HTTP-date',
-      () => new Date(Date.now() + 3_600_000).toUTCString(),
-      (v: string) => `wait until ${v}`,
-    ],
-    ['no', () => undefined, () => 'wait several minutes'],
-    ['a fractional', () => '1.5', () => 'wait several minutes'],
-    ['a negative', () => '-5', () => 'wait several minutes'],
-    ['a past HTTP-date', () => 'Wed, 21 Oct 2015 07:28:00 GMT', () => 'wait several minutes'],
-  ])('builds the 429 wait hint from %s Retry-After', async (_label, header, phrase) => {
-    const retryAfter = header();
-    routeSearchWith(
-      () =>
-        new Response('rate limited', {
-          status: 429,
-          ...(retryAfter !== undefined && { headers: { 'retry-after': retryAfter } }),
-        }),
-    );
+    ['an HTTP-date', 'Wed, 21 Oct 2015 09:28:00 GMT', 3600],
+    ['no', undefined, undefined],
+    ['a fractional', '1.5', undefined],
+    ['a negative', '-5', undefined],
+    ['a past HTTP-date', 'Wed, 21 Oct 2015 07:28:00 GMT', 0],
+  ] as const)(
+    'builds the 429 wait hint from %s Retry-After',
+    async (_label, retryAfter, seconds) => {
+      vi.useFakeTimers({ now: new Date('2015-10-21T08:28:00.500Z') });
+      routeSearchWith(
+        () =>
+          new Response('rate limited', {
+            status: 429,
+            ...(retryAfter !== undefined && { headers: { 'retry-after': retryAfter } }),
+          }),
+      );
 
-    const result = await runWithRetries({ query: 'tesla' });
-
-    expect(contentText(result)).toContain(
-      `Advanced Search is rate-limiting requests; ${phrase(retryAfter ?? '')} before retrying.`,
-    );
-    expect(http.calls).toHaveLength(1);
-  });
+      const result = await runToolContract(iaSearchItems, { query: 'tesla' });
+      const phrase = seconds === undefined ? 'wait several minutes' : `wait ${seconds} seconds`;
+      const hint = `Advanced Search is rate-limiting requests; ${phrase} before retrying.`;
+      const data = errorOf(result).data;
+      expect(data).toMatchObject({ recovery: { hint } });
+      expect(contentText(result)).toContain(hint);
+      if (seconds === undefined) {
+        expect(data).not.toHaveProperty('retryAfter');
+      } else {
+        expect(data).toHaveProperty('retryAfter', seconds);
+        expect(contentText(result)).toContain(`retry after ${seconds} s`);
+      }
+      expect(http.calls).toHaveLength(1);
+    },
+  );
 
   it.each([400, 403, 404])(
     'answers an HTTP %i as search_unavailable after one request, without its body',

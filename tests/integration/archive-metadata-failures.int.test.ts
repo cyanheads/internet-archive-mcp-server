@@ -17,7 +17,6 @@ import {
   createInMemoryStorage,
   createMockContext,
   type FetchMockResponder,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import {
@@ -36,6 +35,7 @@ import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
 import { initArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
 import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const itemParams = iaItemResource.params;
 assert.isDefined(itemParams);
@@ -671,7 +671,7 @@ describe('Metadata API failures surface as archive_unavailable', () => {
           data: {
             reason: 'archive_unavailable',
             status: 429,
-            retryAfter: '120',
+            retryAfter: 120,
             recovery: { hint: expect.stringContaining('wait 120 seconds') },
           },
         },

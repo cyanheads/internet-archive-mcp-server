@@ -4,16 +4,13 @@
  */
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import {
-  createFetchMock,
-  createInMemoryStorage,
-  runToolContract,
-} from '@cyanheads/mcp-ts-core/testing';
+import { createFetchMock, createInMemoryStorage } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
 import { iaSearchInside } from '@/mcp-server/tools/definitions/ia-search-inside.tool.js';
 import { initArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const identifier = 'book';
 const server = 'ia600609.us.archive.org';
@@ -147,7 +144,7 @@ it.each([{ find: 'needle' }, { continuation: 'token' }])(
     expect(http.calls).toHaveLength(0);
   },
 );
-it.each([-1, 1.5, 2 ** 53])('rejects invalid leaf %d before metadata', async (leaf) => {
+it.each(['', -1, 1.5, 2 ** 53])('rejects invalid leaf %j before metadata', async (leaf) => {
   const result = await run({ leaf });
   expect(result.structuredContent).toHaveProperty('error.data.reason', 'invalid_arguments');
   expect(text(result)).toContain('leaf');

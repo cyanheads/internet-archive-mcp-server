@@ -7,11 +7,41 @@ import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshot
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
+import { iaSearchBroadcasts } from '@/mcp-server/tools/definitions/ia-search-broadcasts.tool.js';
 import { iaSearchFullText } from '@/mcp-server/tools/definitions/ia-search-full-text.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
 
 describe('upstream Markdown syntax', () => {
+  it('preserves timed broadcast links and renders transcript text literally', () => {
+    const clip_url = 'https://archive.org/details/KDMT?start=2863.059&q=test';
+    const hit = {
+      identifier: 'KDMT',
+      clip_url,
+      start_seconds: 2863.059,
+      title: '*show*',
+      channel: ['A', 'B'],
+      date: '2018',
+      snippets: ['*test*\n# news', '[link](x)'],
+    };
+    const { text } = firstTextBlock(
+      iaSearchBroadcasts.format!({
+        page: 1,
+        limit: 10,
+        total_found: 11,
+        next_page: 2,
+        hits: [hit],
+      }),
+    );
+    expect(text).toContain('## \\*show\\*');
+    expect(text).toContain('**Channel:**\n\n- A\n- B');
+    expect(text).toContain('**Date:** 2018');
+    expect(text).toContain('**Start:** 2863.059 seconds');
+    expect(text).toContain(`](<${clip_url}>)`);
+    expect(text).toContain('- \\*test\\*\\\n\\# news\n- \\[link\\](x)');
+    expect(hit.snippets[0]).toBe('*test*\n# news');
+  });
+
   it('escapes document and snapshot text without altering the structured value', () => {
     const text = '*literal* [label](url)';
     const document = { text, source_file: 'a.txt', char_offset: 0, max_chars: 50, has_more: false };

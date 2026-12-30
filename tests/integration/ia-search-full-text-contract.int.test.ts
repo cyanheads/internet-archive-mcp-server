@@ -10,14 +10,14 @@ import {
   createFetchMock,
   createInMemoryStorage,
   type FetchMockResponder,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { iaSearchFullText } from '@/mcp-server/tools/definitions/ia-search-full-text.tool.js';
 import { initArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
 import { stripHighlightMarkers } from '@/services/archive-search/full-text.js';
 import { expectLinearDoubling } from '../helpers/cpu-time.js';
-import { answerAfter } from '../helpers/fetch-responders.js';
+import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const ENDPOINT = 'https://be-api.us.archive.org/ia-pub-fts-api';
 
@@ -199,6 +199,182 @@ afterEach(() => {
 afterAll(() => http.restore());
 
 describe('ia_search_full_text request and response mapping', () => {
+  it('accepts rows with the same clamp, notice and offset window as limit', async () => {
+    routeFts(() => Response.json(EMPTY_RESPONSE));
+    const input = { query: 'smith', rows: 200, offset: 9900 };
+    const result = await run(input);
+    expect(await sentBody()).toMatchObject({ from: 9900, size: 100 });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('limit 200'),
+    });
+    expect(contentText(result)).toContain('limit 200');
+    expect(errorOf(await run({ ...input, offset: 9901 })).data.reason).toBe('page_limit_exceeded');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each([5, 6])('rejects rows beside limit %i before fetching', async (limit) => {
+    const input = { query: 'smith', rows: 5, limit };
+    const result = await run(input);
+    expect(errorOf(result).data.recovery?.hint).toContain('rows is an alias of limit');
+    expect(contentText(result)).toContain('rows is an alias of limit');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('warns once for several five-snippet hits alongside the page and clamp notices', async () => {
+    const snippets = ['a', 'b', 'c', 'd', 'e'];
+    const hits = ['first', 'second'].map((id) => ({
+      fields: { identifier: [id] },
+      highlight: { text: snippets },
+    }));
+    routeFts(Response.json({ hits: { total: 103, hits } }));
+    const result = await run({ query: 'smith', limit: 101 });
+    expect(result.structuredContent).toMatchObject({
+      hits: [{ snippets }, { snippets }],
+      next_offset: 2,
+    });
+    const { notice } = result.structuredContent as { notice: string };
+    for (const text of [notice, contentText(result)]) {
+      expect(text.match(/five snippets/gi)).toHaveLength(1);
+      expect(text).toContain('limit 101');
+      expect(text).toContain('offset 2');
+      expect(text).toContain('quoted phrase');
+    }
+  });
+
+  it('keeps usable counts past the last hit despite malformed siblings', async () => {
+    routeFts(
+      Response.json({
+        hits: { total: 1, hits: [] },
+        aggregations: {
+          'top-year': null,
+          'top-collection': { buckets: [{ key: 'fav-only', doc_count: 1 }] },
+          'top-subject': {
+            buckets: [null, { key: 'history', doc_count: 1 }, { key: 'unknown', doc_count: -1 }],
+            sum_other_doc_count: null,
+          },
+        },
+      }),
+    );
+    const result = await run({ query: 'smith', offset: 2, include_counts: true });
+    expect(result.structuredContent).toHaveProperty('counts', {
+      collection: { values: [] },
+      subject: { values: [{ value: 'history', count: 1 }] },
+    });
+    expect(contentText(result)).toContain('history: 1');
+    expect(contentText(result)).toContain('past the last match');
+    expect(contentText(result)).not.toContain('fav-only');
+  });
+
+  it('passes through short highlights without a five-snippet warning', async () => {
+    const snippets = ['A', 'B', 'C', 'D'];
+    routeFts(
+      Response.json({
+        hits: {
+          total: 1,
+          hits: [{ fields: { identifier: ['book'] }, highlight: { text: snippets } }],
+        },
+      }),
+    );
+    const result = await run({ query: 'smith' });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(contentText(result)).not.toContain('five snippets');
+    expect(result.structuredContent).toHaveProperty('hits', [{ identifier: 'book', snippets }]);
+  });
+
+  it('returns selected query counts on both surfaces, preserving upstream order, uncertainty and zeros', async () => {
+    const buckets = (keys: (string | number)[]) =>
+      keys.map((key, i) => ({ key, doc_count: 3 - i }));
+    const aggregations = {
+      'top-year': {
+        buckets: buckets([2012, 2011]),
+        sum_other_doc_count: 0,
+        doc_count_error_upper_bound: 0,
+      },
+      'top-subject': {
+        buckets: buckets(['*Law*']),
+        sum_other_doc_count: 77,
+        doc_count_error_upper_bound: 2,
+      },
+      'top-collection': {
+        buckets: buckets(['books', 'fav-user', 'library']),
+        sum_other_doc_count: 9,
+      },
+      'top-creator': { buckets: buckets(['Archive']), doc_count_error_upper_bound: -1 },
+      'top-languages': { buckets: [] },
+      'top-mediatype': { buckets: buckets(['texts']) },
+    };
+    routeFts(() =>
+      Response.json({
+        aggregations,
+        hits: { total: 5, hits: [{ fields: { identifier: ['item'] } }] },
+      }),
+    );
+    const input = { query: 'smith', rows: 1, include_counts: true, year_from: 2011 };
+    const result = await run(input);
+    expect(http.calls).toHaveLength(1);
+    expect(await sentBody()).toEqual({
+      q: '!L (smith) AND year:[2011 TO *]',
+      from: 0,
+      size: 1,
+      scroll: false,
+    });
+    expect(result.structuredContent).toHaveProperty('counts', {
+      year: {
+        values: [
+          { value: '2012', count: 3 },
+          { value: '2011', count: 2 },
+        ],
+        other_count: 0,
+        max_error: 0,
+      },
+      subject: { values: [{ value: '*Law*', count: 3 }], other_count: 77, max_error: 2 },
+      collection: {
+        values: [
+          { value: 'books', count: 3 },
+          { value: 'library', count: 1 },
+        ],
+        other_count: 9,
+      },
+      creator: { values: [{ value: 'Archive', count: 3 }] },
+      language: { values: [] },
+      mediatype: { values: [{ value: 'texts', count: 3 }] },
+    });
+    expect(result.structuredContent).toHaveProperty('next_offset', 1);
+    const text = contentText(result);
+    for (const value of [
+      '2012: 3',
+      '2011: 2',
+      'other_count: 0',
+      'max_error: 0',
+      'other_count: 77',
+      'max_error: 2',
+      'books: 3',
+      'library: 1',
+      'Archive: 3',
+      'language',
+      'texts: 3',
+      '\\*Law\\*',
+    ]) {
+      expect(text).toContain(value);
+    }
+    expect(text).not.toContain('fav-user');
+    const plain = await run({ query: 'smith' });
+    expect(plain.structuredContent).not.toHaveProperty('counts');
+    expect(contentText(plain)).not.toContain('other_count');
+  });
+
+  it.each([undefined, null, { 'top-year': { buckets: [null, { key: 1999 }] } }])(
+    'ignores unavailable counts %j without losing the page',
+    async (aggregations) => {
+      routeFts(Response.json({ ...EMPTY_RESPONSE, aggregations }));
+      const input = { query: 'smith', include_counts: true };
+      const result = await run(input);
+      expect(result.structuredContent).toMatchObject({ total_matches: 0, hits: [] });
+      expect(result.structuredContent).not.toHaveProperty('counts');
+      expect(contentText(result)).toContain('No items matched');
+    },
+  );
+
   it.each(['title:("-" AND "oliver")', 'title:("oliver" "÷")'])(
     'forwards mixed groups to Full-Text Search: %s',
     async (query) => {
@@ -488,6 +664,32 @@ describe('ia_search_full_text request and response mapping', () => {
 });
 
 describe('ia_search_full_text query preparation', () => {
+  it('keeps scoped filters and aliases outside a normalized OR expression', async () => {
+    routeFts(Response.json(EMPTY_RESPONSE));
+    await run({
+      query: '“Smith Tower” OR Space',
+      mediatype: 'book',
+      collection: 'a/b',
+      year_from: 1910,
+    });
+    expect(await sentBody()).toEqual({
+      q: '!L ("Smith Tower" OR Space) AND mediatype:"texts" AND collection:"a\\/b" AND year:[1910 TO *]',
+      from: 0,
+      size: 10,
+      scroll: false,
+    });
+  });
+
+  it.each(['year_from', 'year_to'])(
+    'rejects a blank %s before broadening a search',
+    async (key) => {
+      const result = await run({ query: 'smith', [key]: '' });
+      expect(errorOf(result).data.reason).toBe('invalid_arguments');
+      expect(contentText(result)).toContain(key);
+      expect(http.calls).toHaveLength(0);
+    },
+  );
+
   it('passes the item-scoped proximity example intact and infers no restriction from a miss', async () => {
     const query = 'identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5';
     routeFts(Response.json(EMPTY_RESPONSE));
@@ -557,7 +759,83 @@ describe('ia_search_full_text query preparation', () => {
   });
 });
 
-describe('ia_search_full_text errors, zero retries, timeouts, and cancellation', () => {
+describe('ia_search_full_text errors, fast retries, timeouts, and cancellation', () => {
+  it.each([
+    [500, 0, undefined, 1000],
+    [502, 5000, '0', 1000],
+    [503, 1, '3', 3000],
+    [504, 1, undefined, 1000],
+  ] as const)(
+    'retries a fast %i once under the original deadline',
+    async (status, elapsed, wait, delay) => {
+      vi.useFakeTimers();
+      routeFts(
+        inSequence(
+          answerAfter(
+            elapsed,
+            () => new Response('gateway', { status, headers: wait ? { 'Retry-After': wait } : {} }),
+          ),
+          () => Response.json(EMPTY_RESPONSE),
+        ),
+      );
+      const pending = run({ query: 'smith' });
+      await vi.advanceTimersByTimeAsync(elapsed + delay - 1);
+      expect(http.calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(http.calls).toHaveLength(2);
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({ total_matches: 0 });
+      expect(contentText(result)).toContain('No items matched');
+      expect(await sentBody(1)).toEqual(await sentBody());
+    },
+  );
+
+  it('reports the second error without a third attempt or response body', async () => {
+    vi.useFakeTimers();
+    routeFts(
+      inSequence(
+        () => new Response(null, { status: 502 }),
+        () => new Response('PRIVATE', { status: 503, headers: { 'Retry-After': '2' } }),
+      ),
+    );
+    const pending = run({ query: 'smith' });
+    await vi.runAllTimersAsync();
+    const result = await pending;
+    expect(http.calls).toHaveLength(2);
+    expect(errorOf(result).data).toMatchObject({
+      reason: 'search_unavailable',
+      status: 503,
+      retryAfter: 2,
+    });
+    expect(contentText(result)).toContain('HTTP 503');
+    expect(JSON.stringify(result)).not.toContain('PRIVATE');
+  });
+
+  it('keeps the first status if Retry-After consumes the deadline', async () => {
+    routeFts(() => new Response(null, { status: 503, headers: { 'Retry-After': '55' } }));
+    expect(errorOf(await run({ query: 'smith' })).data).toMatchObject({
+      status: 503,
+      retryAfter: 55,
+    });
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('propagates cancellation during the wait without a second POST', async () => {
+    vi.useFakeTimers();
+    routeFts(() => new Response(null, { status: 502 }));
+    const controller = new AbortController();
+    const pending = runToolContract(
+      iaSearchFullText,
+      { query: 'smith' },
+      { context: { signal: controller.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    controller.abort();
+    const result = await pending;
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(contentText(result)).toContain('aborted');
+    expect(http.calls).toHaveLength(1);
+  });
   it.each([
     ['over-10k', CAPTURE_OVER_10K],
     ['malformed', CAPTURE_MALFORMED],
@@ -628,11 +906,16 @@ describe('ia_search_full_text errors, zero retries, timeouts, and cancellation',
     },
   );
 
-  it.each([500, 502, 503, 504])(
-    'maps HTTP %i to search_unavailable with zero retries',
+  it.each([500, 501, 502, 503, 504])(
+    'maps a slow HTTP %i to search_unavailable with zero retries',
     async (status) => {
-      routeFts(() => new Response('UPSTREAM_SECRET', { status }));
-      const result = await run({ query: 'smith' });
+      vi.useFakeTimers();
+      routeFts(
+        answerAfter(status === 501 ? 0 : 5001, () => new Response('UPSTREAM_SECRET', { status })),
+      );
+      const pending = run({ query: 'smith' });
+      await vi.runAllTimersAsync();
+      const result = await pending;
       expect(http.calls).toHaveLength(1);
       expect(errorOf(result)).toMatchObject({
         code: JsonRpcErrorCode.ServiceUnavailable,
@@ -650,7 +933,7 @@ describe('ia_search_full_text errors, zero retries, timeouts, and cancellation',
     expect(http.calls).toHaveLength(1);
     expect(errorOf(result)).toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
-      data: { reason: 'search_unavailable', status: 429, retryAfter: '42' },
+      data: { reason: 'search_unavailable', status: 429, retryAfter: 42 },
     });
     expect(contentText(result)).toContain('wait 42 seconds');
     expect(JSON.stringify(result)).not.toContain('UPSTREAM_SECRET');

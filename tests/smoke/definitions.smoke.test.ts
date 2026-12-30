@@ -29,6 +29,7 @@ import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshot
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
+import { iaSearchBroadcasts } from '@/mcp-server/tools/definitions/ia-search-broadcasts.tool.js';
 import { iaSearchFullText } from '@/mcp-server/tools/definitions/ia-search-full-text.tool.js';
 import { iaSearchInside } from '@/mcp-server/tools/definitions/ia-search-inside.tool.js';
 import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
@@ -41,6 +42,7 @@ const mockWayback = {
 };
 const mockSearch = {
   search: vi.fn(),
+  searchBroadcasts: vi.fn(),
   searchFullText: vi.fn(),
 };
 const mockMetadata = {
@@ -59,17 +61,25 @@ beforeEach(() => {
 describe('tool annotations', () => {
   const tools = Object.values(toolDefinitions);
 
-  it('covers all seven ia_* tools', () => {
+  it('covers all eight ia_* tools', () => {
     expect(tools.map((t) => t.name).sort()).toEqual([
       'ia_find_snapshots',
       'ia_get_item',
       'ia_get_snapshot',
       'ia_get_text',
+      'ia_search_broadcasts',
       'ia_search_full_text',
       'ia_search_inside',
       'ia_search_items',
     ]);
   });
+
+  it.each(tools.map((t) => [t.name, t] as const))(
+    '%s advertises read-only access',
+    (_name, definition) => {
+      expect(definition.annotations?.readOnlyHint).toBe(true);
+    },
+  );
 
   it.each(tools.map((t) => [t.name, t] as const))(
     '%s advertises openWorldHint: true (it calls Internet Archive APIs)',
@@ -82,6 +92,7 @@ describe('tool annotations', () => {
 describe('required string inputs', () => {
   it.each([
     ['ia_search_items', 'query', iaSearchItems.input],
+    ['ia_search_broadcasts', 'query', iaSearchBroadcasts.input],
     ['ia_search_full_text', 'query', iaSearchFullText.input],
     ['ia_get_item', 'identifier', iaGetItem.input],
     ['ia_get_text', 'identifier', iaGetText.input],
@@ -188,6 +199,19 @@ describe('definition smoke test', () => {
 
     expect(result.total_found).toBe(1);
     expect(result.items[0]?.identifier).toBe('pg1342');
+  });
+
+  it('executes ia_search_broadcasts', async () => {
+    mockSearch.searchBroadcasts.mockResolvedValue({
+      hits: [{ identifier: 'KQED', start_seconds: 0, snippets: ['news'] }],
+      total_found: 11,
+    });
+    const result = await iaSearchBroadcasts.handler(
+      iaSearchBroadcasts.input.parse({ query: 'news' }),
+      createMockContext({ errors: iaSearchBroadcasts.errors }),
+    );
+    expect(result.next_page).toBe(2);
+    expect(result.hits[0]?.start_seconds).toBe(0);
   });
 
   it('executes ia_search_full_text', async () => {

@@ -109,6 +109,7 @@ export const iaSearchItems = tool('ia_search_items', {
   description:
     'Search the Internet Archive library (125M+ items) using the Advanced Search (Solr) API. Filter by media type (texts, audio, movies, software, image, etc.), collection, creator, publication date range, and language. Sort by views (downloads desc, the default), relevance (best match for keyword queries, normalized to _score desc), date, title, or random. Supports pagination via page/rows. Returns identifiers, titles, creators (the first 10, with creator_count when a record lists more), media types, publication dates, upload dates (publicdate), volumes (volume), languages (language), views (downloads), average review ratings (avg_rating) for rated reviews only and review counts (num_reviews) including unrated reviews, collections (without fav- favorites lists), whether the item is access-restricted (access_restricted — item-level, such as a lending library; download refusal is per file, see private in ia_get_item), optional requested metadata_fields in other_metadata, total_found, and current page/rows for pagination context. The effective_query and ordered effective_sort show the search sent to the Archive. Use ia_get_item with a returned identifier to get full metadata and file manifests. To search inside the full text of items across the library, use ia_search_full_text.',
   annotations: { readOnlyHint: true, openWorldHint: true },
+  inputAliases: { limit: 'rows' },
 
   input: z.object({
     query: z

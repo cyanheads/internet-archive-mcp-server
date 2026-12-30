@@ -28,6 +28,8 @@ export interface CdxHistoryResult {
   records: CdxRecord[];
   /** Opaque resume key for fetching the next page, if available. */
   resumeKey?: string;
+  /** An omitted revisit or incomplete collapse can leave an empty page inconclusive. */
+  unconfirmed?: boolean;
 }
 
 /**

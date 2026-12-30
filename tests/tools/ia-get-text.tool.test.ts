@@ -5,11 +5,12 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaGetText } from '@/mcp-server/tools/definitions/ia-get-text.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 vi.mock('@/services/archive-metadata/archive-metadata-service.js', () => ({
   getArchiveMetadataService: vi.fn(),

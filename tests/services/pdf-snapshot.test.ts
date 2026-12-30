@@ -6,7 +6,7 @@
 
 import { Buffer } from 'node:buffer';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallDeadline } from '@/services/call-deadline.js';
 import { compilePhrase } from '@/services/phrase-matcher.js';
 import {
@@ -96,7 +96,25 @@ function trackedStream(chunks: Uint8Array[]) {
   return { stream, stats };
 }
 
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 describe('readPdfBytes', () => {
+  it('accepts the full 25 MiB with or without a declared size', async () => {
+    const chunk = new Uint8Array(1024 * 1024);
+    for (const headers of [new Headers(), new Headers({ 'content-length': '26214400' })]) {
+      const { stream, stats } = trackedStream(Array.from({ length: 25 }, () => chunk));
+      const bytes = await readPdfBytes(
+        new Response(stream, { headers }),
+        META,
+        makeDeadline(),
+        new AbortController().signal,
+      );
+      expect(bytes.byteLength).toBe(26_214_400);
+      expect(stats.cancelled).toBe(false);
+    }
+  });
   it('cancels body unread when Content-Length exceeds 25 MiB, preserving redirects', async () => {
     const { stream, stats } = trackedStream([new Uint8Array([1, 2, 3])]);
     const declared = MAX_PDF_BYTES + 1;
@@ -213,7 +231,7 @@ describe('readPdfBytes', () => {
     const response = new Response(stream, { headers: { 'content-type': 'application/pdf' } });
 
     const promise = readPdfBytes(response, META, makeDeadline(), ac.signal);
-    await new Promise((r) => setTimeout(r, 10));
+    await Promise.resolve();
     ac.abort();
 
     const err = await promise.catch((e: unknown) => e);
@@ -222,6 +240,7 @@ describe('readPdfBytes', () => {
   });
 
   it('cancels stream and throws retry_deadline_exceeded Timeout when deadline expires mid-download', async () => {
+    vi.useFakeTimers();
     let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -233,12 +252,14 @@ describe('readPdfBytes', () => {
     });
     const response = new Response(stream, { headers: { 'content-type': 'application/pdf' } });
 
-    const err = await readPdfBytes(
+    const pending = readPdfBytes(
       response,
       META,
       makeDeadline(30, 55),
       new AbortController().signal,
     ).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(30);
+    const err = await pending;
 
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.Timeout,
@@ -321,6 +342,7 @@ describe('createPdfParseMutex', () => {
   });
 
   it('rejects a queued waiter immediately on deadline expiry without stranding subsequent waiters', async () => {
+    vi.useFakeTimers();
     const mutex = createPdfParseMutex();
     const signal = new AbortController().signal;
 
@@ -328,7 +350,9 @@ describe('createPdfParseMutex', () => {
     const p2 = mutex.acquire(signal, makeDeadline(25, 55));
     const p3 = mutex.acquire(signal, makeDeadline(55_000));
 
-    const err2 = await p2.catch((e: unknown) => e);
+    const expired = p2.catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(25);
+    const err2 = await expired;
     expect(err2).toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
       message: expect.stringContaining('55 s call deadline'),

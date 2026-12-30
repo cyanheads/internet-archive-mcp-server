@@ -11,7 +11,6 @@ import {
   createMockContext,
   type FetchMockHarness,
   getEnrichment,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -20,6 +19,7 @@ import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.to
 import type { CallDeadline } from '@/services/call-deadline.js';
 import { expectLinearDoubling } from '../helpers/cpu-time.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 vi.mock('@/services/wayback/wayback-service.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services/wayback/wayback-service.js')>()),
@@ -465,7 +465,7 @@ describe('iaGetSnapshot', () => {
     const limited = serviceUnavailable('Availability API returned HTTP 429 (rate limited).', {
       reason: 'availability_unavailable',
       status: 429,
-      retryAfter: '120',
+      retryAfter: 120,
       recovery: {
         hint: 'The Availability API is rate-limiting requests; wait 120 seconds before retrying.',
       },
@@ -480,7 +480,7 @@ describe('iaGetSnapshot', () => {
       message: 'Availability API returned HTTP 429 (rate limited).',
       data: {
         reason: 'content_fetch_failed',
-        retryAfter: '120',
+        retryAfter: 120,
         recovery: { hint: expect.stringContaining('wait 120 seconds') },
       },
     });
@@ -2798,7 +2798,7 @@ describe('iaGetSnapshot', () => {
       // A CommonMark parse reads the text back exactly: edge whitespace as character
       // references, each line break as a hard break, the blank line as one standing alone.
       expect(block.text).toBe(
-        `**Replay URL:** [${replay}](<${replay}>)\n**Resolved Timestamp:** 20150103131822 | **Status:** 200\n**Offset:** 0 | **Max Chars:** 50,000 | **Total Chars:** 89 — end of text\n\n---\n\n&#9;Title\t\tReserved Top Level DNS Names\\\n&#32;&#32;&#32;1. Introduction....1\\\nDomain\tLanguage\\\n\\\nEnd of text`,
+        `**Replay URL:** [${replay}](<${replay}>)\n**Resolved Timestamp:** 20150103131822 | **Status:** 200\n**Offset:** 0 | **Max Chars:** 50,000 | **Total Chars:** 89 — end of text\n\n---\n\n&#9;Title\t\tReserved Top Level DNS Names\\\n&#32;  1. Introduction....1\\\nDomain\tLanguage\\\n\\\nEnd of text`,
       );
     });
   });

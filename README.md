@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/internet-archive-mcp-server</h1>
   <p><b>Search the Wayback Machine and IA library (125M+ items), fetch archived snapshots, retrieve item metadata and full text via MCP. STDIO or Streamable HTTP.</b>
-  <div>7 Tools • 1 Item Resource • 1 Skill</div>
+  <div>8 Tools • 1 Item Resource • 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.8.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/internet-archive-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/internet-archive-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/internet-archive-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.8.2-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/internet-archive-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/internet-archive-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/internet-archive-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0%2B-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Find and compare archived web pages in the Wayback Machine. Search the Internet Archive library by keyword and metadata or inside full text across items, inspect an item’s files, read OCR text or open a scanned page to check a citation.
+Find and compare archived web pages in the Wayback Machine. Search the Internet Archive library by keyword and metadata or inside full text across items, inspect an item’s files, read OCR text or open a scanned page to check a citation. Search TV captions or radio transcripts for a phrase and open the matching segment in the Archive player.
 
 ### Tools
 
@@ -39,6 +39,7 @@ Find and compare archived web pages in the Wayback Machine. Search the Internet 
 | `ia_get_snapshot` | Fetch archived page or PDF content at a specific Wayback timestamp, with paging, or starting at a phrase's first match (`find`), and, with `include_links`, the page's links; with `as_archived`, read one capture as archived (including archived 4xx/5xx error pages), without following its redirect to another capture |
 | `ia_search_items` | Search the IA library (125M+ items) by keyword and metadata filters |
 | `ia_search_full_text` | Search inside the full text of OCR-indexed items across the IA library using Lucene syntax and metadata filters |
+| `ia_search_broadcasts` | Search TV captions and radio transcripts by phrase, air date and TV channel, with timed links when available |
 | `ia_get_item` | Retrieve item metadata (plus unmapped keys and optional user reviews), update time, file provenance and a paged file manifest |
 | `ia_get_text` | Read one scan by `leaf` or page through a text or caption file, optionally starting at a phrase’s first match (`find`) |
 | `ia_search_inside` | Find OCR matches in one volume and link each passage to its scan |
@@ -53,7 +54,7 @@ Item resource data is also reachable via `ia_get_item`.
 
 ### Agent skill
 
-The [`internet-archive-guide`](./skills/internet-archive-guide/SKILL.md) covers historical comparisons, cross-item full-text search, item identity, scan citations, and coverage checks. Plugin installs include it, and MCP clients can read it at `skill://internet-archive-guide/SKILL.md`.
+The [`internet-archive-guide`](./skills/internet-archive-guide/SKILL.md) covers historical comparisons, cross-item full-text search, broadcast clips, item identity, scan citations, and coverage checks. Plugin installs include it, and MCP clients can read it at `skill://internet-archive-guide/SKILL.md`.
 
 ## Capability reference
 
@@ -67,6 +68,7 @@ The [`internet-archive-guide`](./skills/internet-archive-guide/SKILL.md) covers 
 - `history` mode: list captures via the CDX API. Filter by date range (`from`/`to`), HTTP status (`status_filter`), and media type (`mimetype_filter`). A query no capture matches returns `snapshots: []` with a `notice` saying why: the Wayback Machine lists no captures of the URL (or none under its prefix or domain), none match the `from`, `to`, `status_filter`, and `mimetype_filter` sent (saying so when `from` is after `to`, which matches nothing until they are swapped or corrected), or none remain past the `resume_key`; the `resume_key` is kept when CDX sent one
 - Compare content by `digest`. A row’s `length` measures the compressed archive record in bytes, including headers, and can differ across captures of identical content. `statuscode` is omitted when unknown, is `-` for an unfiltered revisit, and reports the resolved status code for a revisit matched by a history filter or closest fallback
 - History defaults to `order: "oldest"`. For the last HTTP 200 capture by a given date, pass an exact URL, `order: "newest"`, `to`, `status_filter: "200"` and `limit: 1`; on exact-URL non-`urlkey` filtered queries, unchanged `warc/revisit` recaptures are included when their digest resolves unambiguously to the filter, so this recipe includes unchanged recaptures. Each collapsed run shows its first capture in the chosen order. For a wildcard, `newest` fails as `wildcard_url`
+- A redirect revisit can take the first slot in a time group. The server repeats the listing without confirmed mismatches up to twice. If `notice` warns of a gap, narrow the date range and check `collapse: "timestamp:14"` before citing a last capture
 - Pass the same `url` and the returned `resume_key` to continue. Server cursors retain order and filters for one hour and accept a different `limit`. An invalid cursor returns `invalid_resume_key` and a changed URL, order or filter returns `resume_key_conflict`. Exact URL cursors preserve the page boundary on a stable index
 - A raw CDX key carries no filters. Repeat `url`, `order`, `collapse`, `from`, `to`, `status_filter` and `mimetype_filter` as originally applied. The notice names the active fields if cursor storage fails. If CDX cannot supply a matching key, the notice says another capture was seen and how to restart. Raw paging can omit a boundary capture
 - In `history`, a trailing `*` lists a prefix (`example.com/docs/*` includes `/docs` and its descendants, while `example.com/docs*` also finds paths like `/docs-old`) and a leading `*.` lists a domain and its subdomains (`*.example.com`). Other stars are literal. Narrow a wide prefix or date range if it times out as `cdx_unavailable`
@@ -89,6 +91,7 @@ The [`internet-archive-guide`](./skills/internet-archive-guide/SKILL.md) covers 
 - Reports the capture Wayback served — `replay_url`, `resolved_timestamp` (from `replay_url`, or a valid 14-digit `Memento-Datetime` if served directly on a shorter timestamp), and `resolved_status` follow the replay's redirects, up to 10 on the Wayback Machine: Wayback's own redirect when the requested timestamp is not itself a capture, and an archived redirect (a capture of the site's own 3xx), which a `notice` names with its capture timestamp, status, and target, whether it is the capture requested or the nearest capture Wayback redirected the requested timestamp to
 - HTML becomes plain text. Block elements and `<br>` start lines, `<pre>` preserves spacing, and tabs separate table cells including empty cells. Nested table rows and block breaks within a cell keep their own lines. Inline tags add no space except at word boundaries beside links outside CJK text
 - Scripts, styles, comments, tags, ordinary `<template>` content and inline elements with their own `hidden` or `display:none` are removed. Declarative shadow roots and content hidden by stylesheets can remain. Other text types (plain text, JSON, XML, JavaScript) use the archived `id_` body with markup and line breaks intact. Archived PDFs (`application/pdf`, `application/x-pdf`, up to 25 MiB enforced on `Content-Length` and streamed bytes) are downloaded and extracted page by page directly from the served response in one Wayback request (for both `as_archived: false` and `true`) behind a single-flight abortable parse lock (isolated from HTML/text calls). Extracted PDF text carries `--- Page N ---` page-break markers on both surfaces, returns `page_count` (omitted on non-PDF captures; rendered as `**Pages:** N` in `content[]`), supports paging, `find`, and `include_links` (`links: []`, `total_links: 0`), and returns empty `text` with a no-text-layer `notice` naming `replay_url` for image-only PDFs; each continuation page re-downloads and re-parses the PDF. Images, archives, other binary types, and PDFs that exceed 25 MiB, are empty (0 bytes), password-protected (encrypted), or damaged fail without retry as `non_text_capture` naming the cause (and size when known) and `replay_url`
+- The PDF reader includes predefined CJK character maps. Response headers still have the request timeout. A PDF body uses the remaining call budget and can time out below 25 MiB. If it does, download the PDF from the replay URL in the error
 - The opening 4 MiB determine decoding. A byte-order mark, `Content-Type` or HTML `<meta>` takes precedence, then valid UTF-8, Wayback’s guess or windows-1252
 - `char_offset` starts a page in UTF-16 code units. `max_chars` defaults to `IA_MAX_SNAPSHOT_CHARS` (50,000) and is capped there. Large captures stream until the requested page or search is complete. `total_chars` and `total_links` cover the portion scanned. A later `<base href>` can change relative links, their distinct count and a relative `redirect_target`
 - While `has_more` is true, use the next `char_offset`, `url`, `timestamp` and options from the notice. A timeout after progress can yield a partial page. The offset advances by the text actually returned. An offset at or past a confirmed end returns empty text
@@ -111,7 +114,7 @@ The [`internet-archive-guide`](./skills/internet-archive-guide/SKILL.md) covers 
 - `sort` defaults to `downloads desc` (views). Pass `relevance` or `_score` (any case, bare, `desc`/`descending`, or `-` prefix) to sort by search relevance, normalized to `_score desc` with no undirected-field notice; ascending relevance forms (`relevance asc`, `_score asc`, `ascending`) are rejected locally as `invalid_query`. Use `relevance` for keyword queries and `downloads desc` for most viewed (relevance is meaningless with `*:*`). Also accepts comma-separated keys such as `date asc,titleSorter desc`, a colon (`downloads:DESC`), a minus prefix (`-downloads`) or `random`. Directions accept `asc`, `desc`, `ascending` and `descending`, case-insensitively. Any other bare field sorts ascending with a notice. Except under leading `random`, `identifier asc` breaks ties
 - Optional `metadata_fields` projects additional exact-case indexed fields via `fl[]` into per-row `other_metadata` (a null-prototype object, omitted on rows where no requested field is present). Entries are trimmed, blanks dropped, and deduplicated preserving first-seen order. Relays non-empty strings, finite numbers (e.g. `item_size`, `year`, `imagecount`, `files_count`), booleans, and non-empty primitive arrays; `description` converts from HTML to plain text via `descriptionToText` while other fields stay verbatim. Regular row fields (the 13 default fields plus `access_restricted` and `creator_count`) and disallowed names (`*`, `,`, whitespace, or `__proto__`) are omitted with a `notice`; requested fields absent from every row on a non-empty page (`items.length > 0`) are reported in `notice`. Preserved across automatic collection case-variant reruns. Use smaller `rows` when requesting long fields such as `description` or `notes`
 - `query` is at most 2,047 characters, the longest Advanced Search accepts; the filters count toward it, and a URL in the query must be quoted
-- `rows` defaults to 50. Page 1 serves requests above 2,500 at 2,500 by default, with a notice even for a short page. `truncated` signals more results after a clamp. Continue with `rows: 2500, page: 2` and keep the same page size
+- `rows` defaults to 50. `limit` is an alias. Send only one of the two. Page 1 serves requests above 2,500 at 2,500 by default, with a notice even for a short page. `truncated` signals more results after a clamp. Continue with `rows: 2500, page: 2` and keep the same page size
 - Advanced Search serves only the first 10,000 results, so `page × rows ≤ 10,000`
 - Responses report `total_found`, `page`, applied `rows`, the exact `effective_query` sent with filters, and the ordered `effective_sort` keys. Reuse `effective_query` without reapplying the filters. The notice distinguishes zero matches, reversed dates and a page past the end, alongside any sort, cap, or `metadata_fields` guidance
 - Each row carries `publicdate` (when the item became public, as Advanced Search returns it, e.g. `2014-10-24T16:15:43Z`, omitted when absent; `content[]` renders `**Public Date:**` after `**Date:**`), `volume` (`**Volume:**` after `**Public Date:**`), `language` (`**Language:**` after `**Volume:**`), and `access_restricted` (`true` only when `access-restricted-item` is `"true"`; `**Access Restricted:** true` after `**Collection:**`, item-level such as a lending library — download refusal is per file, see `private` in `ia_get_item`)
@@ -124,11 +127,28 @@ The [`internet-archive-guide`](./skills/internet-archive-guide/SKILL.md) covers 
 
 ### `ia_search_full_text` <sub>tool</sub>
 
-- Read-only, open-world tool (`Search Internet Archive Full Text`) that searches inside the full text of OCR-indexed items across the library via keyless `POST https://be-api.us.archive.org/ia-pub-fts-api` using `!L ` Lucene query syntax (`{ q, size, from, scroll: false }`). Sends one attempt (no retry) with redirects refused under the full call deadline `max(55 s, IA_REQUEST_TIMEOUT_MS)` (not capped at a shorter `IA_REQUEST_TIMEOUT_MS`)
-- Inputs: `query` (required, trimmed, nonblank; no 2,047-character cap; normalizes matched typographic double quotes and rejects unpaired trailing backslashes and ignored punctuation- or symbol-only terms using the same rules as `ia_search_items`), `mediatype` (optional; same ten canonical values and aliases as `ia_search_items`, blank unset), `collection` (optional; identifier or archive.org `/details/` URL; matched case-insensitively upstream), `year_from`/`year_to` (optional inclusive integers; items without an indexed year never match; an inverted range is sent and flagged when zero match), `limit` (default 10, cap 100; governed by `IA_CLAMP_LIMITS`, clamped with a notice by default), and `offset` (default 0; `offset + min(limit, 100) ≤ 10,000`, checked before clamping)
+- Read-only, open-world tool (`Search Internet Archive Full Text`) that searches inside the full text of OCR-indexed items across the library via keyless `POST https://be-api.us.archive.org/ia-pub-fts-api` using `!L ` Lucene query syntax (`{ q, size, from, scroll: false }`). Redirects are refused. An HTTP 500, 502, 503 or 504 within five seconds gets one retry after a second or the longer `Retry-After` delay if time permits. Both attempts share `max(55 s, IA_REQUEST_TIMEOUT_MS)`
+- Inputs: `query` (required, trimmed, nonblank; no 2,047-character cap; normalizes matched typographic double quotes and rejects unpaired trailing backslashes and ignored punctuation- or symbol-only terms using the same rules as `ia_search_items`), `mediatype` (optional; same ten canonical values and aliases as `ia_search_items`, blank unset), `collection` (optional; identifier or archive.org `/details/` URL; matched case-insensitively upstream), `year_from`/`year_to` (optional inclusive integers; items without an indexed year never match; an inverted range is sent and flagged when zero match), `limit` (alias `rows`, send only one, default 10, cap 100; governed by `IA_CLAMP_LIMITS`, clamped with a notice by default), and `offset` (default 0; `offset + min(limit, 100) ≤ 10,000`, checked before clamping)
 - Outputs: each hit is one indexed file, so a multi-volume item can appear in multiple rows. Returns `total_matches` (may exceed 10,000), optional `next_offset` (within the first 10,000 hits), and `hits[]` carrying `identifier`, optional `title`, `creator`, `date`, `collection`, `mediatype`, `language` and `publisher` (string or list, unwrapped to a string when single-valued), optional `file` derived as `<file_basename>_djvu.txt` only when the indexed filename ends in `_hocr_searchtext.txt.gz` or `_abbyy.gz` (unverified against the item manifest), and `snippets[]` with paired `{{{` / `}}}` highlight markers removed (empty when absent). Collections exclude `fav-` entries. A hit does not establish download access. A `notice` reports clamping, empty results (applied filters or an inverted year range), past-end offsets, reaching the 10,000-hit window while more matches exist, or `next_offset`
+- Set `include_counts: true` for the most frequent values across all matching files. `counts` can include `year`, `creator`, `subject`, `collection`, `language` and `mediatype`. Each group lists `values` in index order. `max_error` bounds the error of a listed count when known. `other_count` sums omitted buckets before `fav-` collections are filtered out. A file can count under several subjects or collections. Years reflect the selected range and exclude undated files. Missing groups or bounds are unknown
+- The index usually returns at most five snippets per file. A page notice flags hits with five. Narrow the phrase or search a readable volume with `ia_search_inside` or `ia_get_text` and `find` to locate more passages
 - Typed errors: `invalid_mediatype`, `page_limit_exceeded`, `invalid_query` (unpaired trailing backslash, ignored punctuation- or symbol-only term without the `*:*` filter-only hint, or HTTP 400 carrying JSON `user_message.text`, collapsed to one line up to 500 characters), and `search_unavailable` (HTTP 429, 5xx, refused 3xx redirect, 4xx/400 without `user_message.text`, timeout/call deadline, network error, HTML or malformed JSON, `timed_out: true`, or a hit without a valid identifier)
 - Restricted volumes can surface snippets even when `ia_search_inside` or `ia_get_text` returns `download_forbidden`. For one item try `identifier:"polksseattleking0000vari" AND "Fremont Seattle Public Library"~5` with the item’s bare identifier and your own terms. A snippet cannot establish the scan number. An unverified `file` missing from the manifest, or a file of the wrong format for the requested read, fails as `invalid_file`
+
+---
+
+### `ia_search_broadcasts` <sub>tool</sub>
+
+Search TV captions for a phrase on a channel in a particular year.
+
+```json
+{"query":"\"endangerment finding\"","channel":"CSPAN","date_from":"2017","date_to":"2017","sort":"date:asc"}
+```
+
+- `medium` defaults to `tv`. For radio transcripts, set `medium: "radio"` and omit `channel`. The inclusive dates accept `YYYY`, `YYYY-MM` or `YYYY-MM-DD`. Sort by `relevance` (default), `date:asc` or `date:desc`
+- Each hit includes an item `identifier` and `snippets`. When available, `title`, `channel`, `date`, `start_seconds` and `clip_url` locate the recording. Radio offsets can be fractional. Check the recording before attributing a quote
+- Start at `page: 1` with `limit` (alias `rows`, default 10, maximum 100). Use one spelling. Follow `next_page` with the same effective size even after a short or empty page. The index can report more matches in `total_found` than it returns across all pages. Check `notice` for gaps. Pages must fit within the first 10,000 matches
+- A query consisting only of an ignored symbol such as `÷` fails as `invalid_query` even without filters. Correct rejected filters or paging with the hints for `invalid_channel`, `invalid_date_range`, `invalid_query`, `limit_over_cap` and `page_limit_exceeded`. An unavailable index or unreadable reply returns `search_unavailable`
 
 ---
 
@@ -197,7 +217,7 @@ Internet Archive-specific:
 
 Agent-friendly output:
 
-- Search pages report their applied size and total. Follow `resume_key` for history, `next_offset` for full-text search and BookReader OCR matches, the next `file_offset` for manifests, and `review_offset` for reviews
+- Search pages report their applied size and total. Follow `resume_key` for history, `next_page` for broadcasts, `next_offset` for full-text search and BookReader OCR matches, the next `file_offset` for manifests, and `review_offset` for reviews
 - Typed error reasons with recovery hints so callers can retry, correct a filter, or recover an expired continuation without parsing error messages
 - Structured file manifests — `ia_get_item` returns file-level metadata (format, size, URL, and for audio and video the track title, number, and duration) and a `format` filter, so agents can pick the right file without paging through thumbnails
 
@@ -245,9 +265,9 @@ All configuration is validated at startup via Zod schemas in `src/config/server-
 | `OTEL_ENABLED` | Enable OpenTelemetry instrumentation | `false` |
 | `MCP_USAGE_REPORTING` | **Off unless set to `true`.** Opt in to a daily summary of tool-call counts, failure types, and latency, sent to the server's author. Never includes argument values, results, or error messages. Respects `DO_NOT_TRACK`. See [Usage reports](#usage-reports). | unset (off) |
 | `IA_USER_AGENT` | Custom User-Agent for IA API requests | `internet-archive-mcp-server/{version} (github.com/cyanheads/internet-archive-mcp-server)` |
-| `IA_REQUEST_TIMEOUT_MS` | Timeout for each upstream HTTP request in milliseconds, headers and body. A whole tool call or resource read ends within 55 s, or within this timeout when it is longer. `ia_search_full_text` and `ia_find_snapshots` history use the full call deadline (`max(55 s, IA_REQUEST_TIMEOUT_MS)`) when this timeout is shorter. A positive integer — anything else fails startup | `30000` |
+| `IA_REQUEST_TIMEOUT_MS` | Positive integer in milliseconds for request headers and body. CDX history, full-text and broadcast searches, and PDF bodies after the replay headers use the remaining call budget of `max(55 s, IA_REQUEST_TIMEOUT_MS)`. Invalid values fail startup | `30000` |
 | `IA_MAX_SNAPSHOT_CHARS` | Default and maximum characters per `ia_get_text` and `ia_get_snapshot` page (a larger `max_chars` is served at it). A positive integer — anything else fails startup | `50000` |
-| `IA_CLAMP_LIMITS` | Set `false` to advertise and enforce maxima of 2,500 search rows, 100 full-text search hits (default 10), 3,000 files, 10,000 history rows and 2,000 OCR matches. The default discloses clamping in a notice. Later `ia_search_items` pages always reject oversized `rows`. `ia_get_item.max_reviews` is uncapped and unaffected | `true` |
+| `IA_CLAMP_LIMITS` | Set `false` to advertise and enforce maxima of 2,500 search rows, 100 full-text or broadcast search hits (default 10), 3,000 files, 10,000 history rows and 2,000 OCR matches. The default discloses clamping in a notice. Later `ia_search_items` and `ia_search_broadcasts` pages reject oversized page sizes. `ia_get_item.max_reviews` is uncapped and unaffected | `true` |
 | `IA_ALLOW_OMITTED_TIMESTAMP` | Set `false` to require `timestamp` in `ia_get_snapshot`. A blank string still selects the replay URL’s timestamp or latest 2xx-preferring capture | `true` |
 
 See [`.env.example`](./.env.example) for the full list of optional overrides.
@@ -262,7 +282,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+). Large replay scans can use a private, temporary SQLite database. Provide writable temporary space for the server process. The database closes at the end of the read.
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+). Large replay scans can use a private, temporary SQLite database. Provide writable temporary space for the server process. The database closes at the end of the read.
 
 - **Clone and install:**
 
@@ -306,11 +326,11 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 |:----------|:--------|
 | `src/index.ts` | `createApp()` entry point — registers tools, resource, and inits services. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`, including `ia-search-full-text.tool.ts`) and shared helpers (`search-filters.ts`, `labelled-field.ts`, `page-size.ts`). Seven tools across Wayback and IA library. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`, including `ia-search-full-text.tool.ts`) and shared helpers (`search-filters.ts`, `labelled-field.ts`, `page-size.ts`). Eight tools across Wayback, library items and broadcasts. |
 | `src/mcp-server/resources` | Resource definitions. `ia://item/{identifier}` item metadata resource. |
 | `src/services/wayback` | `WaybackService` — replay, Availability API, and CDX API client (with revisit digest resolution and `%2A` query encoding), bounded archived PDF text extraction (`pdf-snapshot.ts`), archived-page charset decoding, timestamp parsing, and Wayback capture URL reading (including the targets of a page's links). |
 | `src/services` | Shared modules: HTML-to-text extraction (archived pages and item descriptions), the `find` phrase matcher (`ia_get_text` and `ia_get_snapshot`), typographic double-quote normalization (`normalize-quotes.ts`), upstream error classification, the per-call deadline. |
-| `src/services/archive-search` | `ArchiveSearchService` — Solr Advanced Search, Full-Text Search (`full-text.ts`), ignored-term detection, and case-insensitive identifier lookup. |
+| `src/services/archive-search` | `ArchiveSearchService` — Solr Advanced Search, Full-Text Search (`full-text.ts`), TV and radio search (`broadcasts.ts`), shared query checks, and case-insensitive identifier lookup. |
 | `src/services/archive-metadata` | `ArchiveMetadataService` reads metadata, file manifests, BookReader matches, verified scan text and paged text downloads. |
 | `tests/` | Unit and integration tests mirroring `src/`. |
 

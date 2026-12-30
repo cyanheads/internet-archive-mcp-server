@@ -21,19 +21,9 @@ export function statusOf(err: unknown): number | undefined {
   return typeof status === 'number' ? status : undefined;
 }
 
-/**
- * How long a rate-limited caller should wait, from a `Retry-After` value when one was sent:
- * delta-seconds, or an HTTP-date still in the future. Anything else — a fractional or
- * negative number, a past date, no header — falls back to several minutes.
- */
+/** The HTTP helper converts both Retry-After forms to whole seconds, including zero. */
 export function waitPhrase(retryAfter: unknown): string {
-  if (typeof retryAfter === 'string' && /^\d+$/.test(retryAfter.trim())) {
-    return `wait ${retryAfter.trim()} seconds`;
-  }
-  const until = typeof retryAfter === 'string' ? Date.parse(retryAfter) : Number.NaN;
-  return Number.isNaN(until) || until <= Date.now()
-    ? 'wait several minutes'
-    : `wait until ${new Date(until).toUTCString()}`;
+  return typeof retryAfter === 'number' ? `wait ${retryAfter} seconds` : 'wait several minutes';
 }
 
 /**

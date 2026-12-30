@@ -14,10 +14,10 @@ import {
   createFetchMock,
   createInMemoryStorage,
   type FetchMockResponder,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const config = vi.hoisted(() => ({ requestTimeoutMs: 30_000 }));
 vi.mock('@/config/server-config.js', async (importOriginal) => {
@@ -314,6 +314,16 @@ describe('IA_REQUEST_TIMEOUT_MS=10000', () => {
 
 describe('IA_REQUEST_TIMEOUT_MS=30000 (default)', () => {
   withRequestTimeout(30_000);
+
+  it('bounds a hung second full-text POST by the time remaining after the first attempt and wait', async () => {
+    route(isFullText, inSequence(answerAfter(4_000, S503), hang));
+    const { result, elapsedMs } = await runTimed(() =>
+      runToolContract(iaSearchFullText, { query: 'smith' }),
+    );
+    expect(calls(isFullText)).toHaveLength(2);
+    expect(elapsedMs).toBe(55_000);
+    expect(errorOf(result).message).toContain('55 s call deadline');
+  });
 
   it('gives ia_search_full_text the full 55 s call deadline instead of 30 s, with one attempt', async () => {
     route(isFullText, answerAfter(45_000, FTS_EMPTY));

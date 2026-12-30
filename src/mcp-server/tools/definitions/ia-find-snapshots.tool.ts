@@ -52,6 +52,8 @@ function emptyPageNotice(query: FetchHistoryParams, page: CdxHistoryResult): str
   let why: string;
   if (page.resumeKey) {
     why = `This page holds no captures; pass this response's resume_key as resume_key for the next page.`;
+  } else if (page.unconfirmed) {
+    why = 'No matching captures could be confirmed on this page.';
   } else if (query.resumeKey) {
     why = 'No captures remain past this resume_key.';
   } else if (sent.length === 0) {
@@ -221,7 +223,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
           .describe('A single Wayback Machine snapshot record.'),
       )
       .describe(
-        'Snapshots matching the query: one in closest mode; in history mode, empty when CDX lists no capture that matches, with notice saying why.',
+        'Snapshots matching the query. In closest mode, one capture. An empty history page can mean no match or incomplete coverage. Check notice and resume_key.',
       ),
     resume_key: z
       .string()
@@ -247,7 +249,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       .string()
       .optional()
       .describe(
-        'Explains ignored fields, a closest result that may favor a 2xx capture over a nearer non-2xx one, why a history page is empty, omitted unresolved revisits, or original-capture-only coverage on filtered urlkey or wildcard listings. Check for capped limits, continuation steps, storage failures and possible gaps at wildcard or raw-key page boundaries.',
+        'Explains ignored fields, a closest result that may favor a 2xx capture over a nearer non-2xx one, why a history page is empty, unresolved revisits, incomplete time groups, or original-capture-only coverage on filtered urlkey or wildcard listings. Check for capped limits, continuation steps, storage failures and possible gaps at wildcard or raw-key page boundaries.',
       ),
   },
 

@@ -5,11 +5,12 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, timeout } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshots.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -823,6 +824,22 @@ describe('iaFindSnapshots', () => {
     });
 
     describe('collapse keys (#69)', () => {
+      it('keeps a padded collapse key after argument repair', async () => {
+        mockService.fetchHistory.mockResolvedValue(oneRecord);
+        const result = await runToolContract(iaFindSnapshots, {
+          url: 'example.com',
+          mode: 'history',
+          collapse: 'digest ',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(mockService.fetchHistory).toHaveBeenCalledWith(
+          expect.objectContaining({ collapse: 'digest' }),
+          expect.anything(),
+          CALL_DEADLINE,
+        );
+      });
+
       it.each([
         'timestamp:0',
         'timestamp:8',
@@ -856,7 +873,6 @@ describe('iaFindSnapshots', () => {
         'timestamp',
         'timestamp:',
         'timestamp:100',
-        'digest ',
         'timestamp:8,digest',
       ])('rejects collapse %j at the schema, before any lookup', async (collapse) => {
         const result = await runToolContract(iaFindSnapshots, {
@@ -896,6 +912,8 @@ describe('iaFindSnapshots', () => {
       it.each([
         ['application/pdf', 'application/pdf', 'application/pdf'],
         ['Application/PDF', 'Application/PDF', 'application/pdf'],
+        ['leading whitespace', ' application/pdf', 'application/pdf'],
+        ['a trailing line break', 'application/pdf\n', 'application/pdf'],
         ['image/svg+xml', 'image/svg+xml', 'image/svg+xml'],
         ['application/vnd.ms-excel', 'application/vnd.ms-excel', 'application/vnd.ms-excel'],
         ['unk', 'unk', 'unk'],
@@ -943,8 +961,6 @@ describe('iaFindSnapshots', () => {
         ['a wildcard subtype', 'application/*'],
         ['a second "/"', 'text/html/x'],
         ['inner whitespace', 'application/ pdf'],
-        ['leading whitespace', ' application/pdf'],
-        ['a trailing line break', 'application/pdf\n'],
         ['256 characters', `${LONGEST}b`],
       ])('rejects %s at the schema, before any lookup', async (_label, mimetype_filter) => {
         const result = await runToolContract(iaFindSnapshots, {

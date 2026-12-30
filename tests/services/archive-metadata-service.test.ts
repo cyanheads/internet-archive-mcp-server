@@ -13,7 +13,7 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError, notFound } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { createInMemoryStorage, createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import fc from 'fast-check';
+import * as fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { firstTextBlock } from '../helpers/first-text-block.js';
 
@@ -766,7 +766,7 @@ describe('ArchiveMetadataService.getItem string-or-list parse', () => {
   it('maps any JSON in every relayed key to output the ia_get_item schema accepts and format() renders', async () => {
     const keys = Object.keys(RELAYED_KEYS);
     await fc.assert(
-      fc.asyncProperty(
+      fc.property(
         fc.dictionary(fc.constantFrom(...keys), fc.jsonValue({ maxDepth: 2 }), { maxKeys: 6 }),
         async (metadata) => {
           const mapped = await metadataFor({ ...metadata, imagecount: '3' });
@@ -1361,7 +1361,7 @@ describe('ArchiveMetadataService.getItem file manifest', () => {
       fc.jsonValue({ maxDepth: 1 }),
     );
     await fc.assert(
-      fc.asyncProperty(fc.array(entry, { maxLength: 8 }), async (entries) => {
+      fc.property(fc.array(entry, { maxLength: 8 }), async (entries) => {
         const files = await filesFor(entries);
         for (const { downloadUrl, private: hidden, ...fields } of files) {
           expect(downloadUrl).toMatch(/^https:\/\/archive\.org\/download\/an-item\/./);

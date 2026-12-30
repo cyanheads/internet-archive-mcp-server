@@ -5,12 +5,13 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MEDIATYPES } from '@/mcp-server/tools/search-filters.js';
 import { stripHighlightMarkers } from '@/services/archive-search/full-text.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 vi.mock('@/services/archive-search/archive-search-service.js', () => ({
   getArchiveSearchService: vi.fn(),
@@ -107,6 +108,13 @@ describe('iaSearchFullText schema and metadata', () => {
       code: JsonRpcErrorCode.InvalidParams,
       data: { reason: 'invalid_arguments' },
     });
+    expect(mockService.searchFullText).not.toHaveBeenCalled();
+  });
+
+  it.each(['include_counts', 'unknown'])('rejects invalid %s before HTTP', async (field) => {
+    const result = await runToolContract(iaSearchFullText, { query: 'smith', [field]: 'yes' });
+    expect(errorOf(result).data.reason).toBe('invalid_arguments');
+    expect(contentText(result)).toContain(field);
     expect(mockService.searchFullText).not.toHaveBeenCalled();
   });
 
@@ -268,6 +276,11 @@ describe('iaSearchFullText window limit and pageSize ordering', () => {
         properties: Record<string, { maximum?: number }>;
       };
       expect(schema.properties.limit?.maximum).toBe(100);
+      expect(schema.properties).not.toHaveProperty('rows');
+      const input = { query: 'smith', rows: 101 };
+      const rejected = await runToolContract(freshTool, input);
+      expect(errorOf(rejected).data.reason).toBe('invalid_arguments');
+      expect(contentText(rejected)).toContain('Request at most 100 per call.');
     } finally {
       vi.unstubAllEnvs();
       vi.resetModules();

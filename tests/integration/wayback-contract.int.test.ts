@@ -18,7 +18,6 @@ import {
   createInMemoryStorage,
   createMockContext,
   type FetchMockResponder,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline, logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -27,6 +26,7 @@ import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshot
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { initWaybackService } from '@/services/wayback/wayback-service.js';
 import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 import { buildTestPdf } from '../helpers/test-pdf.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
@@ -646,7 +646,7 @@ describe('ia_find_snapshots closest mode', () => {
         message: expect.stringMatching(FALLBACK_MESSAGE),
         data: {
           reason: 'cdx_unavailable',
-          retryAfter: '60',
+          retryAfter: 60,
           recovery: { hint: expect.stringMatching(/rate-limiting.*wait 60 seconds.*history mode/) },
         },
       },
@@ -2369,7 +2369,7 @@ describe('ia_get_snapshot', () => {
         ),
         data: {
           reason: 'content_fetch_failed',
-          retryAfter: '120',
+          retryAfter: 120,
           recovery: { hint: expect.stringMatching(/wait 120 seconds, then list captures/) },
         },
       },
@@ -7079,7 +7079,7 @@ describe('as_archived reads archived 4xx/5xx error pages (#123)', () => {
         code: JsonRpcErrorCode.ServiceUnavailable,
         data: {
           reason: 'content_fetch_failed',
-          retryAfter: '42',
+          retryAfter: 42,
           recovery: { hint: expect.stringContaining('wait 42 seconds') },
         },
       },
@@ -7328,6 +7328,154 @@ describe('as_archived reads archived 4xx/5xx error pages (#123)', () => {
         expect(calls(isReplay)).toHaveLength(1);
       },
     );
+
+    const readPdf = (args: Record<string, unknown> = {}, signal?: AbortSignal) =>
+      runToolContract(
+        iaGetSnapshot,
+        { url: PDF_URL, timestamp: PDF_TS, ...args },
+        signal && { context: { signal } },
+      );
+
+    it('keeps the request timeout for PDF URLs awaiting headers', async () => {
+      routeReplay(hang);
+      const result = await runWithRetries(() => readPdf());
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'content_fetch_failed' } },
+      });
+      expect(contentText(result)).toContain('timed out after 30 s');
+      expect(calls(isReplay)).toHaveLength(1);
+    });
+
+    it('reads, finds and pages a predefined Japanese CMap alongside Latin text', async () => {
+      const bytes = buildTestPdf([['Hello ASCII', { shiftJisHex: '93FA967B8CEA836583588367' }]]);
+      routeReplay(
+        () =>
+          new Response(new Uint8Array(bytes), { headers: { 'content-type': 'application/pdf' } }),
+      );
+      const complete = await readPdf();
+      expect(complete.structuredContent).toMatchObject({
+        text: '--- Page 1 ---\nHello ASCII\n日本語テスト',
+        total_chars: 33,
+        has_more: false,
+      });
+      expect(contentText(complete)).toContain('日本語テスト');
+      const found = await readPdf({ find: '日本語', max_chars: 3 });
+      expect(found.structuredContent).toMatchObject({
+        text: '日本語',
+        match_offset: 27,
+        char_offset: 27,
+        has_more: true,
+      });
+      expect(contentText(found)).toContain('**Match Offset:** 27');
+      expect(contentText(found)).toContain('日本語');
+      const last = await readPdf({ char_offset: 30, max_chars: 3 });
+      expect(last.structuredContent).toMatchObject({ text: 'テスト', has_more: false });
+      expect(contentText(last)).toContain('テスト');
+      const beyond = await readPdf({ char_offset: 34 });
+      expect(beyond.structuredContent).toMatchObject({
+        text: '',
+        total_chars: 33,
+        has_more: false,
+      });
+      expect(contentText(beyond)).toContain('33');
+      expect(calls(isReplay)).toHaveLength(4);
+    });
+
+    const delayedPdf = (mediaType: string, status: number, length?: string) => (request: Request) =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            const timer = setTimeout(() => {
+              controller.enqueue(buildTestPdf([['Slow PDF']]));
+              controller.close();
+            }, 35_000);
+            request.signal.addEventListener('abort', () => {
+              clearTimeout(timer);
+              controller.error(request.signal.reason);
+            });
+          },
+        }),
+        {
+          status,
+          headers: {
+            'content-type': mediaType,
+            'memento-datetime': 'Wed, 01 Jan 2020 16:40:20 GMT',
+            ...(length && { 'content-length': length }),
+          },
+        },
+      );
+
+    it.each([
+      ['application/pdf', 200, false],
+      ['application/x-pdf; charset=binary', 503, true],
+    ] as const)(
+      'uses the remaining call budget for a slow %s body',
+      async (mediaType, status, asArchived) => {
+        vi.useFakeTimers();
+        routeReplay(delayedPdf(mediaType, status));
+        const pending = readPdf({ as_archived: asArchived });
+        await vi.advanceTimersByTimeAsync(35_000);
+        const result = await pending;
+        expect(result.structuredContent).toMatchObject({
+          text: '--- Page 1 ---\nSlow PDF',
+          resolved_status: String(status),
+        });
+        expect(contentText(result)).toContain('Slow PDF');
+        expect(calls(isReplay)).toHaveLength(1);
+      },
+    );
+
+    it.each([
+      ['16204711', '16,204,711 bytes'],
+      [undefined, 'size unknown'],
+    ] as const)(
+      'reports the served PDF and direct recovery at the shared deadline (length %s)',
+      async (length, size) => {
+        vi.useFakeTimers();
+        const target = PLAIN_URL.replace(PDF_TS, '20200101164100');
+        routeReplay(
+          inSequence(
+            answerAfter(10_000, UNAVAILABLE),
+            answerAfter(14_000, nearestCapture(target)),
+            delayedPdf('application/pdf', 200, length),
+          ),
+        );
+        const start = Date.now();
+        const pending = readPdf();
+        await vi.advanceTimersByTimeAsync(55_000);
+        const result = await pending;
+        expect(Date.now() - start).toBe(55_000);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            message: expect.stringContaining(size),
+            data: {
+              reason: 'content_fetch_failed',
+              recovery: { hint: expect.stringContaining(target) },
+            },
+          },
+        });
+        expect(contentText(result)).toContain('55 s call deadline');
+        expect(contentText(result)).toContain(size);
+        expect(contentText(result)).toContain(target);
+        expect(contentText(result)).toMatch(/download the PDF directly/i);
+        expect(calls(isReplay)).toHaveLength(3);
+      },
+    );
+
+    it('preserves caller cancellation during the extended PDF body read', async () => {
+      vi.useFakeTimers();
+      routeReplay(delayedPdf('application/pdf', 200));
+      const controller = new AbortController();
+      const pending = readPdf({}, controller.signal);
+      await vi.advanceTimersByTimeAsync(31_000);
+      controller.abort();
+      const result = await pending;
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.RequestCancelled },
+      });
+      expect(contentText(result)).toMatch(/abort|cancel/i);
+      expect(calls(isReplay)).toHaveLength(1);
+    });
 
     it('supports find, paging, and early stop on a PDF capture', async () => {
       routeReplay(

@@ -7,12 +7,12 @@ import {
   createFetchMock,
   createInMemoryStorage,
   createMockContext,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshots.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
 import { initWaybackService } from '@/services/wayback/wayback-service.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const record = vi.hoisted(() => vi.fn());
 vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => {
@@ -477,4 +477,133 @@ it('resolves exact-URL revisits and surfaces unresolved notices on both structur
   expect(rendered).toContain('**Status:** 200');
   expect(rendered).toContain('**MIME:** warc/revisit');
   expect(rendered).toContain('1 revisit capture could not be resolved');
+});
+
+const columns = ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'];
+const redirect = ['20190101000000', url, '302', 'text/plain', 'REDIRECT'];
+const hidden = ['20200101110000', url, '200', 'text/html', 'BODY'];
+const leading = [timestamp, url, '-', 'warc/revisit', 'REDIRECT'];
+const older = ['20191231220000', url, '200', 'text/html', 'BODY'];
+
+it('keeps a matching revisit as the group representative without another listing', async () => {
+  http.route({
+    match: () => true,
+    respond: () => Response.json([columns, [timestamp, url, '-', 'warc/revisit', 'BODY'], older]),
+  });
+  const result = await history({ status_filter: '200', order: 'newest', limit: 1 })({});
+  expect(result.structuredContent).toMatchObject({
+    snapshots: [{ timestamp, statuscode: '200', mimetype: 'warc/revisit' }],
+  });
+  expect(text(result)).toContain(timestamp);
+  expect(http.calls).toHaveLength(1);
+});
+
+it.each([
+  { status_filter: '200' },
+  { mimetype_filter: 'text/html' },
+  { status_filter: '200', mimetype_filter: 'text/html' },
+])(
+  'recovers a later match in a collapsed group and resumes at the next day for %o',
+  async (filter) => {
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        const params = new URL(request.url).searchParams;
+        const filters = params.getAll('filter');
+        if (filters.includes('digest:REDIRECT')) return Response.json([columns, redirect]);
+        if (params.get('to') === older[0]) return Response.json([columns, older]);
+        if (filters.includes('!digest:REDIRECT')) {
+          return Response.json([columns, [hidden[0], url, '-', 'warc/revisit', 'BODY'], older]);
+        }
+        return Response.json([columns, leading, older]);
+      },
+    });
+    const page = history({ limit: 1 });
+    const first = await page({ ...filter, order: 'newest', to: '20200101' });
+    const data = iaFindSnapshots.output.parse(first.structuredContent);
+    expect(data.snapshots).toMatchObject([
+      { timestamp: '20200101110000', statuscode: '200', mimetype: 'warc/revisit' },
+    ]);
+    expect(text(first)).toContain('20200101110000');
+    expect(data.resume_key).toBeTruthy();
+    const retry = new URL(http.calls[2]!.request.url).searchParams;
+    expect(retry.get('sort')).toBe('reverse');
+    expect(retry.get('collapse')).toBe('timestamp:8');
+    expect(retry.get('to')).toBe('20200101');
+    const second = await page({ resume_key: data.resume_key });
+    expect(second.structuredContent).toMatchObject({
+      snapshots: [{ timestamp: '20191231220000' }],
+    });
+    expect(second.structuredContent).not.toHaveProperty('resume_key');
+  },
+);
+
+it('excludes only known mismatches across successive rounds and keeps the original filter', async () => {
+  http.route({
+    match: () => true,
+    respond: (r) => {
+      const filters = new URL(r.url).searchParams.getAll('filter');
+      if (filters.some((f) => f.startsWith('digest:'))) {
+        return Response.json([columns, redirect, [...redirect.slice(0, 4), 'OTHER']]);
+      }
+      const excluded = filters.find((f) => f.startsWith('!digest:'));
+      if (excluded?.includes('OTHER') && excluded.includes('REDIRECT'))
+        return Response.json([columns, hidden]);
+      return Response.json([columns, excluded ? [...leading.slice(0, 4), 'OTHER'] : leading]);
+    },
+  });
+  const result = await history({ status_filter: '200', collapse: 'timestamp:4' })({});
+  expect(result.structuredContent).toMatchObject({ snapshots: [{ timestamp: '20200101110000' }] });
+  expect(text(result)).toContain('20200101110000');
+  const last = new URL(http.calls.at(-1)!.request.url).searchParams;
+  expect(last.getAll('filter')).toContain('statuscode:(200|-)');
+  expect(last.get('collapse')).toBe('timestamp:4');
+});
+
+it.each([true, false])(
+  'discloses a failed refill without losing verified rows (has match %s)',
+  async (hasMatch) => {
+    http.route({
+      match: () => true,
+      respond: (r) => {
+        const filters = new URL(r.url).searchParams.getAll('filter');
+        if (filters.includes('digest:REDIRECT')) return Response.json([columns, redirect]);
+        if (filters.includes('!digest:REDIRECT')) return new Response(null, { status: 429 });
+        return Response.json([columns, leading, ...(hasMatch ? [older] : [])]);
+      },
+    });
+    const result = await history({ status_filter: '200', order: 'newest' })({});
+    const data = iaFindSnapshots.output.parse(result.structuredContent);
+    expect(data.snapshots.map((row) => row.timestamp)).toEqual(hasMatch ? ['20191231220000'] : []);
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining('may hide matching captures'),
+    });
+    expect(text(result)).toContain('may hide matching captures');
+    expect(text(result)).not.toContain('No captures of this URL match');
+    expect(http.calls).toHaveLength(3);
+  },
+);
+
+it('stops after two replacement listings and warns when a third mismatch still leads the group', async () => {
+  const digests = ['FIRST', 'SECOND', 'THIRD'];
+  let listings = 0;
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      if (filters.some((f) => f.startsWith('digest:'))) {
+        return Response.json([columns, [...redirect.slice(0, 4), digests[listings - 1]]]);
+      }
+      const digest = digests[listings++];
+      if (!digest) throw new Error('Unexpected fourth listing');
+      return Response.json([columns, [...leading.slice(0, 4), digest], older]);
+    },
+  });
+  const result = await history({ status_filter: '200', order: 'newest' })({});
+  expect(listings).toBe(3);
+  expect(result.structuredContent).toMatchObject({
+    snapshots: [{ timestamp: '20191231220000' }],
+    notice: expect.stringContaining('may hide matching captures'),
+  });
+  expect(text(result)).toContain('may hide matching captures');
 });

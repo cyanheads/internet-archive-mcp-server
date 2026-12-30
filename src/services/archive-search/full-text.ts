@@ -147,7 +147,78 @@ function readSnippets(highlight: unknown): string[] {
     .map(stripHighlightMarkers);
 }
 
+const count = z.int().nonnegative();
+const group = z
+  .object({
+    values: z
+      .array(
+        z
+          .object({
+            value: z.string().describe('Indexed value, including years as strings.'),
+            count: count.describe('Matching indexed files with this value.'),
+          })
+          .describe('One value and its reported file count.'),
+      )
+      .describe('Most frequent values in index order. One file may contribute to several counts.'),
+    other_count: count
+      .optional()
+      .describe(
+        'Sum for buckets the index omitted, before personal collections are filtered. May exceed total_matches.',
+      ),
+    max_error: count
+      .optional()
+      .describe('Upper bound on the error of a listed count when known. Zero means exact.'),
+  })
+  .optional();
+
+/** Query-wide counts use the same optional shape for each indexed field. */
+export const fullTextCounts = z.object({
+  year: group.describe(
+    'Most frequent years after year_from and year_to filters. Files without an indexed year do not contribute.',
+  ),
+  creator: group.describe('Indexed creators.'),
+  subject: group.describe('Indexed subjects.'),
+  collection: group.describe('Indexed collections excluding personal favorites.'),
+  language: group.describe('Indexed language names.'),
+  mediatype: group.describe('Indexed media types.'),
+});
+
+const countFields = fullTextCounts.keyof().options;
+const bucket = z.object({ key: z.union([z.string().regex(NONBLANK), z.int()]), doc_count: count });
+
+/** One unusable aggregation must not hide the other groups or invalidate the hit page. */
+function readCounts(raw: unknown) {
+  if (!isRecord(raw)) return;
+  const counts: z.infer<typeof fullTextCounts> = {};
+  for (const field of countFields) {
+    const source = raw[field === 'language' ? 'top-languages' : `top-${field}`];
+    if (!isRecord(source) || !Array.isArray(source.buckets)) continue;
+    const values = [];
+    let valid = false;
+    for (const entry of source.buckets) {
+      const parsed = bucket.safeParse(entry);
+      if (!parsed.success) continue;
+      const { key, doc_count } = parsed.data;
+      if (typeof key === 'number' && field !== 'year') continue;
+      valid = true;
+      const value = String(key);
+      if (field === 'collection' && !withoutFavorites(value)) continue;
+      values.push({ value, count: doc_count });
+    }
+    if (!valid && source.buckets.length > 0) continue;
+    const other = count.safeParse(source.sum_other_doc_count);
+    const error = count.safeParse(source.doc_count_error_upper_bound);
+    counts[field] = {
+      values,
+      ...(other.success && { other_count: other.data }),
+      ...(error.success && { max_error: error.data }),
+    };
+  }
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
+
 const fullTextEnvelope = z.object({
+  aggregations: z.unknown().optional(),
   timed_out: z.boolean().optional(),
   hits: z.object({
     total: z.int().nonnegative(),
@@ -169,7 +240,11 @@ const fullTextEnvelope = z.object({
  * non-array `hits.hits`, and any hit lacking a nonblank `fields.identifier[0]` as
  * `search_unavailable`.
  */
-export function parseFullTextResponse(text: string, ctx: Context): FullTextSearchResult {
+export function parseFullTextResponse(
+  text: string,
+  ctx: Context,
+  includeCounts = false,
+): FullTextSearchResult {
   if (isHtmlPage(text)) {
     throw serviceUnavailable(
       `${FTS_UPSTREAM} returned an HTML page instead of JSON.`,
@@ -234,5 +309,6 @@ export function parseFullTextResponse(text: string, ctx: Context): FullTextSearc
       snippets: readSnippets(highlight),
     };
   });
-  return { hits, totalMatches: total };
+  const counts = includeCounts ? readCounts(checked.data.aggregations) : undefined;
+  return { hits, totalMatches: total, ...(counts && { counts }) };
 }

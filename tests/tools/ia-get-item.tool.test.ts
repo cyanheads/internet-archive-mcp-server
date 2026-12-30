@@ -10,12 +10,12 @@ import {
   createFetchMock,
   createInMemoryStorage,
   createMockContext,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import type { CallDeadline } from '@/services/call-deadline.js';
 import { firstTextBlock } from '../helpers/first-text-block.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -892,7 +892,7 @@ describe('iaGetItem', () => {
       ['an ftp URL', 'ftp://example.org/l', 'ftp://example.org/l'],
       ['a URL with a line break', 'https://a.org/\nx', 'https://a.org/\\\nx'],
       ['Markdown syntax', '*CC* [x](y)', '\\*CC\\* \\[x\\](y)'],
-      ['a URL with a carriage return', 'https://a.org/\rx', 'https://a.org/\\\nx'],
+      ['a URL with a carriage return', 'https://a.org/\rx', 'https://a.org/&#13;x'],
     ])('renders a license value that is %s once, escaped', (_label, licenseurl, rendered) => {
       expect(render({ licenseurl })).toBe(
         `# x\n**Identifier:** x\n**License:** ${rendered}\n\n**Files (0):**`,
@@ -1565,7 +1565,7 @@ describe('iaGetItem', () => {
       expect(result.structuredContent).toMatchObject({ source, notes });
       // `\<` and `\&` read back as `<` and `&`, `&#32;` as a space, a trailing `\` as a line break.
       expect(contentText(result)).toBe(
-        '# x\n**Identifier:** x\n**Source:** Mics \\<b>AKG\\</b> \\&gt; DAT  (2 runs)   x\n\n**Notes:** Issued as \\&lt;i\\&gt;Carlstadt progress\\&lt;/i\\&gt;.\\\n&#32;&#32;Indented  line&#32;\\\n\\\nlast\n\n**Files (0):**',
+        '# x\n**Identifier:** x\n**Source:** Mics \\<b>AKG\\</b> \\&gt; DAT  (2 runs)   x\n\n**Notes:** Issued as \\&lt;i\\&gt;Carlstadt progress\\&lt;/i\\&gt;.\\\n&#32; Indented  line&#32;\\\n\\\nlast\n\n**Files (0):**',
       );
     });
 

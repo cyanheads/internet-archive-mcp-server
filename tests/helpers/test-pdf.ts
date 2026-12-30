@@ -8,8 +8,17 @@ function escapePdfString(text: string): string {
  * Build a valid multi-page PDF 1.4 buffer with exact xref offsets.
  * Each page entry is an array of lines; `[]` creates an empty (no-text) page.
  */
-export function buildTestPdf(pages: readonly (readonly string[])[]): Uint8Array {
+export function buildTestPdf(
+  pages: readonly (readonly (string | { shiftJisHex: string })[])[],
+): Uint8Array {
   const objects: string[] = ['', '', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+  // Unembedded CID font with a named encoding and no ToUnicode table.
+  objects.push(
+    '<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiKakuGo-W5 /Encoding /90ms-RKSJ-H /DescendantFonts [5 0 R] >>',
+  );
+  objects.push(
+    '<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiKakuGo-W5 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> >>',
+  );
   const pageIds: number[] = [];
 
   for (const lines of pages) {
@@ -17,10 +26,13 @@ export function buildTestPdf(pages: readonly (readonly string[])[]): Uint8Array 
     if (lines.length === 0) {
       objects.push('<< /Length 0 >>\nstream\n\nendstream');
     } else {
-      const ops = ['BT', '/F1 12 Tf', '72 720 Td', '14 TL'];
+      const ops = ['BT', '72 720 Td', '14 TL'];
       lines.forEach((line, index) => {
+        if (index > 0) ops.push('T*');
         ops.push(
-          index === 0 ? `(${escapePdfString(line)}) Tj` : `T* (${escapePdfString(line)}) Tj`,
+          typeof line === 'string'
+            ? `/F1 12 Tf (${escapePdfString(line)}) Tj`
+            : `/F2 12 Tf <${line.shiftJisHex}> Tj`,
         );
       });
       ops.push('ET');
@@ -30,7 +42,7 @@ export function buildTestPdf(pages: readonly (readonly string[])[]): Uint8Array 
     const pageId = objects.length + 1;
     pageIds.push(pageId);
     objects.push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${contentId} 0 R >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents ${contentId} 0 R >>`,
     );
   }
 

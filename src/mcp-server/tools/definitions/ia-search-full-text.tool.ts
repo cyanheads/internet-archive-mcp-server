@@ -15,6 +15,7 @@ import {
   MEDIATYPES,
 } from '@/mcp-server/tools/search-filters.js';
 import { getArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
+import { fullTextCounts } from '@/services/archive-search/full-text.js';
 import { startCallDeadline } from '@/services/call-deadline.js';
 
 /** Maximum hits per call. By default a larger request is served at this cap with a notice. */
@@ -35,6 +36,7 @@ export const iaSearchFullText = tool('ia_search_full_text', {
   description:
     'Search OCR-indexed books, periodicals, transcripts and other texts across the Internet Archive with Lucene syntax. Filter by media type, collection and publication year. Each hit represents one file, so an item can appear more than once. Returns total_matches, snippets without highlight markers and optional next_offset within the first 10,000 hits. Check collection, mediatype, language and publisher when present. A printdisabled item may still return snippets even when reading it fails as download_forbidden. Use identifier and optional file with ia_search_inside for scan links or ia_get_text with find for continuous text. Verify a derived filename with ia_get_item if invalid_file is returned.',
   annotations: { readOnlyHint: true, openWorldHint: true },
+  inputAliases: { rows: 'limit' },
 
   input: z.object({
     query: z
@@ -70,6 +72,12 @@ export const iaSearchFullText = tool('ia_search_full_text', {
       .describe(
         'Inclusive end year for the publication year filter (year:[from TO to]). Items without an indexed year never match a year filter.',
       ),
+    include_counts: z
+      .boolean()
+      .optional()
+      .describe(
+        'Return the most frequent years, creators, subjects, collections, languages and media types across all matching files when available (default false). Counts can be approximate.',
+      ),
     limit: pageSizeInput(LIMIT_CAP)
       .default(10)
       .describe(
@@ -86,6 +94,11 @@ export const iaSearchFullText = tool('ia_search_full_text', {
   }),
 
   output: z.object({
+    counts: fullTextCounts
+      .optional()
+      .describe(
+        'Counts across the filtered query, independent of pagination. Only requested and available groups are shown.',
+      ),
     total_matches: z
       .number()
       .describe(
@@ -145,7 +158,9 @@ export const iaSearchFullText = tool('ia_search_full_text', {
                   .string()
                   .describe('Raw OCR highlight snippet with paired highlight markers removed.'),
               )
-              .describe('Highlight snippets for this hit; empty when absent.'),
+              .describe(
+                'Selected highlights, usually at most five snippets per file. More passages may match. Empty when absent.',
+              ),
           })
           .describe('A single indexed-file hit.'),
       )
@@ -157,7 +172,7 @@ export const iaSearchFullText = tool('ia_search_full_text', {
       .string()
       .optional()
       .describe(
-        'Combined notices for limit clamping, empty results (naming applied filters or an inverted year range), past-end offsets, reaching the 10,000-hit window while more matches exist, or the next offset.',
+        'Combined notices for selected highlights, limit clamping, empty results (naming applied filters or an inverted year range), past-end offsets, reaching the 10,000-hit window while more matches exist, or the next offset.',
       ),
   },
 
@@ -237,6 +252,7 @@ export const iaSearchFullText = tool('ia_search_full_text', {
         collection,
         yearFrom: input.year_from,
         yearTo: input.year_to,
+        includeCounts: input.include_counts,
         limit,
         offset: input.offset,
       },
@@ -283,10 +299,16 @@ export const iaSearchFullText = tool('ia_search_full_text', {
       notices.push(`Pass offset ${nextOffset} for the next page.`);
     }
 
+    if (result.hits.some((hit) => hit.snippets.length === 5)) {
+      notices.push(
+        'At least one file returned five snippets. More passages may match. Add a term or a quoted phrase, or search a readable volume with ia_search_inside or ia_get_text with find.',
+      );
+    }
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
     return {
       total_matches: result.totalMatches,
+      ...(result.counts && { counts: result.counts }),
       ...(nextOffset !== undefined ? { next_offset: nextOffset } : {}),
       hits: result.hits,
     };
@@ -297,6 +319,18 @@ export const iaSearchFullText = tool('ia_search_full_text', {
       `**Total Matches:** ${result.total_matches} (${result.hits.length} shown)`,
     ];
     if (result.next_offset !== undefined) lines.push(`**Next Offset:** ${result.next_offset}`);
+    if (result.counts) {
+      lines.push('', '**Counts across matching files**');
+      for (const [field, group] of Object.entries(result.counts)) {
+        if (!group) continue;
+        lines.push('', `**${field}**`);
+        for (const { value, count } of group.values)
+          lines.push(`- ${escapeMarkdownInline(value)}: ${count}`);
+        if (!group.values.length) lines.push('- No values listed');
+        if (group.other_count !== undefined) lines.push(`- other_count: ${group.other_count}`);
+        if (group.max_error !== undefined) lines.push(`- max_error: ${group.max_error}`);
+      }
+    }
     lines.push('');
     for (const hit of result.hits) {
       pushItemHeading(lines, hit.title, hit.identifier, 2);

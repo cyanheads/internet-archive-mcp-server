@@ -1896,7 +1896,7 @@ describe('WaybackService upstream 5xx surfaces as a declared reason (#26)', () =
     const err = await upstreamError(503, { 'retry-after': '7' });
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.ServiceUnavailable,
-      data: { statusCode: 503, retryAfter: '7', errorSource: 'FetchHttpError' },
+      data: { statusCode: 503, retryAfter: 7, errorSource: 'FetchHttpError' },
     });
     expect(err.data?.reason).toBeUndefined();
   });
@@ -1938,7 +1938,7 @@ describe('WaybackService upstream 5xx surfaces as a declared reason (#26)', () =
     const err = (await buildService()
       .fetchHistory({ url: 'example.com' }, ctx)
       .catch((e: unknown) => e)) as McpError;
-    expect(err.data).toMatchObject({ reason: 'cdx_unavailable', retryAfter: '7' });
+    expect(err.data).toMatchObject({ reason: 'cdx_unavailable', retryAfter: 7 });
     expect(err.cause).toBe(limited);
 
     fetchWithTimeout.mockRejectedValueOnce(await upstreamError(501));
@@ -2105,7 +2105,7 @@ describe('WaybackService upstream 5xx surfaces as a declared reason (#26)', () =
     expect(err).toMatchObject({
       data: {
         reason: 'cdx_unavailable',
-        retryAfter: '120',
+        retryAfter: 120,
         recovery: { hint: expect.stringContaining('wait 120 seconds') },
       },
     });
@@ -2462,7 +2462,7 @@ describe('WaybackService.findClosest falls back to CDX when the Availability API
         data: {
           reason: 'availability_unavailable',
           status: 429,
-          retryAfter: '120',
+          retryAfter: 120,
           recovery: { hint: expect.stringMatching(/rate-limiting.*wait 120 seconds, then list/) },
         },
       });
@@ -2487,7 +2487,7 @@ describe('WaybackService.findClosest falls back to CDX when the Availability API
       data: {
         reason: 'availability_unavailable',
         status: 503,
-        retryAfter: '60',
+        retryAfter: 60,
         recovery: { hint: expect.stringMatching(/rate-limiting.*wait 60 seconds, then list/) },
       },
     });
@@ -2529,20 +2529,23 @@ describe('WaybackService.findClosest falls back to CDX when the Availability API
     });
   });
 
-  it('keeps a 5xx Retry-After when neither source was rate-limited', async () => {
-    fetchWithTimeout
-      .mockRejectedValueOnce(await upstreamError(503, { 'retry-after': '120' }))
-      .mockRejectedValueOnce(await upstreamError(503));
+  it.each([120, 0])(
+    'keeps a 5xx Retry-After of %i seconds when neither source was rate-limited',
+    async (seconds) => {
+      fetchWithTimeout
+        .mockRejectedValueOnce(await upstreamError(503, { 'retry-after': String(seconds) }))
+        .mockRejectedValueOnce(await upstreamError(503));
 
-    const err = (await lookup().catch((e: unknown) => e)) as McpError;
+      const err = (await lookup().catch((e: unknown) => e)) as McpError;
 
-    expect(err.data).toMatchObject({
-      reason: 'availability_unavailable',
-      status: 503,
-      retryAfter: '120',
-      recovery: { hint: expect.stringMatching(/^Retry later, or list nearby captures/) },
-    });
-  });
+      expect(err.data).toMatchObject({
+        reason: 'availability_unavailable',
+        status: 503,
+        retryAfter: seconds,
+        recovery: { hint: expect.stringMatching(/^Retry later, or list nearby captures/) },
+      });
+    },
+  );
 
   it('names the first rate-limited answer’s wait when both sources were rate-limited', async () => {
     fetchWithTimeout
@@ -2554,7 +2557,7 @@ describe('WaybackService.findClosest falls back to CDX when the Availability API
     expect(err.data).toMatchObject({
       reason: 'availability_unavailable',
       status: 429,
-      retryAfter: '120',
+      retryAfter: 120,
       recovery: { hint: expect.stringMatching(/wait 120 seconds, then list nearby captures/) },
     });
   });
@@ -2639,7 +2642,7 @@ describe('WaybackService.findClosest falls back to CDX when the Availability API
         data: {
           reason: 'availability_unavailable',
           status: 429,
-          retryAfter: '60',
+          retryAfter: 60,
           recovery: { hint: expect.stringMatching(/wait 60 seconds, then list nearby captures/) },
         },
       });
@@ -3302,7 +3305,7 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
     expect(result.notice).toBeUndefined();
   });
 
-  it('resolves unknown digests via at most one follow-up query, drops multi-status/non-matching revisits, and counts unresolved ones in notice', async () => {
+  it('looks up digests once per listing and excludes only confirmed mismatches before collapse', async () => {
     const D_EMPTY = '3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ';
     const D_301 = 'REDIRECTDIGEST000000000000000001';
     const D_MISSING = 'MISSINGDIGEST0000000000000000002';
@@ -3324,6 +3327,22 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
           ['20261019060338', P1, '302', 'unk', D_EMPTY],
           ['20261018060338', P1, '301', 'text/plain', D_EMPTY],
         ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, D_PDF, '953'],
+          ['20261216000000', '-', 'warc/revisit', P1, D_EMPTY, '512'],
+          ['20261215000000', '-', 'warc/revisit', P1, D_MISSING, '512'],
+        ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20261212011551', P1, '200', 'application/pdf', D_PDF],
+          ['20261019060338', P1, '302', 'unk', D_EMPTY],
+          ['20261018060338', P1, '301', 'text/plain', D_EMPTY],
+        ]),
       );
 
     const result = await buildService().fetchHistory(
@@ -3339,7 +3358,12 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
       createMockContext({ errors: iaFindSnapshots.errors }),
     );
 
-    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(4);
+    expect(
+      requestedUrl(2)
+        .searchParams.getAll('filter')
+        .filter((f) => f.startsWith('!digest:')),
+    ).toEqual([`!digest:${D_301}`]);
     const followUpParams = requestedUrl(1).searchParams;
     expect(followUpParams.get('fl')).toBe('timestamp,original,statuscode,mimetype,digest');
     expect(followUpParams.has('from')).toBe(false);
@@ -3485,6 +3509,27 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
     ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
   });
 
+  it('preserves typed cancellation during the replacement listing', async () => {
+    const controller = new AbortController();
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, ['20261218023517', '-', 'warc/revisit', P1, 'D_301', '500']]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, ['20261001000000', '301', 'text/html', P1, 'D_301', '90']]),
+      )
+      .mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(requestCancelled('aborted'));
+      });
+    await expect(
+      buildService().fetchHistory(
+        { url: P1, statusFilter: '200' },
+        createMockContext({ errors: iaFindSnapshots.errors, signal: controller.signal }),
+      ),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+  });
+
   it('preserves continuation when all rows drop on a page with a CDX resumeKey and continues cleanly on resume_key alone', async () => {
     const ctx = createMockContext({ errors: iaFindSnapshots.errors });
     const svc = buildService();
@@ -3505,6 +3550,8 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
           ['20261001000000', P1, '301', 'text/html', 'D_301'],
         ]),
       )
+      // Repeating without the redirect still yields a short page with a continuation.
+      .mockResolvedValueOnce(cdxResponse([CDX_HEADER, [], ['CDX_KEY_NEXT']]))
       // Page 2 via stored server cursor: resumes from CDX_KEY_NEXT with bound status_filter
       .mockResolvedValueOnce(
         cdxResponse([
@@ -3521,8 +3568,9 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
     const second = await svc.fetchHistory({ url: P1, limit: 1, resumeKey: first.resumeKey }, ctx);
     expect(second.records.map((r) => r.timestamp)).toEqual(['20261212011551']);
     expect(second.resumeKey).toBeUndefined();
-    expect(requestedUrl(2).searchParams.get('resumeKey')).toBe('CDX_KEY_NEXT');
-    expect(requestedUrl(2).searchParams.getAll('filter')).toEqual(['statuscode:(200|-)']);
+    expect(requestedUrl(2).searchParams.getAll('filter')).toContain('!digest:D_301');
+    expect(requestedUrl(3).searchParams.get('resumeKey')).toBe('CDX_KEY_NEXT');
+    expect(requestedUrl(3).searchParams.getAll('filter')).toEqual(['statuscode:(200|-)']);
   });
 
   it('counts raw pre-lookahead rows at lookahead.timestamp for digestResume and recovers storage fallback at raw lookaheadRawIndex', async () => {

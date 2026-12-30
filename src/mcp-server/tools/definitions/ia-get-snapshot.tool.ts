@@ -370,7 +370,7 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     {
       reason: 'content_fetch_failed',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Wayback was unreachable, slow, rate-limited or unable to supply the latest capture or its unmodified text. Also covers a PDF download or text extraction that does not finish within the call deadline, an incomplete search or unread page at the deadline (normally 55 s), a temporary storage failure or a required HTML attribute over 4,194,304 characters.',
+      when: 'Wayback was unreachable, slow, rate-limited or unable to supply the latest capture or its unmodified text. Even below 25 MiB a PDF download or extraction can exceed the call deadline (normally 55 s). Also covers an incomplete search or unread page at the deadline, a temporary storage failure or a required HTML attribute over 4,194,304 characters.',
       recovery: 'The Wayback Machine is temporarily unavailable; retry in a few seconds.',
     },
   ],

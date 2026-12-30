@@ -1,5 +1,5 @@
 /**
- * @fileoverview Archive Search service wrapping the Internet Archive Advanced Search (Solr) API.
+ * @fileoverview Internet Archive metadata, full-text and broadcast search.
  * @module services/archive-search/archive-search-service
  */
 
@@ -8,15 +8,14 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   invalidParams,
   type McpError,
+  requestCancelled,
   serviceUnavailable,
-  validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
 import type { CallDeadline } from '../call-deadline.js';
 import { descriptionToText } from '../html-text.js';
-import { normalizeQuotes } from '../normalize-quotes.js';
 import { stringOrList } from '../string-or-list.js';
 import {
   bodyReadError,
@@ -28,6 +27,7 @@ import {
   transportFailure,
   unansweredRequestError,
 } from '../upstream-errors.js';
+import { type BroadcastSearchParams, searchBroadcasts } from './broadcasts.js';
 import {
   FTS_ERROR_BODY_LIMIT,
   FTS_LUCENE_PREFIX,
@@ -37,8 +37,13 @@ import {
   parseFullTextResponse,
   readFtsUserMessage,
 } from './full-text.js';
-import { ignoredSearchTerm } from './ignored-search-term.js';
 import { languageSpellings } from './language-spellings.js';
+import {
+  dateBoundary,
+  prepareLuceneQuery,
+  solrEscape,
+  ADVANCED_UPSTREAM as UPSTREAM,
+} from './search-query.js';
 import type {
   FullTextSearchResult,
   IdentifierLookup,
@@ -52,9 +57,6 @@ import type {
 import { withoutFavorites } from './without-favorites.js';
 
 const SEARCH_BASE = 'https://archive.org/advancedsearch.php';
-
-/** How error messages name this upstream. */
-const UPSTREAM = 'Advanced Search';
 
 /**
  * Upstream error tags that blame the request rather than the service: an unsortable field, a
@@ -207,18 +209,6 @@ function descriptionMetadataValue(raw: unknown): string | string[] | undefined {
   return values.length > 0 ? values : undefined;
 }
 
-/**
- * A string value as the text of a Solr phrase ("value"), which it cannot close early. A
- * backslash and a `/` are escaped, since Advanced Search answers a bare `/` in a quoted
- * `identifier` or `collection` value with `[BACKEND_ERROR]` (`creator:"AC\/DC"` matches what
- * `creator:"AC/DC"` does); a double quote is sent as a space, since Advanced Search answers an
- * escaped one (`creator:"Flann O\"Brien"`) with `[BACKEND_ERROR]` and its analyzer splits
- * words at a quote anyway.
- */
-function solrEscape(value: string): string {
-  return value.replace(/[\\/]/g, '\\$&').replace(/"/g, ' ');
-}
-
 /** One word of a creator name: a run of letters (with their combining marks) or digits. */
 const NAME_WORD = /[\p{L}\p{M}\p{N}]+/gu;
 
@@ -293,79 +283,6 @@ function searchQuery(params: SearchParams, { from, to }: DateBounds, ctx: Contex
   );
 }
 
-/**
- * Validate a caller's Lucene query and parenthesize it ahead of ANDed filters: reject a trailing
- * odd run of backslashes, normalize matched typographic double quotes, reject ignored
- * punctuation- or symbol-only terms, and wrap `(<query>) AND <filters>` so top-level `OR` stays
- * scoped inside the filters.
- */
-function prepareLuceneQuery(
-  raw: string,
-  filters: string[],
-  upstream: typeof UPSTREAM | typeof FTS_UPSTREAM,
-  ctx: Context,
-  filterOnlyHint = '',
-): string {
-  const rawQuery = raw.trim();
-  if (endsInUnpairedBackslash(rawQuery)) {
-    throw invalidParams(
-      `query ends in a backslash that escapes nothing, which ${upstream} cannot parse.`,
-      { reason: 'invalid_query', ...ctx.recoveryFor('invalid_query') },
-    );
-  }
-  const query = normalizeQuotes(rawQuery);
-  const ignored = ignoredSearchTerm(
-    query,
-    filters.length > 0,
-    upstream === UPSTREAM ? 'advanced' : 'full-text',
-  );
-  if (ignored) {
-    throw invalidParams(
-      `${upstream} ignores the punctuation- or symbol-only term \u{201C}${ignored}\u{201D}.${filterOnlyHint}`,
-      { reason: 'invalid_query', ...ctx.recoveryFor('invalid_query') },
-    );
-  }
-  if (filters.length === 0) return query;
-  return `(${query}) AND ${filters.join(' AND ')}`;
-}
-
-/** Whether the text ends in an odd run of backslashes, scanned from the end without a regex. */
-function endsInUnpairedBackslash(text: string): boolean {
-  let run = 0;
-  for (let i = text.length - 1; i >= 0 && text[i] === '\\'; i--) run++;
-  return run % 2 === 1;
-}
-
-/**
- * Expand a real Gregorian year, month or date to the appropriate inclusive Solr bound.
- * Blank values leave that side unbounded; impossible dates fail before any HTTP request.
- */
-function dateBoundary(
-  value: string | undefined,
-  field: 'date_from' | 'date_to',
-  ctx: Context,
-): string {
-  const text = value?.trim();
-  if (!text) return '*';
-  const match = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(text);
-  const year = Number(match?.[1]);
-  const month = Number(match?.[2] ?? (field === 'date_from' ? 1 : 12));
-  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
-  const days = month === 2 ? (leap ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31;
-  const day = Number(match?.[3] ?? (field === 'date_from' ? 1 : days));
-  if (!match || month < 1 || month > 12 || day < 1 || day > days) {
-    throw validationError(
-      `${field} must be a real Gregorian date in YYYY, YYYY-MM, or YYYY-MM-DD format.`,
-      {
-        reason: 'invalid_date_range',
-        field,
-        ...ctx.recoveryFor('invalid_date_range'),
-      },
-    );
-  }
-  return `${match[1]}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-}
-
 /** A search's inclusive date bounds as `dateBoundary` expands them, `*` for an open side. */
 interface DateBounds {
   from: string;
@@ -400,6 +317,7 @@ export interface SearchParams {
 /** Parameters for the full-text search method. */
 export interface FullTextSearchParams {
   collection?: string | undefined;
+  includeCounts?: boolean | undefined;
   limit: number;
   mediatype?: string | undefined;
   offset: number;
@@ -408,11 +326,32 @@ export interface FullTextSearchParams {
   yearTo?: number | undefined;
 }
 
+/** The wait ends immediately on cancellation, including between a failed POST and this call. */
+function waitForSearchRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      clearTimeout(timer);
+      reject(requestCancelled('Full-Text Search was aborted.'));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort);
+      resolve();
+    }, delayMs);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
 export class ArchiveSearchService {
   private readonly headers: Record<string, string>;
 
   constructor(config: AppConfig, _storage: StorageService) {
     this.headers = { 'User-Agent': getUserAgent(config.mcpServerVersion) };
+  }
+
+  /** Search TV and radio captions with the same Archive user agent. */
+  searchBroadcasts(params: BroadcastSearchParams, ctx: Context, deadline: CallDeadline) {
+    return searchBroadcasts(params, ctx, deadline, this.headers);
   }
 
   /**
@@ -570,8 +509,8 @@ export class ArchiveSearchService {
   }
 
   /**
-   * Search inside the full text of Internet Archive items via `ia-pub-fts-api`. Runs a single
-   * POST attempt (no retry) under the remaining call deadline, with `redirect: 'error'` and the
+   * Search inside the full text of Internet Archive items via `ia-pub-fts-api`. A fast transient
+   * failure gets one retry under the remaining call deadline, with `redirect: 'error'` and the
    * caller's `ctx.signal` forwarded for cancellation. A `FetchTimeout` is always reported against
    * the call deadline rather than `IA_REQUEST_TIMEOUT_MS` (which can be shorter and would misreport
    * on early timer jitter). An HTTP 400 carrying JSON `user_message.text` maps to `invalid_query`
@@ -594,21 +533,36 @@ export class ArchiveSearchService {
     const q = `${FTS_LUCENE_PREFIX}${prepared}`;
     const unavailable = ftsOutage(ctx);
 
-    let text: string;
-    try {
+    const body = JSON.stringify({ q, size: params.limit, from: params.offset, scroll: false });
+    const request = async () => {
       deadline.assertTimeLeft();
       const response = await fetchWithTimeout(FULL_TEXT_ENDPOINT, deadline.remainingMs(), ctx, {
         method: 'POST',
         headers: { ...this.headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ q, size: params.limit, from: params.offset, scroll: false }),
+        body,
         redirect: 'error',
         expectedStatuses: [400],
         errorBodyLimit: FTS_ERROR_BODY_LIMIT,
         exposeErrorBody: false,
         signal: ctx.signal,
       });
-      text = await response.text().catch((err: unknown) => {
+      return response.text().catch((err: unknown) => {
         throw bodyReadError(err, FTS_UPSTREAM);
+      });
+    };
+    const startedAt = Date.now();
+    let text: string;
+    try {
+      text = await request().catch(async (err: unknown) => {
+        const status = statusOf(err);
+        if (status !== 500 && status !== 502 && status !== 503 && status !== 504) throw err;
+        // A slow gateway failure already spent the time another search would need.
+        if (Date.now() - startedAt > 5_000) throw err;
+        const retryAfter = (err as McpError).data?.retryAfter;
+        const delayMs = typeof retryAfter === 'number' && retryAfter > 1 ? retryAfter * 1000 : 1000;
+        if (deadline.remainingMs() - delayMs <= 1) throw err;
+        await waitForSearchRetry(delayMs, ctx.signal);
+        return request();
       });
     } catch (err) {
       const status = statusOf(err);
@@ -662,7 +616,7 @@ export class ArchiveSearchService {
       throw unansweredRequestError(err, FTS_UPSTREAM, deadline.budgetSeconds * 1000, unavailable);
     }
 
-    const result = parseFullTextResponse(text, ctx);
+    const result = parseFullTextResponse(text, ctx, params.includeCounts);
     ctx.log.debug('Full-text search completed', {
       query: q,
       totalMatches: result.totalMatches,

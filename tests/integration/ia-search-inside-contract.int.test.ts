@@ -10,7 +10,6 @@ import {
   createInMemoryStorage,
   createMockContext,
   type FetchMockResponder,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -21,6 +20,7 @@ import {
   initArchiveSearchService,
 } from '@/services/archive-search/archive-search-service.js';
 import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const identifier = 'seattlecitydirec00seat';
 const server = 'ia801005.us.archive.org';

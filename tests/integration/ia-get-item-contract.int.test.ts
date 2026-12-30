@@ -8,15 +8,13 @@
 
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import {
-  createFetchMock,
-  createInMemoryStorage,
-  runToolContract,
-} from '@cyanheads/mcp-ts-core/testing';
+import { createFetchMock, createInMemoryStorage } from '@cyanheads/mcp-ts-core/testing';
 import { toolContractSuite } from '@cyanheads/mcp-ts-core/testing/vitest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { inputHandling } from '@/config/input-handling.js';
 import { iaGetItem } from '@/mcp-server/tools/definitions/ia-get-item.tool.js';
 import { initArchiveMetadataService } from '@/services/archive-metadata/archive-metadata-service.js';
+import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const METADATA = 'https://archive.org/metadata';
 
@@ -571,6 +569,7 @@ const contentText = (result: Awaited<ReturnType<typeof runToolContract>>): strin
     .join('\n');
 
 toolContractSuite(iaGetItem, {
+  input: inputHandling,
   success: [
     {
       name: 'returns an array-valued language through output validation',
@@ -1002,7 +1001,7 @@ describe('ia_get_item provenance and citation fields (#83)', () => {
       '{"identifier":"provenance-markup","source":"Mics <b>AKG</b> &gt; DAT  (2 runs)   x","lineage":["DAT > CDR","CDR > FLAC"],"notes":"Issued as &lt;i&gt;Carlstadt progress&lt;/i&gt;.\\n  Indented  line \\n\\nlast","other_fields":[],"file_count":0,"files":[]}',
     );
     expect(contentText(result)).toBe(
-      '# provenance-markup\n**Identifier:** provenance-markup\n**Source:** Mics \\<b>AKG\\</b> \\&gt; DAT  (2 runs)   x\n**Lineage:**\n\n- DAT > CDR\n- CDR > FLAC\n\n**Notes:** Issued as \\&lt;i\\&gt;Carlstadt progress\\&lt;/i\\&gt;.\\\n&#32;&#32;Indented  line&#32;\\\n\\\nlast\n\n**Files (0):**',
+      '# provenance-markup\n**Identifier:** provenance-markup\n**Source:** Mics \\<b>AKG\\</b> \\&gt; DAT  (2 runs)   x\n**Lineage:**\n\n- DAT > CDR\n- CDR > FLAC\n\n**Notes:** Issued as \\&lt;i\\&gt;Carlstadt progress\\&lt;/i\\&gt;.\\\n&#32; Indented  line&#32;\\\n\\\nlast\n\n**Files (0):**',
     );
   });
 
