@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-12-24 02:29:07
+Generated on: 2026-12-30 03:38:18
 
 ```text
 internet-archive-mcp-server/
@@ -135,12 +135,12 @@ internet-archive-mcp-server/
 │   ├── check-skills-sync.ts
 │   ├── clean-mcpb.ts
 │   ├── clean.ts
+│   ├── copy-pdf-cmaps.ts
 │   ├── devcheck.ts
 │   ├── install-otel.ts
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -148,6 +148,7 @@ internet-archive-mcp-server/
 │       └── SKILL.md
 ├── src/
 │   ├── config/
+│   │   ├── input-handling.ts
 │   │   └── server-config.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
@@ -163,6 +164,7 @@ internet-archive-mcp-server/
 │   │       │   ├── ia-get-item.tool.ts
 │   │       │   ├── ia-get-snapshot.tool.ts
 │   │       │   ├── ia-get-text.tool.ts
+│   │       │   ├── ia-search-broadcasts.tool.ts
 │   │       │   ├── ia-search-full-text.tool.ts
 │   │       │   ├── ia-search-inside.tool.ts
 │   │       │   ├── ia-search-items.tool.ts
@@ -181,9 +183,11 @@ internet-archive-mcp-server/
 │   │   │   └── types.ts
 │   │   ├── archive-search/
 │   │   │   ├── archive-search-service.ts
+│   │   │   ├── broadcasts.ts
 │   │   │   ├── full-text.ts
 │   │   │   ├── ignored-search-term.ts
 │   │   │   ├── language-spellings.ts
+│   │   │   ├── search-query.ts
 │   │   │   ├── types.ts
 │   │   │   └── without-favorites.ts
 │   │   ├── wayback/
@@ -216,12 +220,14 @@ internet-archive-mcp-server/
 │   │   ├── cpu-time.ts
 │   │   ├── fetch-responders.ts
 │   │   ├── first-text-block.ts
+│   │   ├── run-tool-contract.ts
 │   │   └── test-pdf.ts
 │   ├── integration/
 │   │   ├── archive-metadata-failures.int.test.ts
 │   │   ├── call-deadline-config.int.test.ts
 │   │   ├── ia-get-item-contract.int.test.ts
 │   │   ├── ia-get-text-leaf.int.test.ts
+│   │   ├── ia-search-broadcasts-contract.int.test.ts
 │   │   ├── ia-search-full-text-contract.int.test.ts
 │   │   ├── ia-search-inside-contract.int.test.ts
 │   │   ├── ia-search-items-contract.int.test.ts
