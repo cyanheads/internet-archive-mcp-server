@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 03:38:18
+Generated on: 2026-12-30 04:47:18
 
 ```text
 internet-archive-mcp-server/
@@ -32,6 +32,7 @@ internet-archive-mcp-server/
 │   ├── 0.6.x/
 │   ├── 0.7.x/
 │   ├── 0.8.x/
+│   ├── 0.9.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md
