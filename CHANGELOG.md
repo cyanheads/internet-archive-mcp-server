@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.1](changelog/0.9.x/0.9.1.md) — 2027-01-01
+
+Wayback requests share retry waits, and history can recover time groups hidden by unresolved revisits.
+
 ## [0.9.0](changelog/0.9.x/0.9.0.md) — 2026-12-29
 
 Search TV captions and radio transcripts by phrase and air date. Wayback history recovers captures hidden by revisits, and archived PDFs can use bundled CJK character maps.
