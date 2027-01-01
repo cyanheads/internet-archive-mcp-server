@@ -50,15 +50,15 @@ export interface ArchivedRedirect {
 
 /**
  * How a replay's redirects ended without a readable capture. The first three follow an
- * archived redirect and concern its target: Wayback has not archived it (a 404 with no
- * `Memento-Datetime`), its capture is an archived error page, or Wayback refused to replay
+ * archived redirect and concern its target: replay returned a 404 without
+ * `Memento-Datetime`, its capture is an archived error page, or Wayback refused to replay
  * it. The rest can end any chain: a `Location` already requested, a redirect past
  * `MAX_REPLAY_REDIRECTS`, a 3xx with no `Location`, or one that is unparseable, not http(s),
  * or off the Wayback hosts.
  * `captureTimestamp` is set when the 3xx that ended the chain is itself an archived redirect.
  */
 export type RedirectDeadEnd =
-  | { kind: 'not_archived' }
+  | { kind: 'replay_missing' }
   | { kind: 'archived_error'; status: number; captureTimestamp: string; replayUrl?: string }
   | { kind: 'refused'; status: number }
   | { kind: 'loop'; url: string }

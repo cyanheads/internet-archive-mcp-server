@@ -47,12 +47,15 @@ import {
   cdxStatusFilter,
   collectUnknownDigests,
   digestFilter,
+  FOLLOWUP_CDX_LIMIT,
+  fillTimeGroups,
   indexNonRevisitDigests,
   joinNotices,
   MAX_FOLLOWUP_DIGESTS,
   originalOnlyFilterNotice,
   pickCdxClosest,
   REVISIT_FETCH_CUSHION,
+  REVISIT_MIMETYPE,
   type RevisitFilterConfig,
   revisitFilterConfig,
   unresolvedRevisitsNotice,
@@ -68,6 +71,7 @@ import type {
   SnapshotContent,
 } from './types.js';
 import { captureOf, WAYBACK_HOSTS } from './wayback-capture-url.js';
+import { paceWayback } from './wayback-pacing.js';
 
 /** Parameters for fetching CDX capture history. */
 export interface FetchHistoryParams {
@@ -178,7 +182,7 @@ const HISTORY_CURSOR_TTL = 3_600;
 /** Each repeat may expose another non-matching revisit in the same time group. */
 const MAX_COLLAPSE_RETRIES = 2;
 const INCOMPLETE_COLLAPSE =
-  'The time grouping may hide matching captures behind non-matching revisits. Narrow the date range or try collapse "timestamp:14".';
+  'The time grouping may hide matching captures behind omitted revisits. Narrow the date range or try collapse "timestamp:14".';
 /** The continuation notice for an exact URL paged by a CDX key the server did not issue. */
 const LEGACY_HISTORY_NOTICE =
   'CDX raw continuation can omit captures at page boundaries. Restarting without resume_key pages an exact URL through server resume keys, which omit none on a stable index.';
@@ -325,10 +329,18 @@ function checkHistoryFallback(error: unknown, signal: AbortSignal): asserts erro
   if (
     !(error instanceof McpError) ||
     error.code === JsonRpcErrorCode.RequestCancelled ||
-    (error.data?.reason !== 'cdx_unavailable' && error.data?.reason !== 'no_snapshot_available')
+    (error.data?.reason !== 'cdx_unavailable' &&
+      error.data?.reason !== 'no_snapshot_available' &&
+      error.data?.reason !== 'wayback_busy')
   )
     throw error;
   signal.throwIfAborted();
+}
+
+/** An optional lookup can leave useful rows on a page even while Wayback is paused. */
+function historyWait(error: McpError): string | undefined {
+  if (error.data?.reason !== 'wayback_busy' && error.data?.status !== 429) return;
+  return `${error.message} Please ${waitPhrase(error.data.retryAfter)} before retrying.`;
 }
 
 /**
@@ -483,10 +495,11 @@ export class WaybackService {
    * A replay 404, 403/410/451 (keeping `NOT_SERVED_HINT`), other 4xx without `Memento-Datetime`,
    * or a redirect dead end without `Memento-Datetime` fails as `no_snapshot_available` without
    * falling back. When the replay answers 408, 425, 429, or 5xx without `Memento-Datetime`, a
-   * 2xx without `Memento-Datetime`, times out, or cannot be reached, falls back to the
+   * 2xx without `Memento-Datetime`, times out, or has a transient network failure, falls back to the
    * Availability API and then CDX (`findAvailable`) within the remaining call deadline,
    * attaching `CLOSEST_LOOKUP_FALLBACK_NOTICE` on success. Caller cancellation and
-   * caller-side deadlines always propagate untouched.
+   * caller-side deadlines always propagate untouched. A refused connection or shed request
+   * surfaces as `wayback_busy` without fallback.
    */
   async findClosest(
     url: string,
@@ -594,13 +607,15 @@ export class WaybackService {
       let outcome: { response: Response } | { redirect: ReplayRedirect };
       try {
         outcome = {
-          response: await this.fetchUpstream(current, REPLAY, ctx, {
-            signal: ctx.signal,
-            timeoutMs: deadline.nextTimeoutMs(),
-            method,
-            acceptArchivedError: true,
-            discardBody: true,
-          }),
+          response: await paceWayback('replay', deadline, ctx.signal, () =>
+            this.fetchUpstream(current, REPLAY, ctx, {
+              signal: ctx.signal,
+              timeoutMs: deadline.nextTimeoutMs(),
+              method,
+              acceptArchivedError: true,
+              discardBody: true,
+            }),
+          ),
         };
       } catch (err) {
         const redirect = redirectOf(err);
@@ -705,7 +720,7 @@ export class WaybackService {
     }
     if (status === 404) {
       return notFound(
-        `No snapshot available for ${url}${near(timestamp)}.`,
+        `Wayback replay did not identify a capture for ${url}${near(timestamp)}.`,
         {
           reason: 'no_snapshot_available',
           url,
@@ -1037,7 +1052,7 @@ export class WaybackService {
       checkHistoryFallback(error, ctx.signal);
       failure = deadline.isExpiry(error.cause)
         ? `The key request ran out of time at the ${deadline.budgetSeconds} s call deadline.`
-        : 'The CDX key request failed.';
+        : (historyWait(error) ?? 'The CDX key request failed.');
     }
     const warning = wildcard && query.resumeKey ? ` ${WILDCARD_HISTORY_NOTICE}` : '';
     return {
@@ -1066,9 +1081,9 @@ export class WaybackService {
     const read = async (exclusions: string[]) => {
       const page = await this.historyPage(params, ctx, deadline, exclusions);
       const rawRecords = resume ? resumedDigestRows(page.records, resume) : page.records;
-      const matches = config
+      const resolution = config
         ? await this.resolveRevisits(
-            params.url,
+            params,
             page.records,
             rawRecords,
             config,
@@ -1076,14 +1091,17 @@ export class WaybackService {
             ctx,
             deadline,
           )
-        : { records: rawRecords, rawIndices: undefined, notice: undefined, mismatches: undefined };
-      return { page, rawRecords, exclusions, ...matches };
+        : undefined;
+      return { page, rawRecords, exclusions, resolution };
     };
     let current = await read([]);
-    if (params.collapse === 'digest') return current;
+    const grouped = params.collapse !== 'digest';
+    let repeatFailed = false;
+    let wait = current.resolution?.wait;
     const excluded = new Set<string>();
-    for (let round = 0; current.mismatches?.size; round++) {
-      for (const digest of current.mismatches) excluded.add(digest);
+    for (let round = 0; grouped && current.resolution?.mismatches.size; round++) {
+      if (wait) break;
+      for (const digest of current.resolution.mismatches) excluded.add(digest);
       if (
         round === MAX_COLLAPSE_RETRIES ||
         excluded.size > MAX_FOLLOWUP_DIGESTS ||
@@ -1094,18 +1112,77 @@ export class WaybackService {
       try {
         const next = await read([...excluded]);
         // The index can change between requests. A short re-read must retain known matches.
-        if (next.records.length < targetCount) {
-          const times = new Set(next.records.map((row) => row.timestamp));
-          if (current.records.some((row) => !times.has(row.timestamp))) break;
+        if (!next.resolution || next.resolution.lookupFailed) {
+          wait = next.resolution?.wait;
+          repeatFailed = true;
+          break;
+        }
+        if (next.resolution.kept.length < targetCount) {
+          const times = new Set(next.resolution.kept.map(({ record }) => record.timestamp));
+          if (current.resolution.kept.some(({ record }) => !times.has(record.timestamp))) break;
         }
         current = next;
       } catch (error) {
         checkHistoryFallback(error, ctx.signal);
+        wait = historyWait(error);
+        repeatFailed = true;
         break;
       }
     }
-    if (current.mismatches?.size) current.notice = joinNotices(current.notice, INCOMPLETE_COLLAPSE);
-    return current;
+    const { resolution, rawRecords } = current;
+    if (!resolution || !config) {
+      return { ...current, records: rawRecords, rawIndices: undefined, notice: undefined };
+    }
+    const { kept, unresolved, mismatches } = resolution;
+    const firstGap = unresolved[0];
+    const lastGap = unresolved.at(-1);
+    let recovered = 0;
+    if (
+      grouped &&
+      firstGap &&
+      lastGap &&
+      !repeatFailed &&
+      !resolution.lookupFailed &&
+      params.mimetypeFilter !== REVISIT_MIMETYPE &&
+      deadline.remainingMs() > 1
+    ) {
+      try {
+        /** Matching originals occupy a subset of the primary time groups. Include the
+         * entire first and last gap, clipped to the caller's range. A raw key belongs
+         * to the primary filters, so keep its exact seek position instead. */
+        const width = Number((params.collapse ?? 'timestamp:8').slice('timestamp:'.length));
+        const newest = params.order === 'newest';
+        const from = (newest ? lastGap : firstGap).timestamp.slice(0, width);
+        const to = (newest ? firstGap : lastGap).timestamp.slice(0, width);
+        const query = {
+          ...params,
+          resumeKey: undefined,
+          limit: lastGap.rawIndex - firstGap.rawIndex + 1,
+          from: from && !params.from?.startsWith(from) ? from : params.from,
+          to: to && !params.to?.startsWith(to) ? to : params.to,
+        };
+        if (params.resumeKey) query[newest ? 'to' : 'from'] = firstGap.timestamp;
+        const originals = await this.historyPage(query, ctx, deadline, 'originals');
+        recovered = fillTimeGroups(resolution, originals.records, width, config);
+      } catch (error) {
+        checkHistoryFallback(error, ctx.signal);
+        wait = historyWait(error);
+      }
+    }
+    const selected = kept.slice(0, targetCount);
+    const incomplete = grouped && (mismatches.size || recovered < unresolved.length);
+    return {
+      page: current.page,
+      rawRecords,
+      exclusions: current.exclusions,
+      records: selected.map(({ record }) => record),
+      rawIndices: selected.map(({ rawIndex }) => rawIndex),
+      notice: joinNotices(
+        unresolvedRevisitsNotice(unresolved.length, resolution),
+        incomplete ? INCOMPLETE_COLLAPSE : undefined,
+        wait,
+      ),
+    };
   }
 
   /**
@@ -1115,7 +1192,7 @@ export class WaybackService {
    * cancellation always propagates.
    */
   private async resolveRevisits(
-    url: string,
+    params: FetchHistoryParams,
     allPageRows: readonly CdxRecord[],
     sliceRows: readonly CdxRecord[],
     config: RevisitFilterConfig,
@@ -1123,6 +1200,7 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
   ) {
+    const { url } = params;
     const digestMap = indexNonRevisitDigests(allPageRows, undefined, { skipEmptyBody: true });
     const unknown = collectUnknownDigests(sliceRows, digestMap, config, targetCount);
     const toQuery = unknown.slice(0, MAX_FOLLOWUP_DIGESTS);
@@ -1131,14 +1209,19 @@ export class WaybackService {
         ? new Set(unknown.slice(MAX_FOLLOWUP_DIGESTS))
         : undefined;
     let lookupFailed = false;
+    let lookupCapped = false;
+    let wait: string | undefined;
     if (toQuery.length > 0) {
       const qp = buildDigestFollowUpParams(url, toQuery);
       try {
         deadline.assertTimeLeft();
         const followUp = await this.retry(CDX_API, ctx, deadline, ({ signal }) =>
-          this.queryCdx(qp, ctx, { signal, timeoutMs: deadline.remainingMs() }),
+          this.queryCdx(qp, ctx, deadline, signal),
         );
         indexNonRevisitDigests(followUp.records, digestMap);
+        lookupCapped =
+          params.collapse !== 'digest' &&
+          (followUp.records.length >= FOLLOWUP_CDX_LIMIT || !!followUp.resumeKey);
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled) {
           throw err;
@@ -1148,6 +1231,7 @@ export class WaybackService {
           throw err;
         }
         lookupFailed = true;
+        wait = historyWait(err);
         ctx.log.warning('Revisit digest follow-up failed; omitting unresolved revisits', {
           url,
           digestCount: toQuery.length,
@@ -1155,18 +1239,11 @@ export class WaybackService {
         });
       }
     }
-    const { kept, mismatches, unresolvedCount, hitDigestCap } = applyRevisitResolution(
-      sliceRows,
-      digestMap,
-      config,
-      targetCount,
-      overflow,
-    );
     return {
-      mismatches,
-      records: kept.map((entry) => entry.record),
-      rawIndices: kept.map((entry) => entry.rawIndex),
-      notice: unresolvedRevisitsNotice(unresolvedCount, { hitDigestCap, lookupFailed }),
+      ...applyRevisitResolution(sliceRows, digestMap, config, targetCount, overflow, lookupCapped),
+      lookupFailed,
+      lookupCapped,
+      wait,
     };
   }
 
@@ -1175,10 +1252,11 @@ export class WaybackService {
     params: FetchHistoryParams,
     ctx: Context,
     deadline: CallDeadline,
-    exclusions: readonly string[] = [],
+    exclusions: readonly string[] | 'originals' = [],
   ): Promise<CdxHistoryResult> {
     const exact = cdxMatchType(params.url) === 'exact';
-    const revisitConfig = revisitFilterConfig(params, exact);
+    const revisitConfig =
+      exclusions === 'originals' ? undefined : revisitFilterConfig(params, exact);
     const qp = new URLSearchParams({
       url: params.url,
       output: 'json',
@@ -1206,13 +1284,14 @@ export class WaybackService {
         ),
       );
     }
-    if (exclusions.length) qp.append('filter', `!${digestFilter(exclusions)}`);
+    if (exclusions !== 'originals' && exclusions.length)
+      qp.append('filter', `!${digestFilter(exclusions)}`);
     const pathFilter = cdxPathFilter(params.url);
     if (pathFilter) qp.append('filter', pathFilter);
     if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
 
     return this.retry(CDX_API, ctx, deadline, ({ signal }) =>
-      this.queryCdx(qp, ctx, { signal, timeoutMs: deadline.remainingMs() }),
+      this.queryCdx(qp, ctx, deadline, signal),
     );
   }
 
@@ -1260,7 +1339,7 @@ export class WaybackService {
    * for a site excluded from the archive — and throws `NotFound` with `status` alone,
    * after one request. Redirects that reach no readable capture throw `NotFound` with
    * `deadEnd` (see `followReplay`), after one attempt. Otherwise a 5xx, 408, 425, or network
-   * error on any request of the chain is retried, the chain starting again, and a 429 or a
+   * error other than a refused connection is retried, the chain starting again, and a 429 or a
    * timeout answered after one attempt, each as `ServiceUnavailable` (a 429 with a hint to
    * wait), which `ia_get_snapshot` remaps onto its declared `content_fetch_failed`; so is the
    * call's `deadline` running out, mid-request, mid-backoff, or before a request, its message
@@ -1277,9 +1356,7 @@ export class WaybackService {
     const start = asArchived ? rawReplayUrl(snapshotUrl) : snapshotUrl;
     // The retry clock can expire before readPdfBytes rejects. Retain only the current attempt's headers.
     let download: { replayUrl: string; headers: Headers } | undefined;
-    const served = await this.attempts(ctx, deadline, async (limits) => {
-      download = undefined;
-      const replay = await this.followReplay(start, ctx, deadline, limits, asArchived);
+    const readCapture = async (replay: ServedReplay | ArchivedRedirectReplay) => {
       if (!('response' in replay)) {
         const { replayUrl, status, target } = replay;
         const body: ReplayResult = {
@@ -1344,6 +1421,10 @@ export class WaybackService {
         });
       }
       return capture;
+    };
+    const served = await this.attempts(ctx, deadline, ({ signal }) => {
+      download = undefined;
+      return this.followReplay(start, ctx, deadline, signal, { read: readCapture, asArchived });
     }).catch((err: unknown) => {
       if (download && deadline.isExpiry(err)) {
         throw pdfDownloadExpired(download.replayUrl, download.headers, deadline, err);
@@ -1403,28 +1484,7 @@ export class WaybackService {
     options: ReplayOptions,
   ): Promise<{ body: ReplayResult; timestamp?: string | undefined }> {
     const rawUrl = rawReplayUrl(replayUrl);
-    return this.retry(REPLAY, ctx, deadline, async (limits) => {
-      const { response, replayUrl: rawServedUrl } = await this.followReplay(
-        rawUrl,
-        ctx,
-        deadline,
-        limits,
-      ).catch((err: unknown) => {
-        if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) throw err;
-        // A dead end's status is its chain's last answer, which a later hop may have given.
-        throw serviceUnavailable(
-          err.data?.deadEnd === undefined
-            ? `The Wayback Machine replayed this capture but answered its unmodified form, ${rawUrl}, with HTTP ${err.data?.status ?? statusOf(err)}.`
-            : `The Wayback Machine replayed this capture but the redirects of its unmodified form, ${rawUrl}, reached no readable capture.`,
-          {
-            retryable: false,
-            recovery: {
-              hint: `Wayback replayed this capture but refused its unmodified form, so a retry is unlikely to help; open ${replayUrl} to read the capture, or pick another one with ia_find_snapshots in history mode.`,
-            },
-          },
-          { cause: err },
-        );
-      });
+    const readText = async ({ response, replayUrl: rawServedUrl }: ServedReplay) => {
       const body = await readReplay(
         response,
         false,
@@ -1438,6 +1498,26 @@ export class WaybackService {
         captureTimestamp(rawServedUrl) ??
         validMementoTimestamp(response.headers.get(MEMENTO_DATETIME));
       return { body, ...(timestamp !== undefined && { timestamp }) };
+    };
+    return this.retry(REPLAY, ctx, deadline, ({ signal }) => {
+      return this.followReplay(rawUrl, ctx, deadline, signal, { read: readText }).catch(
+        (err: unknown) => {
+          if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.NotFound) throw err;
+          // A dead end's status is its chain's last answer, which a later hop may have given.
+          throw serviceUnavailable(
+            err.data?.deadEnd === undefined
+              ? `The Wayback Machine replayed this capture but answered its unmodified form, ${rawUrl}, with HTTP ${err.data?.status ?? statusOf(err)}.`
+              : `The Wayback Machine replayed this capture but the redirects of its unmodified form, ${rawUrl}, reached no readable capture.`,
+            {
+              retryable: false,
+              recovery: {
+                hint: `Wayback replayed this capture but refused its unmodified form, so a retry is unlikely to help; open ${replayUrl} to read the capture, or pick another one with ia_find_snapshots in history mode.`,
+              },
+            },
+            { cause: err },
+          );
+        },
+      );
     });
   }
 
@@ -1451,7 +1531,7 @@ export class WaybackService {
    * goes only to an http(s) URL on a `WAYBACK_HOSTS` host the chain has not requested, for at
    * most `MAX_REPLAY_REDIRECTS` redirects. Every URL the chain requests, compares, records, and
    * reports — `url` included — is the parsed form without its fragment, which is what a request
-   * sends on either runtime. `first` limits the first request; each later one is sent only
+   * sends on either runtime. Each hop holds one slot through the body read and starts only
    * while the call `deadline` has time left, with the request timeout or what remains,
    * whichever is less. A 3xx carrying `Memento-Datetime` replays a capture that is itself an
    * archived redirect, and is recorded in `redirects`; one without it is Wayback's own
@@ -1464,41 +1544,35 @@ export class WaybackService {
    * redirect, which concerns its target rather than the URL requested. Every other failure
    * propagates as `fetchUpstream` threw it.
    */
-  private followReplay(
+  private async followReplay<T>(
     url: string,
     ctx: Context,
     deadline: CallDeadline,
-    first: RequestLimits,
-  ): Promise<ServedReplay>;
-  private followReplay(
-    url: string,
-    ctx: Context,
-    deadline: CallDeadline,
-    first: RequestLimits,
-    asArchived: boolean,
-  ): Promise<ServedReplay | ArchivedRedirectReplay>;
-  private async followReplay(
-    url: string,
-    ctx: Context,
-    deadline: CallDeadline,
-    first: RequestLimits,
-    asArchived?: boolean,
-  ): Promise<ServedReplay | ArchivedRedirectReplay> {
+    signal: AbortSignal,
+    mode:
+      | { read: (replay: ServedReplay) => Promise<T>; asArchived?: never }
+      | {
+          read: (replay: ServedReplay | ArchivedRedirectReplay) => Promise<T>;
+          asArchived: boolean;
+        },
+  ): Promise<T> {
     const requested = new Set<string>();
     const redirects: ArchivedRedirect[] = [];
     let current = withoutFragment(new URL(url));
-    let limits = first;
     for (let followed = 0; ; followed++) {
       requested.add(current);
       let redirect: ReplayRedirect;
       try {
-        const response = await this.fetchUpstream(current, REPLAY, ctx, {
-          ...limits,
-          // readRawText omits asArchived. Its second request is always a text read.
-          ...(asArchived !== undefined && { pdfTimeoutMs: deadline.remainingMs() }),
-          ...(asArchived && { acceptArchivedError: true }),
+        return await paceWayback('replay', deadline, signal, async () => {
+          const response = await this.fetchUpstream(current, REPLAY, ctx, {
+            signal,
+            timeoutMs: deadline.nextTimeoutMs(),
+            // readRawText omits asArchived. Its second request is always a text read.
+            ...(mode.asArchived !== undefined && { pdfTimeoutMs: deadline.remainingMs() }),
+            ...(mode.asArchived && { acceptArchivedError: true }),
+          });
+          return mode.read({ response, replayUrl: waybackUrl(current) ?? current, redirects });
         });
-        return { response, replayUrl: waybackUrl(current) ?? current, redirects };
       } catch (err) {
         const answer = redirectOf(err);
         if (!answer) throw redirects.length > 0 ? targetFailure(err, redirects) : err;
@@ -1506,14 +1580,14 @@ export class WaybackService {
       }
 
       const { status, location, captureTimestamp: rawCaptureTs } = redirect;
-      if (asArchived && rawCaptureTs !== undefined) {
+      if (mode.asArchived && rawCaptureTs !== undefined) {
         const target = location === undefined ? undefined : locationTarget(location, current);
-        return {
+        return mode.read({
           replayUrl: waybackUrl(current) ?? current,
           status,
           target,
           captureTimestamp: valid14(rawCaptureTs),
-        };
+        });
       }
       const archived = rawCaptureTs === undefined ? {} : { captureTimestamp: rawCaptureTs };
       if (location === undefined) {
@@ -1540,7 +1614,6 @@ export class WaybackService {
         throw deadEnd(status, redirects, { kind: 'too_many_redirects' });
       }
       deadline.assertTimeLeft();
-      limits = { signal: first.signal, timeoutMs: deadline.nextTimeoutMs() };
       current = nextUrl;
     }
   }
@@ -1630,6 +1703,7 @@ export class WaybackService {
         !(err instanceof McpError) ||
         ctx.signal.aborted ||
         err.code === JsonRpcErrorCode.RequestCancelled ||
+        err.data?.reason === 'wayback_busy' ||
         err.data?.reason === 'no_snapshot_available'
       ) {
         throw err;
@@ -1737,7 +1811,7 @@ export class WaybackService {
    * `closest` as the latest capture.
    */
   private async queryCdxClosest(
-    { url, timestamp }: ClosestLookup,
+    { url, timestamp, deadline }: ClosestLookup,
     timeoutMs: number,
     ctx: Context,
   ): Promise<ClosestSnapshot | undefined> {
@@ -1751,7 +1825,9 @@ export class WaybackService {
         fl: 'timestamp,original,statuscode,digest',
       }),
       ctx,
-      { signal: ctx.signal, timeoutMs },
+      deadline,
+      ctx.signal,
+      timeoutMs,
     );
 
     const capture = pickCdxClosest(records);
@@ -1771,15 +1847,57 @@ export class WaybackService {
   private async queryCdx(
     params: URLSearchParams,
     ctx: Context,
-    limits: RequestLimits,
+    deadline: CallDeadline,
+    signal: AbortSignal,
+    ceilingMs?: number,
   ): Promise<CdxHistoryResult> {
     // URLSearchParams leaves `*` unencoded; CDX serves `%2A` reliably while literal `*` frequently stalls or 503s.
     const serialized = params.toString().replaceAll('*', '%2A');
-    const response = await this.fetchUpstream(`${CDX_BASE}?${serialized}`, CDX_API, ctx, {
-      ...limits,
-      target: params.get('url') ?? '',
-    });
-    const rows = await readJson(response, CDX_API, ctx);
+    const end = ceilingMs === undefined ? undefined : Date.now() + ceilingMs;
+    const remainingMs =
+      end === undefined
+        ? deadline.remainingMs
+        : () => Math.min(end - Date.now(), deadline.remainingMs());
+    let current = `${CDX_BASE}?${serialized}`;
+    let rows: unknown;
+    for (let hops = 0; ; hops++) {
+      try {
+        rows = await paceWayback(
+          'cdx',
+          deadline,
+          signal,
+          async () => {
+            const response = await this.fetchUpstream(current, CDX_API, ctx, {
+              signal,
+              timeoutMs: remainingMs(),
+              target: params.get('url') ?? '',
+            });
+            return readJson(response, CDX_API, ctx);
+          },
+          remainingMs,
+        );
+        break;
+      } catch (error) {
+        const redirect = redirectOf(error);
+        if (!redirect?.location) throw error;
+        // Preserve the framework's 127-hop ceiling while charging each send separately.
+        if (hops === 127)
+          throw validationError('Too many CDX redirects.', {
+            reason: 'too_many_redirects',
+            maxRedirects: 127,
+          });
+        const next = URL.parse(redirect.location, current);
+        if (!next || !HTTP_PROTOCOLS.has(next.protocol))
+          throw validationError('Invalid CDX redirect.', { reason: 'invalid_url' });
+        if (next.origin !== new URL(CDX_BASE).origin || next.username || next.password) {
+          throw serviceUnavailable('CDX API redirected outside its origin.', {
+            ...declaredReason(CDX_API, ctx),
+            retryable: false,
+          });
+        }
+        current = withoutFragment(next);
+      }
+    }
     if (
       !Array.isArray(rows) ||
       !rows.every(
@@ -1853,10 +1971,12 @@ export class WaybackService {
             headers: this.headers,
             signal,
             expectedStatuses: [...NOT_SERVED],
+            ...(api === CDX_API && { redirect: 'manual', errorHeaders: ['location'] }),
           });
     } catch (err) {
       const status = statusOf(err);
       if (status === undefined || (api === REPLAY && REDIRECT_STATUSES.has(status))) throw err;
+      if (api === CDX_API && status !== 300 && redirectOf(err)?.location) throw err;
       const archived =
         api === REPLAY
           ? archivedCaptureError(err as McpError, status, waybackUrl(url) ?? url)
@@ -2077,8 +2197,8 @@ export class WaybackService {
    * attempt, backoff, and honored `Retry-After` included. An attempt is sent only while more
    * than 1 ms remains, with the request timeout or what remains, whichever is less, and the
    * loop's signal, which the deadline and the caller's cancellation abort; the loop itself
-   * takes only the caller's signal, so it tells the two apart. A timeout or a 429 is not
-   * retried (`isRetriedFailure`). Failures leave as thrown. No `operation` label is passed:
+   * takes only the caller's signal, so it tells the two apart. A timeout, 429 or
+   * `wayback_busy` ends the loop. Failures leave as thrown. No `operation` label is passed:
    * `withRetry` copies it into an exhausted error's `data`, which reaches the caller.
    */
   private attempts<T>(
@@ -2096,7 +2216,9 @@ export class WaybackService {
         baseDelayMs: 1_000,
         signal: ctx.signal,
         deadlineMs: deadline.remainingMs(),
-        isTransient: isRetriedFailure,
+        isTransient: (error) =>
+          !(error instanceof McpError && error.data?.reason === 'wayback_busy') &&
+          isRetriedFailure(error),
       },
     );
   }
@@ -2340,8 +2462,8 @@ function deadEnd(
 }
 
 /**
- * A request for an archived redirect's target that failed as `NotFound` — Wayback has not
- * archived the target (a 404 with no `Memento-Datetime`), its capture is an archived error
+ * A request for an archived redirect's target that failed as `NotFound` — replay returned
+ * a 404 with no `Memento-Datetime`, the target's capture is an archived error
  * page, or Wayback refused the replay — as the dead end it is. Any other failure is returned
  * as it is.
  */
@@ -2358,7 +2480,7 @@ function targetFailure(err: unknown, redirects: ArchivedRedirect[]): unknown {
           ...(typeof replayUrl === 'string' && { replayUrl }),
         }
       : status === 404
-        ? { kind: 'not_archived' }
+        ? { kind: 'replay_missing' }
         : { kind: 'refused', status };
   return deadEnd(status, redirects, end, err);
 }

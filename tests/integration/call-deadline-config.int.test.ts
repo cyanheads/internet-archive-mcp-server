@@ -8,6 +8,7 @@
  * @module tests/integration/call-deadline-config.int.test
  */
 
+import '../helpers/immediate-wayback.js';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {

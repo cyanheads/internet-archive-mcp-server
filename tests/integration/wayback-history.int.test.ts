@@ -2,6 +2,7 @@
  * @fileoverview Wayback direction, group completeness and replay instrumentation at the HTTP boundary.
  * @module tests/integration/wayback-history.int.test
  */
+import '../helpers/immediate-wayback.js';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   createFetchMock,
@@ -437,6 +438,11 @@ it('resolves exact-URL revisits and surfaces unresolved notices on both structur
     match: () => true,
     respond: (r) => {
       const filters = new URL(r.url).searchParams.getAll('filter');
+      if (filters.includes('statuscode:200'))
+        return Response.json([
+          ['timestamp', 'original', 'statuscode'],
+          ['20261212011551', p1, '200'],
+        ]);
       if (filters.some((f) => f.startsWith('digest:'))) {
         return Response.json([
           ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
@@ -463,7 +469,11 @@ it('resolves exact-URL revisits and surfaces unresolved notices on both structur
   })({});
 
   expect(result.isError, text(result)).toBeFalsy();
-  expect(http.calls).toHaveLength(2);
+  expect(http.calls).toHaveLength(3);
+  expect(new URL(http.calls[2]!.request.url).searchParams.getAll('filter')).toEqual([
+    'statuscode:200',
+    'mimetype:(?i)application/pdf(?:$|;)',
+  ]);
   const data = iaFindSnapshots.output.parse(result.structuredContent);
   expect(data.snapshots.map((s) => [s.timestamp, s.statuscode, s.mimetype])).toEqual([
     ['20261218023517', '200', 'warc/revisit'],
@@ -484,6 +494,154 @@ const redirect = ['20190101000000', url, '302', 'text/plain', 'REDIRECT'];
 const hidden = ['20200101110000', url, '200', 'text/html', 'BODY'];
 const leading = [timestamp, url, '-', 'warc/revisit', 'REDIRECT'];
 const older = ['20191231220000', url, '200', 'text/html', 'BODY'];
+
+it.each(['oldest', 'newest'])('fills only unresolved groups and pages %s (#155)', async (order) => {
+  const newest = order === 'newest';
+  const days = ['01', '02', '03'];
+  if (newest) days.reverse();
+  const rows = days.map((day) => [
+    `202001${day}120000`,
+    url,
+    '-',
+    'warc/revisit',
+    day === '02' ? 'BODY' : 'EMPTY',
+  ]);
+  const originals = days.map((day) => [
+    `202001${day}${newest ? '11' : '13'}0000`,
+    url,
+    '200',
+    'text/html',
+    day === '02' ? 'BODY' : 'EMPTY',
+  ]);
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const q = new URL(request.url).searchParams;
+      if (!q.has('collapse')) {
+        return Response.json([columns, older, [...redirect.slice(0, 4), 'EMPTY'], originals[0]]);
+      }
+      const from = (q.get('from') ?? '').padEnd(14, '0');
+      const to = (q.get('to') ?? '').padEnd(14, '9');
+      const listing =
+        q.get('filter') === 'statuscode:200'
+          ? originals
+          : rows.flatMap((row, i) => [row, originals[i]!]);
+      const inRange = listing.filter(([ts]) => ts! >= from && ts! <= to);
+      return Response.json([
+        columns,
+        ...inRange
+          .filter(([ts], i) => ts!.slice(0, 8) !== inRange[i - 1]?.[0]?.slice(0, 8))
+          .slice(0, Number(q.get('limit'))),
+      ]);
+    },
+  });
+  const page = history({ limit: 1 });
+  let next = await page({ order, status_filter: '200', mimetype_filter: 'Text/HTML' });
+  for (const expected of [originals[0]!, rows[1]!, originals[2]!]) {
+    const data = iaFindSnapshots.output.parse(next.structuredContent);
+    expect(data.snapshots).toMatchObject([
+      { timestamp: expected[0], mimetype: expected[3], statuscode: '200' },
+    ]);
+    expect(text(next)).toContain(expected[0]);
+    if (expected === originals[2]) {
+      expect(data.resume_key).toBeUndefined();
+      break;
+    }
+    expect(data.resume_key).toBeTruthy();
+    next = await page({ resume_key: data.resume_key });
+  }
+  const refill = new URL(http.calls[2]!.request.url).searchParams;
+  expect(refill.getAll('filter')).toEqual(['statuscode:200', 'mimetype:(?i)text/html(?:$|;)']);
+  expect(refill.get('sort')).toBe(newest ? 'reverse' : null);
+});
+
+it.each(['oldest', 'newest'])(
+  'limits the %s originals read to the missing group within the requested bounds',
+  async (order) => {
+    const newest = order === 'newest';
+    const replacement = newest ? '20200101130000' : '20200101110000';
+    const from = newest ? '20191231' : '20200101100000';
+    const to = newest ? '20200101140000' : '20200102';
+    const other = newest ? older : ['20200102020000', url, '200', 'text/html', 'BODY'];
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        const q = new URL(request.url).searchParams;
+        if (!q.has('collapse')) return Response.json([]);
+        if (q.get('filter') !== 'statuscode:200') return Response.json([columns, leading, other]);
+        return Response.json([columns, [replacement, url, '200', 'text/html', 'OTHER']]);
+      },
+    });
+    const result = await history({ order, from, to, status_filter: '200' })({});
+    expect(result.structuredContent).toMatchObject({
+      snapshots: [{ timestamp: replacement }, { timestamp: other[0] }],
+    });
+    expect(text(result)).toContain(replacement);
+    expect(Object.fromEntries(new URL(http.calls[2]!.request.url).searchParams)).toMatchObject({
+      from: newest ? '20200101' : from,
+      to: newest ? to : '20200101',
+      limit: '1',
+    });
+  },
+);
+
+it('does not exclude a digest from a capped lookup and restores the original in the same year', async () => {
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const q = new URL(request.url).searchParams;
+      if (!q.has('collapse')) return Response.json([columns, ...Array(1000).fill(redirect)]);
+      return Response.json([
+        columns,
+        q.get('filter') === 'statuscode:200'
+          ? ['20200201100000', url, '200', 'text/html', 'REDIRECT']
+          : leading,
+      ]);
+    },
+  });
+  const result = await history({ status_filter: '200', collapse: 'timestamp:4' })({});
+  expect(result.structuredContent).toMatchObject({ snapshots: [{ timestamp: '20200201100000' }] });
+  expect(text(result)).toContain('20200201100000');
+  expect(http.calls).toHaveLength(3);
+  expect(new URL(http.calls[2]!.request.url).searchParams.getAll('filter')).toEqual([
+    'statuscode:200',
+  ]);
+});
+
+it('retains verified matches and warns about hidden groups after an originals lookup failure', async () => {
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const q = new URL(request.url).searchParams;
+      if (!q.has('collapse')) return Response.json([]);
+      if (q.get('filter') === 'statuscode:200') return new Response(null, { status: 429 });
+      return Response.json([columns, older, leading]);
+    },
+  });
+  const result = await history({ status_filter: '200' })({});
+  expect(result.structuredContent).toMatchObject({
+    snapshots: [{ timestamp: older[0] }],
+    notice: expect.stringContaining('may hide matching captures'),
+  });
+  expect(text(result)).toContain('may hide matching captures');
+  expect(http.calls).toHaveLength(3);
+});
+
+it('keeps a filtered revisit-only listing restricted to revisits even if its digest is ambiguous', async () => {
+  http.route({
+    match: () => true,
+    respond: (r) =>
+      Response.json(
+        new URL(r.url).searchParams.has('collapse')
+          ? [columns, leading]
+          : [columns, redirect, [...hidden.slice(0, 4), 'REDIRECT']],
+      ),
+  });
+  const result = await history({ status_filter: '200', mimetype_filter: 'warc/revisit' })({});
+  expect(result.structuredContent).toMatchObject({ snapshots: [] });
+  expect(text(result)).toContain('1 revisit capture could not be resolved');
+  expect(http.calls).toHaveLength(2);
+});
 
 it('keeps a matching revisit as the group representative without another listing', async () => {
   http.route({

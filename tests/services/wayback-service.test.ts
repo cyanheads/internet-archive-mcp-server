@@ -7,6 +7,7 @@
  * @module tests/services/wayback-service.test
  */
 
+import '../helpers/immediate-wayback.js';
 import type { Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError, requestCancelled } from '@cyanheads/mcp-ts-core/errors';
@@ -2277,7 +2278,7 @@ describe('WaybackService timeouts and network errors (#31)', () => {
     expect(fetchWithTimeout).toHaveBeenCalledTimes(1);
   });
 
-  it('asks the replay fetch, and only it, to leave redirects to it and capture Memento-Datetime and Location on an error', async () => {
+  it('follows paced replay and CDX redirects manually, capturing Memento-Datetime only for replay', async () => {
     // Declared, so both runtimes read it as HTML: Node's Response gives a bare string body
     // text/plain, which routes the capture to its id_ form, while Bun gives it no type.
     fetchWithTimeout.mockResolvedValueOnce(
@@ -2294,8 +2295,10 @@ describe('WaybackService timeouts and network errors (#31)', () => {
 
     fetchWithTimeout.mockResolvedValueOnce(cdxResponse([CDX_HEADER, capture('20200101000000')]));
     await fetchHistory(1);
-    expect(fetchWithTimeout.mock.calls[1]?.[3]).not.toHaveProperty('errorHeaders');
-    expect(fetchWithTimeout.mock.calls[1]?.[3]).not.toHaveProperty('redirect');
+    expect(fetchWithTimeout.mock.calls[1]?.[3]).toMatchObject({
+      redirect: 'manual',
+      errorHeaders: ['location'],
+    });
 
     fetchWithTimeout.mockResolvedValueOnce(availability({ archived_snapshots: {} }));
     fetchWithTimeout.mockResolvedValueOnce(
@@ -2306,10 +2309,12 @@ describe('WaybackService timeouts and network errors (#31)', () => {
       '20200101',
       createMockContext({ errors: iaFindSnapshots.errors }),
     );
-    for (const call of fetchWithTimeout.mock.calls.slice(2)) {
-      expect(call[3]).not.toHaveProperty('errorHeaders');
-      expect(call[3]).not.toHaveProperty('redirect');
-    }
+    expect(fetchWithTimeout.mock.calls[2]?.[3]).not.toHaveProperty('errorHeaders');
+    expect(fetchWithTimeout.mock.calls[2]?.[3]).not.toHaveProperty('redirect');
+    expect(fetchWithTimeout.mock.calls[3]?.[3]).toMatchObject({
+      redirect: 'manual',
+      errorHeaders: ['location'],
+    });
     expect(fetchWithTimeout).toHaveBeenCalledTimes(4);
   });
 
@@ -3343,7 +3348,8 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
           ['20261019060338', P1, '302', 'unk', D_EMPTY],
           ['20261018060338', P1, '301', 'text/plain', D_EMPTY],
         ]),
-      );
+      )
+      .mockResolvedValueOnce(cdxResponse([]));
 
     const result = await buildService().fetchHistory(
       {
@@ -3358,7 +3364,11 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
       createMockContext({ errors: iaFindSnapshots.errors }),
     );
 
-    expect(fetchWithTimeout).toHaveBeenCalledTimes(4);
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(5);
+    expect(requestedUrl(4).searchParams.getAll('filter')).toEqual([
+      'statuscode:200',
+      'mimetype:(?i)application/pdf(?:$|;)',
+    ]);
     expect(
       requestedUrl(2)
         .searchParams.getAll('filter')
@@ -3385,7 +3395,7 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
     ]);
     // D_301 is a clean non-match; D_EMPTY (multi-status) and D_MISSING count as 2 unresolved.
     expect(result.notice).toBe(
-      '2 revisit captures could not be resolved against the filter (missing or ambiguous original capture metadata) and were omitted.',
+      '2 revisit captures could not be resolved against the filter (missing or ambiguous original capture metadata) and were omitted. The time grouping may hide matching captures behind omitted revisits. Narrow the date range or try collapse "timestamp:14".',
     );
   });
 
@@ -3450,14 +3460,16 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
           ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
           ['20250101000000', P1, '200', 'application/pdf', 'DIGEST_00'],
         ]),
-      );
+      )
+      .mockResolvedValueOnce(cdxResponse([]));
 
     const result = await buildService().fetchHistory(
       { url: P1, statusFilter: '200', limit: 50 },
       createMockContext({ errors: iaFindSnapshots.errors }),
     );
 
-    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(3);
+    expect(requestedUrl(2).searchParams.getAll('filter')).toEqual(['statuscode:200']);
     const digestFilter = requestedUrl(1)
       .searchParams.getAll('filter')
       .find((f) => f.startsWith('digest:'))!;
@@ -3487,7 +3499,7 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
     );
     expect(degraded.records.map((r) => r.timestamp)).toEqual(['20261212011551']);
     expect(degraded.notice).toBe(
-      '1 revisit capture could not be resolved against the filter (the digest lookup failed) and was omitted.',
+      '1 revisit capture could not be resolved against the filter (the digest lookup failed) and was omitted. The time grouping may hide matching captures behind omitted revisits. Narrow the date range or try collapse "timestamp:14". CDX API returned HTTP 429 (rate limited). Please wait several minutes before retrying.',
     );
 
     // Caller cancellation during follow-up: must propagate, never degrade.
@@ -3507,6 +3519,100 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
         createMockContext({ errors: iaFindSnapshots.errors, signal: controller.signal }),
       ),
     ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+  });
+
+  it('preserves typed cancellation during the original-only recovery', async () => {
+    const controller = new AbortController();
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, ['20261218023517', '-', 'warc/revisit', P1, 'UNKNOWN', '953']]),
+      )
+      .mockResolvedValueOnce(cdxResponse([]))
+      .mockImplementationOnce(() => {
+        controller.abort();
+        return Promise.reject(requestCancelled('aborted'));
+      });
+    await expect(
+      buildService().fetchHistory(
+        { url: P1, statusFilter: '200' },
+        createMockContext({ errors: iaFindSnapshots.errors, signal: controller.signal }),
+      ),
+    ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    expect(requestedUrl(2).searchParams.getAll('filter')).toEqual(['statuscode:200']);
+  });
+
+  it('uses only the primary prefix and key when storage fails with a recovered lookahead', async () => {
+    const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+    vi.spyOn(ctx.state, 'set').mockRejectedValueOnce(
+      new McpError(JsonRpcErrorCode.ServiceUnavailable, 'store down'),
+    );
+    const revisit = (day: string) => [
+      `202612${day}000000`,
+      '-',
+      'warc/revisit',
+      P1,
+      'UNKNOWN',
+      '953',
+    ];
+    const original = (day: string) => [
+      `202612${day}010000`,
+      '200',
+      'application/pdf',
+      P1,
+      D_PDF,
+      '400',
+    ];
+    fetchWithTimeout
+      .mockResolvedValueOnce(cdxResponse([CDX_HEADER, revisit('15'), revisit('16'), revisit('17')]))
+      .mockResolvedValueOnce(cdxResponse([]))
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, original('16'), original('17'), [], ['OTHER']]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, revisit('15'), revisit('16'), [], ['PRIMARY']]),
+      );
+    const result = await buildService().fetchHistory(
+      { url: P1, statusFilter: '200', limit: 1 },
+      ctx,
+    );
+    expect(result.records.map((row) => row.timestamp)).toEqual(['20261216010000']);
+    expect(result.resumeKey).toBe('PRIMARY');
+    expect(result.notice).toContain('may hide matching captures');
+    expect(requestedUrl(3).searchParams.get('limit')).toBe('2');
+    expect(requestedUrl(3).searchParams.getAll('filter')).toEqual(['statuscode:(200|-)']);
+  });
+
+  it('resumes a raw key by timestamp only for the originals listing', async () => {
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, 'X', '953'],
+          [],
+          ['NEXT'],
+        ]),
+      )
+      .mockResolvedValueOnce(cdxResponse([]))
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218021000', '200', 'application/pdf', P1, D_PDF, '400'],
+          [],
+          ['OTHER'],
+        ]),
+      );
+    const result = await buildService().fetchHistory(
+      { url: P1, mimetypeFilter: 'application/pdf', order: 'newest', limit: 1, resumeKey: 'RAW' },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+    );
+    expect(result.records.map((row) => row.timestamp)).toEqual(['20261218021000']);
+    expect(result.resumeKey).toBe('NEXT');
+    expect(requestedUrl(0).searchParams.get('resumeKey')).toBe('RAW');
+    const plain = requestedUrl(2).searchParams;
+    expect(plain.has('resumeKey')).toBe(false);
+    expect(plain.get('to')).toBe('20261218023517');
+    expect(plain.get('sort')).toBe('reverse');
+    expect(plain.getAll('filter')).toEqual(['mimetype:(?i)application/pdf(?:$|;)']);
   });
 
   it('preserves typed cancellation during the replacement listing', async () => {
@@ -3689,13 +3795,17 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
           ['20261212011551', P1, '200', 'text/html', EMPTY_DIGEST],
           ['20261101000000', P1, '301', 'unk', EMPTY_DIGEST],
         ]),
+      )
+      .mockResolvedValueOnce(
+        cdxResponse([CDX_HEADER, ['20261212011551', '200', 'text/html', P1, EMPTY_DIGEST, '400']]),
       );
 
     const ambiguous = await buildService().fetchHistory(
       { url: P1, order: 'newest', statusFilter: '200', limit: 5 },
       createMockContext({ errors: iaFindSnapshots.errors }),
     );
-    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(3);
+    expect(requestedUrl(2).searchParams.getAll('filter')).toEqual(['statuscode:200']);
     expect(ambiguous.records.map((r) => r.timestamp)).toEqual(['20261212011551']);
     expect(ambiguous.notice).toContain('1 revisit');
 
@@ -3719,7 +3829,7 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
       { url: P1, order: 'newest', statusFilter: '200', limit: 5 },
       createMockContext({ errors: iaFindSnapshots.errors }),
     );
-    expect(fetchWithTimeout).toHaveBeenCalledTimes(4);
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(5);
     expect(unique200.records.map((r) => [r.timestamp, r.statuscode])).toEqual([
       ['20261218023517', '200'],
       ['20261212011551', '200'],

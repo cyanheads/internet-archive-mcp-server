@@ -62,8 +62,8 @@ export interface RevisitResolutionResult {
   kept: { record: CdxRecord; rawIndex: number }[];
   /** Digests resolved to non-matches in the consumed prefix, never ambiguous or unknown ones. */
   mismatches: Set<string>;
-  /** Revisit rows dropped before `targetCount` because their original metadata could not be uniquely resolved. */
-  unresolvedCount: number;
+  /** Positions in the primary listing whose revisit metadata could not be resolved. */
+  unresolved: { rawIndex: number; timestamp: string }[];
 }
 
 /** Whether a CDX row is a revisit record (`statuscode: "-"` or `mimetype: "warc/revisit"`). */
@@ -279,30 +279,69 @@ export function applyRevisitResolution(
   config: RevisitFilterConfig,
   targetCount: number,
   overflowDigests?: ReadonlySet<string>,
+  lookupCapped = false,
 ): RevisitResolutionResult {
-  const kept: { record: CdxRecord; rawIndex: number }[] = [];
+  const kept: RevisitResolutionResult['kept'] = [];
   const mismatches = new Set<string>();
-  let unresolvedCount = 0;
+  const unresolved: RevisitResolutionResult['unresolved'] = [];
   let hitDigestCap = false;
   for (const [rawIndex, row] of rows.entries()) {
     if (kept.length >= targetCount) break;
     const outcome = evaluateRow(row, digestMap, config);
     if (outcome.kind === 'match') {
       kept.push({ record: outcome.record, rawIndex });
-    } else if (outcome.kind === 'mismatch') {
+    } else if (outcome.kind === 'mismatch' && !lookupCapped) {
       mismatches.add(outcome.digest);
     } else {
-      unresolvedCount++;
+      // One digest can consume the entire lookup. Unseen statuses may still match.
+      unresolved.push({ rawIndex, timestamp: row.timestamp });
       if (row.digest && overflowDigests?.has(row.digest)) hitDigestCap = true;
     }
   }
-  return { kept, mismatches, unresolvedCount, hitDigestCap };
+  return { kept, mismatches, unresolved, hitDigestCap };
+}
+
+/**
+ * Fill empty time groups in the primary listing without replacing a verified revisit.
+ * The primary index, even for a replacement, is the position CDX must resume before.
+ */
+export function fillTimeGroups(
+  resolution: RevisitResolutionResult,
+  originals: readonly CdxRecord[],
+  width: number,
+  config: RevisitFilterConfig,
+): number {
+  const group = (record: Pick<CdxRecord, 'timestamp'>) => record.timestamp.slice(0, width);
+  const matches = new Map<string, CdxRecord>();
+  for (const row of originals) {
+    if (
+      isRevisitRecord(row) ||
+      (config.statusFilter && row.statuscode !== config.statusFilter) ||
+      (config.resolvedMimetypeFilter &&
+        (!row.mimetype || normalizeMimetype(row.mimetype) !== config.resolvedMimetypeFilter))
+    )
+      continue;
+    const key = group(row);
+    if (!matches.has(key)) matches.set(key, row);
+  }
+  for (const { record } of resolution.kept) matches.delete(group(record));
+  let recovered = 0;
+  for (const slot of resolution.unresolved) {
+    const key = group(slot);
+    const record = matches.get(key);
+    if (!record) continue;
+    resolution.kept.push({ record, rawIndex: slot.rawIndex });
+    matches.delete(key);
+    recovered++;
+  }
+  if (recovered) resolution.kept.sort((a, b) => a.rawIndex - b.rawIndex);
+  return recovered;
 }
 
 /** Notice disclosing revisit rows omitted from a filtered exact-URL page. */
 export function unresolvedRevisitsNotice(
   unresolvedCount: number,
-  options: { hitDigestCap?: boolean; lookupFailed?: boolean } = {},
+  options: { hitDigestCap?: boolean; lookupFailed?: boolean; lookupCapped?: boolean } = {},
 ): string | undefined {
   if (unresolvedCount <= 0) return;
   const noun = unresolvedCount === 1 ? 'revisit capture' : 'revisit captures';
@@ -310,6 +349,7 @@ export function unresolvedRevisitsNotice(
   const reasons: string[] = [];
   if (options.lookupFailed) reasons.push('the digest lookup failed');
   if (options.hitDigestCap) reasons.push('the per-page digest lookup cap was reached');
+  if (options.lookupCapped) reasons.push('the digest lookup reached its row limit');
   const detail =
     reasons.length > 0
       ? ` (${reasons.join('; ')})`

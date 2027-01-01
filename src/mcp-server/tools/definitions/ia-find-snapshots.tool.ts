@@ -157,7 +157,7 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
       ])
       .optional()
       .describe(
-        'Group consecutive captures. The status_filter applies before the collapse. Omitted or blank means "timestamp:8" (daily). "timestamp:N" groups by the first N digits (4 year, 6 month, 10 hour, "timestamp:14" second), and an N above 14 reads as 14. "timestamp:0" lists only the first capture in range in the selected order. "digest" keys on content and starts a new row when earlier content returns. Use status_filter "200" to exclude redirects. "urlkey" lists one row per URL with dates and counts where known; when filtered by status_filter or mimetype_filter, urlkey dates and counts cover original captures only (excluding warc/revisit recaptures). Each group shows its first capture in the selected order, so newest gives the end of an unchanged run.',
+        'Group consecutive captures. The status_filter applies before the collapse. Omitted or blank means "timestamp:8" (daily). "timestamp:N" groups by the first N digits (4 year, 6 month, 10 hour, "timestamp:14" second), and an N above 14 reads as 14. "timestamp:0" lists only the first capture in range in the selected order. If an unresolved revisit hides a matching original, history tries to recover that group. Check notice for remaining gaps. "digest" keys on content and starts a new row when earlier content returns. Use status_filter "200" to exclude redirects. "urlkey" lists one row per URL with dates and counts where known; when filtered by status_filter or mimetype_filter, urlkey dates and counts cover original captures only (excluding warc/revisit recaptures). Each group shows its first verified capture in the selected order, so newest gives the end of an unchanged run.',
       ),
     resume_key: z
       .string()
@@ -254,6 +254,15 @@ export const iaFindSnapshots = tool('ia_find_snapshots', {
   },
 
   errors: [
+    {
+      reason: 'wayback_busy',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'Wayback refused a connection, requests are paused, or no request slot is available in time.',
+      recovery:
+        'Wait the indicated number of seconds before retrying. Send fewer requests at once.',
+      retryable: true,
+      thrownBy: 'service',
+    },
     {
       reason: 'invalid_resume_key',
       code: JsonRpcErrorCode.ValidationError,

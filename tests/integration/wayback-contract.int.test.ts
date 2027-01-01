@@ -1,8 +1,8 @@
 /**
  * @fileoverview Tool-contract integration coverage for ia_find_snapshots and
  * ia_get_snapshot — both tools run against the real WaybackService, the real
- * fetchWithTimeout, and the real retry loop, with only the upstream HTTP boundary
- * stubbed. Covers closest resolution (Availability, then CDX), the capture Wayback
+ * fetchWithTimeout, and the real retry loop, with immediate scheduling and a stub
+ * upstream. Covers closest resolution (Availability, then CDX), the capture Wayback
  * actually served, charset and text extraction, routing by the replay's media type,
  * snapshot paging, upstream 5xx, timeout, and network-error reasons, the one deadline
  * each call runs under, archived error captures, and caller cancellation, on both the
@@ -10,6 +10,7 @@
  * @module tests/integration/wayback-contract.int.test
  */
 
+import '../helpers/immediate-wayback.js';
 import type { z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
@@ -122,6 +123,9 @@ const refused: FetchMockResponder = () =>
       }),
     }),
   );
+
+const reset: FetchMockResponder = () =>
+  Promise.reject(Object.assign(new Error('reset'), { code: 'ECONNRESET' }));
 
 /** Headers and `head` arrive, then the connection drops, as undici rejects the body read. */
 const dropped =
@@ -2226,6 +2230,48 @@ describe('ia_get_snapshot', () => {
     expect(calls(isCdx)).toHaveLength(0);
   });
 
+  it.each(['availability', 'cdx', 'direct', 'capture URL'])(
+    'distinguishes an unavailable replay from a missing index entry (%s)',
+    async (source) => {
+      const url = 'https://example.org/';
+      const timestamp = '20240102030405';
+      const capture = `https://web.archive.org/web/${timestamp}/${url}`;
+      const listed = source === 'availability' || source === 'cdx';
+      routeAvailability(
+        source === 'cdx'
+          ? EMPTY_AVAILABILITY
+          : () =>
+              Response.json({
+                archived_snapshots: { closest: { url: capture, timestamp, status: '200' } },
+              }),
+      );
+      routeCdx(cdxRows([timestamp, url, '200']));
+      routeReplay(() => new Response(null, { status: 404 }));
+
+      const result = await runToolContract(iaGetSnapshot, {
+        url: source === 'capture URL' ? capture : url,
+        timestamp: source === 'direct' ? timestamp : '',
+      });
+      const message = listed
+        ? `Wayback lists a capture of ${url} at ${timestamp}, but could not replay it.`
+        : `Wayback could not replay ${url} at timestamp ${timestamp}.`;
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message,
+          data: {
+            reason: 'no_snapshot_available',
+            recovery: { hint: expect.stringMatching(/different timestamp.*200.*replay/) },
+          },
+        },
+      });
+      expect(contentText(result)).toContain(message);
+      expect(contentText(result)).toMatch(/different timestamp.*200.*replay/);
+      expect(calls(isAvailability)).toHaveLength(listed ? 1 : 0);
+      expect(calls(isCdx)).toHaveLength(source === 'cdx' ? 1 : 0);
+      expect(replayUrls()).toEqual([capture]);
+    },
+  );
+
   it('reports no_snapshot_available with its own hint when both sources are empty', async () => {
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows());
@@ -2682,7 +2728,7 @@ describe('ia_get_snapshot following a replay’s redirects (#63)', () => {
     expect(replayUrls()).toEqual([asked, served]);
   });
 
-  it('fails an archived redirect whose target Wayback never archived as no_snapshot_available, after one attempt', async () => {
+  it('reports an archived redirect whose target returns a replay 404 after one attempt', async () => {
     const asked = 'https://web.archive.org/web/20240515003448/https://example.com/';
     const target =
       'https://web.archive.org/web/20240515003448/http://parked.example.org/?subid1=abc';
@@ -2706,7 +2752,7 @@ describe('ia_get_snapshot following a replay’s redirects (#63)', () => {
 
     expectDeadEnd(
       result,
-      'The capture of https://example.com/ at 20240515003448 is an archived HTTP 302 redirect to http://parked.example.org/?subid1=abc; the Wayback Machine has not archived that URL.',
+      'The capture of https://example.com/ at 20240515003448 is an archived HTTP 302 redirect to http://parked.example.org/?subid1=abc; Wayback returned HTTP 404 when replaying the target.',
     );
     expect(replayUrls()).toEqual([asked, target]);
   });
@@ -4021,10 +4067,10 @@ describe('Wayback timeouts and network errors surface under the declared reason'
     ['ia_get_snapshot’s lookup', 'content_fetch_failed', isAvailability, getClosest, iaGetSnapshot],
     ['the replay fetch', 'content_fetch_failed', isReplay, getExact, iaGetSnapshot],
   ] as const)(
-    'a refused connection to %s surfaces as %s after four attempts',
+    'a reset connection to %s surfaces as %s after four attempts',
     async (_label, reason, match, run, def) => {
       if (run === findClosest) routeReplayHeadUnavailable();
-      http.route({ match, respond: refused });
+      http.route({ match, respond: reset });
 
       const { result } = await runTimed(run);
 
@@ -4163,7 +4209,7 @@ describe('Wayback timeouts and network errors surface under the declared reason'
         'CDX API redirected to a URL that is not HTTP or HTTPS.',
         1,
       ],
-      ['a refused connection', refused, 'CDX API could not be reached (network error).', 1],
+      ['a reset connection', reset, 'CDX API could not be reached (network error).', 1],
       [
         'a connection dropped mid-body',
         dropped('[["timestamp"'),
@@ -5643,7 +5689,7 @@ describe('ia_find_snapshots closest mode with no timestamp reads the latest capt
     expect(searchOf(calls(isAvailability)[0]?.request).has('timestamp')).toBe(false);
   });
 
-  it('fails a URL with no captures at all as no_snapshot_available on both surfaces without falling back', async () => {
+  it('reports a closest replay miss without inferring index coverage or falling back', async () => {
     routeReplay(() => new Response(null, { status: 404 }));
     routeAvailability(EMPTY_AVAILABILITY);
     routeCdx(cdxRows());
@@ -5654,12 +5700,12 @@ describe('ia_find_snapshots closest mode with no timestamp reads the latest capt
     expect(result.structuredContent).toMatchObject({
       error: {
         code: JsonRpcErrorCode.NotFound,
-        message: 'No snapshot available for example.com.',
+        message: 'Wayback replay did not identify a capture for example.com.',
         data: { reason: 'no_snapshot_available', recovery: { hint: recovery } },
       },
     });
     const text = contentText(result);
-    expect(text).toContain('No snapshot available for example.com.');
+    expect(text).toContain('Wayback replay did not identify a capture for example.com.');
     expect(text).toContain(`Recovery: ${recovery}`);
     expect(calls(isAvailability)).toHaveLength(0);
     expect(calls(isCdx)).toHaveLength(0);
@@ -6238,7 +6284,7 @@ describe('ia_get_snapshot as_archived (#87)', () => {
       {
         code: JsonRpcErrorCode.NotFound,
         reason: 'no_snapshot_available',
-        message: `No capture found at ${URL_ASKED} for timestamp ${TS}.`,
+        message: `Wayback could not replay ${URL_ASKED} at timestamp ${TS}.`,
       },
       1,
     ],
@@ -6306,8 +6352,8 @@ describe('ia_get_snapshot as_archived (#87)', () => {
     [
       'a refused connection',
       refused,
-      { code: JsonRpcErrorCode.ServiceUnavailable, reason: 'content_fetch_failed' },
-      4,
+      { code: JsonRpcErrorCode.RateLimited, reason: 'wayback_busy' },
+      1,
     ],
   ];
 
@@ -6776,7 +6822,7 @@ describe('replay-first closest mode and direct short-timestamp reads (#111)', ()
     ['503 without Memento-Datetime', () => new Response(null, { status: 503 })],
     ['200 without Memento-Datetime', () => new Response(null, { status: 200 })],
     ['request timeout', hang],
-    ['network error', refused],
+    ['connection reset', reset],
   ])(
     'ia_find_snapshots closest mode falls back to Availability once on %s, with notice',
     async (_label, respond) => {

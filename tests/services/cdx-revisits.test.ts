@@ -12,6 +12,7 @@ import {
   cdxStatusFilter,
   collectUnknownDigests,
   FOLLOWUP_CDX_LIMIT,
+  fillTimeGroups,
   indexNonRevisitDigests,
   isRevisitRecord,
   joinNotices,
@@ -183,6 +184,44 @@ describe('indexNonRevisitDigests, collectUnknownDigests, and applyRevisitResolut
     ]);
   });
 
+  it('keeps positive evidence at the row cap and restores only jointly matching originals', () => {
+    const filters = { statusFilter: '200', resolvedMimetypeFilter: 'application/pdf' };
+    const resolution = applyRevisitResolution(
+      [revisit(), revisit({ timestamp: '20261219000000', digest: D_EMPTY })],
+      indexNonRevisitDigests([rec(), rec({ digest: D_EMPTY, statuscode: '302' })]),
+      filters,
+      2,
+      undefined,
+      true,
+    );
+    expect(resolution.mismatches.size).toBe(0);
+    expect(resolution.unresolved.map((slot) => slot.rawIndex)).toEqual([1]);
+    const replacement = rec({
+      timestamp: '20261219040000',
+      mimetype: 'Application/PDF; name=test',
+    });
+    expect(
+      fillTimeGroups(
+        resolution,
+        [
+          rec({ timestamp: '20261218000000' }),
+          rec({ timestamp: '20261219010000', statuscode: '302' }),
+          rec({ timestamp: '20261219020000', mimetype: 'text/plain' }),
+          rec({ timestamp: '20261219030000', mimetype: undefined }),
+          replacement,
+          rec({ timestamp: '20261219050000' }),
+          rec({ timestamp: '20261220000000' }),
+        ],
+        8,
+        filters,
+      ),
+    ).toBe(1);
+    expect(resolution.kept).toEqual([
+      { rawIndex: 0, record: revisit({ statuscode: '200' }) },
+      { rawIndex: 1, record: replacement },
+    ]);
+  });
+
   it('resolves matching revisits, drops non-matching without counting unresolved, and counts ambiguous/missing/overflow as unresolved', () => {
     const map = indexNonRevisitDigests([
       rec({ digest: D_PDF, statuscode: '200', mimetype: 'application/pdf' }),
@@ -215,7 +254,7 @@ describe('indexNonRevisitDigests, collectUnknownDigests, and applyRevisitResolut
       },
       { record: rec({ timestamp: '20261218000006', digest: D_PDF }), rawIndex: 5 },
     ]);
-    expect(res.unresolvedCount).toBe(3);
+    expect(res.unresolved.map((slot) => slot.rawIndex)).toEqual([2, 3, 4]);
     expect(res.hitDigestCap).toBe(true);
   });
 
@@ -235,7 +274,7 @@ describe('indexNonRevisitDigests, collectUnknownDigests, and applyRevisitResolut
     );
     expect(statusOnly.kept).toHaveLength(1);
     expect(statusOnly.kept[0]?.record.statuscode).toBe('200');
-    expect(statusOnly.unresolvedCount).toBe(0);
+    expect(statusOnly.unresolved).toEqual([]);
 
     const mimeOnly = applyRevisitResolution(
       [revisit({ digest: 'D_MULTI_STATUS' })],
@@ -244,7 +283,7 @@ describe('indexNonRevisitDigests, collectUnknownDigests, and applyRevisitResolut
       5,
     );
     expect(mimeOnly.kept).toHaveLength(0);
-    expect(mimeOnly.unresolvedCount).toBe(1);
+    expect(mimeOnly.unresolved).toEqual([{ rawIndex: 0, timestamp: '20261218023517' }]);
   });
 });
 

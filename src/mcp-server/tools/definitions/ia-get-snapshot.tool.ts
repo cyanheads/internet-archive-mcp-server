@@ -99,8 +99,8 @@ function redirectChain(
 function deadEndClause(end: RedirectDeadEnd, chained: boolean): string {
   const capture = (timestamp: string) => `${chained ? 'its' : 'the'} capture at ${timestamp}`;
   switch (end.kind) {
-    case 'not_archived':
-      return 'the Wayback Machine has not archived that URL';
+    case 'replay_missing':
+      return 'Wayback returned HTTP 404 when replaying the target';
     case 'archived_error':
       return `${capture(end.captureTimestamp)} is an archived HTTP ${end.status} error page`;
     case 'refused':
@@ -328,6 +328,15 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
 
   errors: [
     {
+      reason: 'wayback_busy',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'Wayback refused a connection, requests are paused, or no request slot is available in time.',
+      recovery:
+        'Wait the indicated number of seconds before retrying. Send fewer requests at once.',
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'invalid_timestamp',
       code: JsonRpcErrorCode.ValidationError,
       when: 'timestamp is missing on a server that requires it, is not blank, 1–14 digits, or an ISO 8601 date or UTC date-time, or names a month, day, hour, minute, or second no Gregorian date and time has; or url is a Wayback capture URL whose timestamp is not 1–14 digits naming a real date and time (field "url").',
@@ -354,9 +363,9 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
     {
       reason: 'no_snapshot_available',
       code: JsonRpcErrorCode.NotFound,
-      when: `No nearby capture, access refused, or an archived 4xx or 5xx page requested without as_archived. Also covers a redirect to an unavailable capture, a missing or unsupported redirect target, a loop or more than ${MAX_REPLAY_REDIRECTS} redirects. With as_archived, you can read archived errors, but Wayback can still refuse access.`,
+      when: `No nearby capture, a listed capture unavailable for replay, access refused, or an archived 4xx or 5xx page requested without as_archived. Also covers a redirect to an unavailable capture, a missing or unsupported redirect target, a loop or more than ${MAX_REPLAY_REDIRECTS} redirects. With as_archived, you can read archived errors, but Wayback can still refuse access.`,
       recovery:
-        'Use ia_find_snapshots in history mode to discover what snapshots actually exist for this URL; status_filter "200" lists only captures with readable content.',
+        'Use ia_find_snapshots in history mode to try a different timestamp if one is listed. Even a capture listed with status_filter "200" may be unavailable for replay.',
       severity: 'warning',
     },
     {
@@ -626,7 +635,9 @@ export const iaGetSnapshot = tool('ia_get_snapshot', {
             ? `The capture of ${url} at ${captureTimestamp} is an archived HTTP ${status} error page — the site returned that error when it was captured, so the capture holds no copy of the page itself.`
             : refusal && refusal !== 404
               ? `The Wayback Machine refused the replay request for ${url} at ${fetching} with HTTP ${refusal}.`
-              : `No capture found at ${url} for timestamp ${fetching}.`,
+              : timestamp === undefined
+                ? `Wayback lists a capture of ${url} at ${fetching}, but could not replay it.`
+                : `Wayback could not replay ${url} at timestamp ${fetching}.`,
           recovery,
           { cause: err },
         );

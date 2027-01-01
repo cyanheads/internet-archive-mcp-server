@@ -8,6 +8,7 @@
  * @module tests/services/wayback-content.test
  */
 
+import '../helpers/immediate-wayback.js';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';

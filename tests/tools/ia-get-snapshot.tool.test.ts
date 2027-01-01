@@ -323,13 +323,8 @@ describe('iaGetSnapshot', () => {
     expect(text).toContain(`Recovery: ${recovery}`);
   });
 
-  it('maps a page-fetch 404 on the lookup path to no_snapshot_available too', async () => {
+  it('reports a replay failure for a timestamp prefix without claiming a lookup', async () => {
     const { McpError } = await import('@cyanheads/mcp-ts-core/errors');
-    mockService.findClosest.mockResolvedValue({
-      snapshotUrl: 'https://web.archive.org/web/20200101000000/https://example.com/',
-      timestamp: '20200101000000',
-      status: '200',
-    });
     const missing = new McpError(
       JsonRpcErrorCode.NotFound,
       'Fetch failed for https://web.archive.org/…. Status: 404',
@@ -343,7 +338,7 @@ describe('iaGetSnapshot', () => {
 
     expect(err).toMatchObject({
       code: JsonRpcErrorCode.NotFound,
-      message: 'No capture found at example.com for timestamp 20200101.',
+      message: 'Wayback could not replay example.com at timestamp 20200101.',
       data: { reason: 'no_snapshot_available' },
     });
     expect((err as InstanceType<typeof McpError>).data).not.toHaveProperty('body');
@@ -772,7 +767,8 @@ describe('iaGetSnapshot', () => {
       mockService.fetchContent.mockRejectedValueOnce(notFound('Not found.'));
       const missing = await runToolContract(iaGetSnapshot, { url: 'example.com', timestamp: '' });
       expect((missing.structuredContent as { error: unknown }).error).toMatchObject({
-        message: 'No capture found at example.com for timestamp 20260101000000.',
+        message:
+          'Wayback lists a capture of example.com at 20260101000000, but could not replay it.',
         data: { reason: 'no_snapshot_available' },
       });
     });
@@ -903,7 +899,7 @@ describe('iaGetSnapshot', () => {
       const result = await runToolContract(iaGetSnapshot, { url: CAPTURE, timestamp: '' });
 
       expect(errorOf(result)).toMatchObject({
-        message: `No capture found at ${ORIGINAL} for timestamp 20241231012939.`,
+        message: `Wayback could not replay ${ORIGINAL} at timestamp 20241231012939.`,
         data: { reason: 'no_snapshot_available' },
       });
     });
@@ -1663,15 +1659,15 @@ describe('iaGetSnapshot', () => {
 
     it.each<[ending: string, data: Record<string, unknown>, message: string]>([
       [
-        'a target Wayback never archived',
+        'a target whose replay returns 404',
         {
           status: 404,
           redirects: [
             { status: 302, captureTimestamp: ASKED_AT, target: 'http://parked.example.org/?s=1' },
           ],
-          deadEnd: { kind: 'not_archived' },
+          deadEnd: { kind: 'replay_missing' },
         },
-        'The capture of http://example.com/docs/report.pdf at 20250805171636 is an archived HTTP 302 redirect to http://parked.example.org/?s=1; the Wayback Machine has not archived that URL.',
+        'The capture of http://example.com/docs/report.pdf at 20250805171636 is an archived HTTP 302 redirect to http://parked.example.org/?s=1; Wayback returned HTTP 404 when replaying the target.',
       ],
       [
         'an archived error page of the target',

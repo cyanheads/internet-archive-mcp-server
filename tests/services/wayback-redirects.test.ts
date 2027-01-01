@@ -11,6 +11,7 @@
  * @module tests/services/wayback-redirects.test
  */
 
+import '../helpers/immediate-wayback.js';
 import { createServer, type Server } from 'node:http';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
@@ -77,8 +78,8 @@ const page =
   () =>
     new Response(html, { headers: { 'content-type': contentType } });
 
-/** Wayback's answer for a URL it has not archived: a 404 with no Memento-Datetime. */
-const NOT_ARCHIVED: FetchMockResponder = () =>
+/** A replay 404 without Memento-Datetime can occur even for an indexed capture. */
+const REPLAY_MISSING: FetchMockResponder = () =>
   new Response('Wayback Machine has not archived that URL.', {
     status: 404,
     headers: { 'content-type': 'text/html' },
@@ -573,15 +574,15 @@ describe('fetchContent following replay redirects (#63)', () => {
       ]
     >([
       [
-        'an archived redirect to a URL Wayback never archived',
+        'an archived redirect to an unavailable replay',
         REQUESTED,
         {
           [REQUESTED]: archived(302, PROMPT_TS, at(PROMPT_TS, PARKED)),
-          [at(PROMPT_TS, PARKED)]: NOT_ARCHIVED,
+          [at(PROMPT_TS, PARKED)]: REPLAY_MISSING,
         },
         {
           status: 404,
-          deadEnd: { kind: 'not_archived' },
+          deadEnd: { kind: 'replay_missing' },
           redirects: [{ status: 302, captureTimestamp: PROMPT_TS, target: PARKED }],
         },
         2,
@@ -849,7 +850,7 @@ describe('fetchContent following replay redirects (#63)', () => {
         [at('20200104000000', 'https://example.com/')]: nearest(
           at('20200104000551', 'https://example.com/'),
         ),
-        [at('20200104000551', 'https://example.com/')]: NOT_ARCHIVED,
+        [at('20200104000551', 'https://example.com/')]: REPLAY_MISSING,
       });
 
       const err = await withRetries(() =>
