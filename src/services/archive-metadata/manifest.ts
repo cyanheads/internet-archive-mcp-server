@@ -4,7 +4,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { invalidParams, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { ArchiveFile } from './types.js';
 
 const FILE_FIELDS = [
@@ -51,6 +51,34 @@ export function manifest(identifier: string, entries: unknown, count?: unknown) 
     incomplete:
       declaredFileCount !== undefined || !Array.isArray(entries) || entries.length !== files.length,
   };
+}
+
+/**
+ * Resolve the caller's spelling before checking format. A partial list can hide an exact
+ * match or another alias. On resume only the cursor's stored filename may be returned.
+ */
+export function namedFile(
+  files: ArchiveFile[],
+  name: string,
+  incomplete: boolean,
+  ctx: Context,
+  pinnedName?: string,
+): ArchiveFile | undefined {
+  const exact = files.find((f) => f.name === name);
+  if (exact) return pinnedName === undefined || name === pinnedName ? exact : undefined;
+  if (incomplete || name === pinnedName) return;
+
+  const normalized = name.normalize('NFC');
+  const matches = files.filter((f) => f.name.normalize('NFC') === normalized);
+  if (pinnedName !== undefined)
+    return matches.length === 1 && matches[0]?.name === pinnedName ? matches[0] : undefined;
+  if (matches.length > 1) {
+    throw invalidParams(
+      `Several files match after Unicode normalization. Pass an exact filename from ${JSON.stringify(matches.map((f) => f.name))}.`,
+      { reason: 'invalid_file', file: name, ...ctx.recoveryFor('invalid_file') },
+    );
+  }
+  return matches[0];
 }
 
 /** An incomplete list cannot support a definitive file miss. */

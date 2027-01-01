@@ -39,7 +39,7 @@ export const iaSearchInside = tool('ia_search_inside', {
       .string()
       .optional()
       .describe(
-        'Exact DjVuTXT filename from ia_get_item, e.g. "Strabo 02 Geography 3-5_djvu.txt". Each call searches one volume only. When omitted or blank, uses the file named by a download, stream or storage URL; otherwise searches the first DjVuTXT and, when several are listed, adds a notice giving the count.',
+        'DjVuTXT filename from ia_get_item, e.g. "Strabo 02 Geography 3-5_djvu.txt". An exact name wins. Otherwise a unique Unicode NFC match uses the stored spelling. Case and accents matter. Each call searches one volume only. When omitted or blank, uses the file named by a download, stream or storage URL, otherwise the first DjVuTXT with a count when several are listed.',
       ),
     limit: pageSizeInput(MAX_MATCHES)
       .default(20)
@@ -110,7 +110,7 @@ export const iaSearchInside = tool('ia_search_inside', {
       code: JsonRpcErrorCode.InvalidParams,
       thrownBy: 'service',
       severity: 'warning',
-      when: 'The requested file is absent from the manifest or is not DjVuTXT.',
+      when: 'The requested file is absent from the manifest, ambiguous after Unicode normalization, or not DjVuTXT.',
       recovery:
         'List files with ia_get_item and format "DjVuTXT", then pass an exact filename as file.',
     },

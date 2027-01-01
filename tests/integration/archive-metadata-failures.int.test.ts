@@ -228,6 +228,77 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+describe('ia_get_text manifest spelling', () => {
+  it('allows only the exact spelling when an entry lacks a name', async () => {
+    routeMetadata(() =>
+      Response.json({ result: [{ name: 'Cafe\u0301.txt', format: 'Text' }, {}] }),
+    );
+    routeDownload(() => new Response('hello'));
+    const alias = await runToolContract(iaGetText, { identifier: ID, file: 'Café.txt' });
+    expect(alias.structuredContent).toHaveProperty('error.data.reason', 'archive_unavailable');
+    const exact = await runToolContract(iaGetText, { identifier: ID, file: 'Cafe\u0301.txt' });
+    expect(exact.structuredContent).toMatchObject({ source_file: 'Cafe\u0301.txt', text: 'hello' });
+    expect(calls(isDownload)).toHaveLength(1);
+  });
+
+  it('reads a caption named by a URL using the stored spelling on both surfaces', async () => {
+    routeMetadata(Response.json({ result: [{ name: 'Cafe\u0301.srt', format: 'SubRip' }] }));
+    routeDownload(() => new Response('hello'));
+    const result = await runToolContract(iaGetText, {
+      identifier: 'https://archive.org/download/a-volume/Caf%C3%A9.srt',
+    });
+    expect(result.structuredContent).toMatchObject({
+      source_file: 'Cafe\u0301.srt',
+      text: 'hello',
+    });
+    expect(contentText(result)).toContain('Cafe\u0301.srt');
+    expect(calls(isDownload)[0]?.request.url).toBe(
+      'https://archive.org/download/a-volume/Cafe%CC%81.srt',
+    );
+  });
+
+  it.each(['Café.txt', 'café.txt', 'Cafe.txt', 'Ｃafé.txt'])(
+    'keeps unreadable exact names and non-equivalent inputs invalid (%s)',
+    async (file) => {
+      routeMetadata(
+        Response.json({
+          result: [
+            { name: 'Cafe\u0301.txt', format: 'Text' },
+            { name: 'Café.txt', format: 'Metadata' },
+          ],
+        }),
+      );
+      const result = await runToolContract(iaGetText, { identifier: ID, file });
+      expect(result.structuredContent).toHaveProperty('error.data.reason', 'invalid_file');
+      expect(contentText(result)).toContain('invalid_file');
+      expect(calls(isDownload)).toHaveLength(0);
+    },
+  );
+
+  it('lists all ambiguous spellings without inferring eligibility', async () => {
+    const names = ['Åö.txt', 'A\u030aö.txt'];
+    routeMetadata(
+      Response.json({
+        result: names.map((name, i) => ({ name, format: i ? 'Metadata' : 'Text' })),
+      }),
+    );
+    const result = await runToolContract(iaGetText, { identifier: ID, file: 'Åo\u0308.txt' });
+    expect(result.structuredContent).toHaveProperty('error.data.reason', 'invalid_file');
+    expect(result.structuredContent).toHaveProperty(
+      'error.data.recovery.hint',
+      expect.stringContaining('ia_get_item'),
+    );
+    for (const name of names) {
+      expect(result.structuredContent).toHaveProperty(
+        'error.message',
+        expect.stringContaining(name),
+      );
+      expect(contentText(result)).toContain(name);
+    }
+    expect(calls(isDownload)).toHaveLength(0);
+  });
+});
+
 describe('Metadata and download handling that stays as it was', () => {
   it('ia_get_text serves a page from the manifest and the download', async () => {
     routeMetadata(MANIFEST);

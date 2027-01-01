@@ -80,7 +80,7 @@ export const iaGetText = tool('ia_get_text', {
       .string()
       .optional()
       .describe(
-        'The text or caption file to read, named exactly as ia_get_item lists it, e.g. "Strabo 02 Geography 3-5_djvu.txt" or "Doctorin1946.asr.srt". It must be readable text: format DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks, or a .txt, .srt, or .vtt name whose format is not Metadata. Omit to read the default: the first DjVuTXT file, else Text, else Plain Text, else another .txt file, else SubRip or .srt, else Web Video Text Tracks or .vtt. With continuation, omit it or name the file the continuation reads; blank is omitted.',
+        'Text or caption filename from ia_get_item, e.g. "Strabo 02 Geography 3-5_djvu.txt" or "Doctorin1946.asr.srt". An exact name wins. Otherwise a unique Unicode NFC match uses the stored spelling. Case and accents matter. Use format DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks, or a .txt, .srt, or .vtt name whose format is not Metadata. Omit to read the first DjVuTXT file, else Text, Plain Text, another .txt file, SubRip or .srt, or Web Video Text Tracks or .vtt. With continuation, omit it or name the same file. Blank is omitted.',
       ),
     find: z
       .string()
@@ -168,7 +168,7 @@ export const iaGetText = tool('ia_get_text', {
     {
       reason: 'invalid_continuation',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A continuation is unknown, expired, belongs to another item, reads a different file than file names, or its file changed.',
+      when: 'A continuation is unknown, expired, belongs to another item, or its file changed or no longer matches the supplied name unambiguously.',
       recovery:
         'Omit continuation and restart with char_offset 0, or use the offset named in the error.',
       thrownBy: 'service',
@@ -215,7 +215,7 @@ export const iaGetText = tool('ia_get_text', {
     {
       reason: 'invalid_file',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'file, or the file a download, stream, or storage-node URL names, is not in the item manifest or is not readable text or captions (leaf requires DjVuTXT).',
+      when: 'The supplied or URL-derived filename is missing from the manifest, ambiguous after Unicode normalization, or not readable text or captions (leaf requires DjVuTXT).',
       recovery:
         'Pass a file name ia_get_item lists with format DjVuTXT, Text, Plain Text, SubRip, or Web Video Text Tracks, or a .txt, .srt, or .vtt file whose format is not Metadata, or omit file for the default readable file; download any other format from its download_url.',
       severity: 'warning',

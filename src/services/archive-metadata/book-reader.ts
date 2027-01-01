@@ -6,7 +6,7 @@
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { invalidParams, notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { normalizeQuotes } from '../normalize-quotes.js';
-import { incompleteManifest } from './manifest.js';
+import { incompleteManifest, namedFile } from './manifest.js';
 import type { ArchiveFile } from './types.js';
 
 /** A query for a single volume. Offsets count returned index matches, including repeated leaves. */
@@ -100,7 +100,7 @@ export function selectVolume(
 ) {
   const { identifier, file, leaf } = input;
   const volumes = files.filter((f) => f.format?.toLowerCase() === 'djvutxt');
-  const selected = file === undefined ? volumes[0] : files.find((f) => f.name === file);
+  const selected = file === undefined ? volumes[0] : namedFile(files, file, incomplete, ctx);
   if (!selected && incomplete) throw incompleteManifest(ctx);
   if (!selected && file === undefined) throw missingOcr(ctx);
   if (selected?.format?.toLowerCase() !== 'djvutxt') {

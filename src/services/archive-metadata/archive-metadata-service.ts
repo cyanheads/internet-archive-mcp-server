@@ -38,7 +38,7 @@ import {
   selectVolume,
   storageRedirect,
 } from './book-reader.js';
-import { incompleteManifest, isEntry, manifest } from './manifest.js';
+import { incompleteManifest, isEntry, manifest, namedFile } from './manifest.js';
 import { findTextPage, readTextPage, type TextCheckpoint } from './read-text-page.js';
 import { readScan } from './scan-page.js';
 import type {
@@ -860,7 +860,11 @@ export class ArchiveMetadataService {
           sameItem && cursor ? cursor.nextCharOffset : 0,
         );
       }
-      if (file !== undefined && file !== cursor.file) {
+      if (
+        file !== undefined &&
+        file !== cursor.file &&
+        file.normalize('NFC') !== cursor.file.normalize('NFC')
+      ) {
         throw new McpError(
           JsonRpcErrorCode.ValidationError,
           `The continuation reads "${cursor.file}", but this call names "${file}".`,
@@ -890,9 +894,12 @@ export class ArchiveMetadataService {
         ? identifier
         : undefined;
 
-    const name = cursor?.file ?? file;
-    const readable = name === undefined ? files.filter(isReadableText) : undefined;
-    const textFile = readable ? defaultTextFile(readable) : files.find((f) => f.name === name);
+    const name = file ?? cursor?.file;
+    const readable = name === undefined ? files.filter(isReadableText) : [];
+    const textFile =
+      name === undefined
+        ? defaultTextFile(readable)
+        : namedFile(files, name, incomplete, ctx, cursor?.file);
     if (!textFile) {
       if (cursor) throw continuationError('invalid_continuation', charOffset);
       if (incomplete) throw incompleteManifest(ctx);
@@ -903,7 +910,7 @@ export class ArchiveMetadataService {
       );
     }
     if (!cursor && name !== undefined && !isReadableText(textFile)) {
-      throw invalidFile(ctx, resolved, name, textFile);
+      throw invalidFile(ctx, resolved, textFile.name, textFile);
     }
 
     const size = Number(textFile.size);
@@ -1104,7 +1111,7 @@ export class ArchiveMetadataService {
         ...(nextContinuation && { nextContinuation }),
         ...(continuationNotice && { continuationNotice }),
         ...(sourceFileBytes !== undefined && { sourceFileBytes }),
-        ...(readable && readable.length > 1 && { textFiles: textFileSummary(readable) }),
+        ...(readable.length > 1 && { textFiles: textFileSummary(readable) }),
       };
     });
     if (!('stopped' in read)) return read;

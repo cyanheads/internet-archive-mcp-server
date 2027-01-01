@@ -71,6 +71,41 @@ it('keeps the scan number distinct from display position and printed label in se
   expect(text(result)).toContain('Leaf 5');
 });
 
+it('uses the stored stem for a leaf with a decomposed explicit filename and corrected identifier', async () => {
+  http.route({ match: 'https://archive.org/metadata/BOOK', respond: Response.json({}) });
+  metadata({
+    ...item,
+    files: [txt, xml, { ...txt, name: 'ö_djvu.txt' }, { ...xml, name: 'ö_djvu.xml' }],
+  });
+  wrapper(() => new Response(page('ö_0005.djvu')));
+  const result = await run({
+    identifier: 'https://archive.org/download/BOOK/book_djvu.txt',
+    file: 'o\u0308_djvu.txt',
+  });
+  expect(result.structuredContent).toMatchObject({
+    source_file: 'ö_djvu.txt',
+    reader_url: 'https://archive.org/details/book/%C3%B6/page/leaf5/mode/1up',
+    notice: expect.stringContaining('"BOOK"'),
+  });
+  expect(text(result)).toContain('ö_djvu.txt');
+  expect(text(result)).not.toContain('DjVuTXT files');
+  expect(new URL(http.calls[2]!.request.url).searchParams.get('path')).toBe(
+    '/7/items/book/ö_djvu.xml',
+  );
+});
+
+it('requires an exact companion XML name even for canonically equivalent stems', async () => {
+  metadata({
+    ...item,
+    files: [
+      { ...txt, name: 'ö_djvu.txt' },
+      { ...xml, name: 'o\u0308_djvu.xml' },
+    ],
+  });
+  failure(await run({ file: 'ö_djvu.txt' }), 'no_text_file');
+  expect(http.calls).toHaveLength(1);
+});
+
 it('counts unlabeled scans, reads words in line order and pages only this leaf', async () => {
   metadata(mapped);
   wrapper(() => new Response(page()));

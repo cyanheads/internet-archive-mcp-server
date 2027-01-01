@@ -2544,6 +2544,58 @@ describe('ArchiveMetadataService continuation checkpoints', () => {
     expect(second).not.toHaveProperty('textFiles');
   });
 
+  it('keeps the stored file pinned through multiple alias and find resumes', async () => {
+    const stored = 'Vo\u0308lker_djvu.txt';
+    const file = 'Völker_djvu.txt';
+    const downloads = volumes({ [stored]: 'abc abc abc' });
+    const ctx = createMockContext({ errors: iaGetText.errors });
+    const svc = buildService();
+    const first = await svc.getTextContent('strabo', 3, 0, ctx, deadline(), { file });
+    const next = await svc.getTextContent('strabo', 3, 0, ctx, deadline(), {
+      file,
+      continuation: first.nextContinuation,
+      find: 'abc',
+    });
+    const last = await svc.getTextContent('strabo', 3, 0, ctx, deadline(), {
+      file: stored,
+      continuation: next.nextContinuation,
+      find: 'abc',
+    });
+    expect(next).toMatchObject({ sourceFile: stored, charOffset: 4, text: 'abc' });
+    expect(last).toMatchObject({ sourceFile: stored, charOffset: 8, text: 'abc' });
+    expect(downloads).toEqual([stored, stored, stored]);
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(6);
+  });
+
+  it('never changes a continuation to an equivalent file or guesses among aliases', async () => {
+    const stored = 'Åö_djvu.txt';
+    const sibling = 'A\u030aö_djvu.txt';
+    const alias = 'Åo\u0308_djvu.txt';
+    let listed = [stored];
+    const downloads = volumes({ [stored]: 'first', [sibling]: 'other' }, () => listed);
+    const ctx = createMockContext({ errors: iaGetText.errors });
+    const svc = buildService();
+    const first = await svc.getTextContent('strabo', 2, 0, ctx, deadline(), { file: stored });
+    const resume = (file?: string) =>
+      svc.getTextContent('strabo', 2, 0, ctx, deadline(), {
+        continuation: first.nextContinuation,
+        file,
+      });
+    listed = [sibling, stored];
+    await expect(resume(alias)).rejects.toMatchObject({ data: { reason: 'invalid_continuation' } });
+    await expect(resume(sibling)).rejects.toMatchObject({
+      data: { reason: 'invalid_continuation' },
+    });
+    await expect(resume(stored)).resolves.toMatchObject({ text: 'rs' });
+    listed = [sibling];
+    for (const file of [undefined, stored, sibling, alias]) {
+      await expect(resume(file)).rejects.toMatchObject({
+        data: { reason: 'invalid_continuation' },
+      });
+    }
+    expect(downloads).toEqual([stored, stored]);
+  });
+
   it('accepts a file naming the file its continuation reads', async () => {
     volumes({ 'Vol 01_djvu.txt': 'first volume', 'Vol 02_djvu.txt': 'second volume' });
     const ctx = createMockContext();

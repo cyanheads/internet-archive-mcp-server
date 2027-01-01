@@ -83,6 +83,88 @@ afterEach(() => {
 afterAll(() => http.restore());
 
 describe('BookReader search inside', () => {
+  it('uses the stored document and reader link for an equivalent URL filename', async () => {
+    metadata(
+      Response.json({
+        ...item,
+        files: [...item.files, { name: 'Vo\u0308lker_djvu.txt', format: 'DjVuTXT' }],
+      }),
+    );
+    search(Response.json(hits));
+    const result = await run({
+      identifier: `https://archive.org/stream/${identifier}/V%C3%B6lker_djvu.txt`,
+      file: ' ',
+      limit: 1,
+    });
+    const reader =
+      'https://archive.org/details/seattlecitydirec00seat/Vo%CC%88lker/page/leaf25/mode/1up';
+    expect(result.structuredContent).toMatchObject({
+      source_file: 'Vo\u0308lker_djvu.txt',
+      matches: [{ reader_url: reader }],
+    });
+    expect(text(result)).toContain('Vo\u0308lker_djvu.txt');
+    expect(text(result)).toContain(reader);
+    expect(text(result)).not.toContain('DjVuTXT files');
+    expect(http.calls).toHaveLength(2);
+    expect(new URL(http.calls[1]!.request.url).searchParams.get('doc')).toBe('Vo\u0308lker');
+  });
+
+  it('names ambiguous files even when only one is DjVuTXT', async () => {
+    const names = ['Åö_djvu.txt', 'A\u030aö_djvu.txt'];
+    metadata(
+      Response.json({
+        ...item,
+        files: names.map((name, i) => ({ name, format: i ? 'Metadata' : 'DjVuTXT' })),
+      }),
+    );
+    const result = await run({ file: 'Åo\u0308_djvu.txt' });
+    failure(result, 'invalid_file');
+    for (const name of names) {
+      expect(result.structuredContent).toHaveProperty(
+        'error.message',
+        expect.stringContaining(name),
+      );
+      expect(text(result)).toContain(name);
+    }
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('requires a complete manifest for a nonexact selection', async () => {
+    metadata(
+      Response.json({
+        ...item,
+        files: [{ name: 'ö_djvu.txt', format: 'DjVuTXT' }],
+        files_count: 2,
+      }),
+    );
+    failure(await run({ file: 'o\u0308_djvu.txt' }), 'archive_unavailable');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it.each(['ö', 'o\u0308'])(
+    'checks the exact file format before any alternative (%j)',
+    async (stem) => {
+      metadata(
+        Response.json({
+          ...item,
+          files: [
+            { name: 'o\u0308_djvu.txt', format: 'DjVuTXT' },
+            { name: 'ö_djvu.txt', format: 'Metadata' },
+          ],
+        }),
+      );
+      search(Response.json(hits));
+      const result = await run({ file: `${stem}_djvu.txt` });
+      if (stem === 'ö') {
+        failure(result, 'invalid_file');
+        expect(http.calls).toHaveLength(1);
+      } else {
+        expect(result.structuredContent).toMatchObject({ source_file: 'o\u0308_djvu.txt' });
+        expect(http.calls).toHaveLength(2);
+      }
+    },
+  );
+
   it('joins by leaf and sends the item directory, document and terms as parameters', async () => {
     metadata(Response.json(item));
     search(Response.json(hits));
