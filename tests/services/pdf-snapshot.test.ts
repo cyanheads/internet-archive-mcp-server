@@ -5,6 +5,7 @@
  */
 
 import { Buffer } from 'node:buffer';
+import { fileURLToPath } from 'node:url';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { CallDeadline } from '@/services/call-deadline.js';
@@ -385,6 +386,29 @@ describe('createPdfParseMutex', () => {
 });
 
 describe('extractPdfSnapshot', () => {
+  it('opens a Latin PDF when the local character map directory uses Windows separators', async () => {
+    const directory = fileURLToPath('file:///C:/Program%20Files/archive/cmaps/', { windows: true });
+    vi.resetModules();
+    vi.doMock('node:url', { spy: true });
+    try {
+      const url = await import('node:url');
+      vi.mocked(url.fileURLToPath).mockReturnValue(directory);
+      const windows = await import('@/services/wayback/pdf-snapshot.js');
+      const result = await windows.extractPdfSnapshot(
+        buildTestPdf([['Alphabet']]),
+        META,
+        {},
+        makeDeadline(),
+        new AbortController().signal,
+      );
+      expect(result.text).toBe('--- Page 1 ---\nAlphabet');
+      expect(url.fileURLToPath).toHaveBeenCalled();
+    } finally {
+      vi.doUnmock('node:url');
+      vi.resetModules();
+    }
+  });
+
   it('extracts multi-page PDF with page-break markers and pageCount, and accepts Node Buffer input', async () => {
     const pdf = buildTestPdf([
       ['First page title', 'Line two on page one'],

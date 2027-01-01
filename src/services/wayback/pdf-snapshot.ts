@@ -23,11 +23,13 @@ import type { ArchivedRedirect, SnapshotContent } from './types.js';
 export const MAX_PDF_BYTES = 25 * 1024 * 1024;
 
 // Source runs use the development dependency. Installed builds carry only its packed maps.
-const cMapUrl = fileURLToPath(
+const cMapDirectory = fileURLToPath(
   import.meta.url.endsWith('.ts')
     ? new URL('./cmaps/', import.meta.resolve('pdfjs-dist/package.json'))
     : new URL('../../cmaps/', import.meta.url),
 );
+// PDF.js requires a trailing slash. A backslash inside a POSIX directory name is literal.
+const cMapUrl = cMapDirectory.endsWith('\\') ? cMapDirectory.replaceAll('\\', '/') : cMapDirectory;
 
 const EMPTY_PDF_DETAIL = 'is an empty (0-byte) PDF, so it has no text to return';
 const OVERSIZED_PDF_DETAIL = `is a PDF larger than the 25 MiB (${MAX_PDF_BYTES.toLocaleString('en-US')} bytes) limit`;
