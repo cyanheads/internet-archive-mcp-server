@@ -70,7 +70,7 @@ function searchUrl(params: BroadcastSearchParams, ctx: Context) {
     ...(params.sort !== 'relevance' && { sort: params.sort }),
     aggregations: 'false',
   }).toString();
-  return url.href;
+  return { url: url.href, canExtendDate: to !== '*' && to !== '9999-12-31' };
 }
 
 const row = z.object({
@@ -154,7 +154,7 @@ export async function searchBroadcasts(
   deadline: CallDeadline,
   headers: Record<string, string>,
 ) {
-  const url = searchUrl(params, ctx);
+  const { url, canExtendDate } = searchUrl(params, ctx);
   const outage = { reason: 'search_unavailable', ...ctx.recoveryFor('search_unavailable') };
   let payload: unknown;
   try {
@@ -206,6 +206,7 @@ export async function searchBroadcasts(
     throw serviceUnavailable(`${UPSTREAM} returned inconsistent page counts.`, outage);
   }
   return {
+    canExtendDate,
     total_found: total,
     hits: hits.map((hit) => {
       const record = mapHit(hit, params.medium);

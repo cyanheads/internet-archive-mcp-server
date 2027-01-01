@@ -24,7 +24,7 @@ const metadata = z
 export const iaSearchBroadcasts = tool('ia_search_broadcasts', {
   title: 'Search Internet Archive Broadcasts',
   description:
-    'Find phrases in TV captions or radio transcripts across broadcasts. Returns snippets and timed links when available. Verify speakers and exact wording against the recording. The index total can exceed the rows available across all pages. Follow next_page even on a short page, keeping the same limit. Narrow by air date or TV channel to search within the first 10,000 matches.',
+    'Find phrases in TV captions or radio transcripts across broadcasts. Returns snippets and timed links when available. Verify speakers and exact wording against the recording. The index total can exceed the rows available across all pages. Follow next_page even on a short page, keeping the same limit. Narrow by UTC date or TV channel to search within the first 10,000 matches. US evening broadcasts can fall on the next UTC day.',
   annotations: { readOnlyHint: true, openWorldHint: true },
   inputAliases: { rows: 'limit' },
   input: z.object({
@@ -48,13 +48,13 @@ export const iaSearchBroadcasts = tool('ia_search_broadcasts', {
     date_from: z
       .string()
       .optional()
-      .describe(
-        'First air date, inclusive (YYYY, YYYY-MM or YYYY-MM-DD). Omit for no lower bound.',
-      ),
+      .describe('First UTC day, inclusive (YYYY, YYYY-MM or YYYY-MM-DD). Omit for no lower bound.'),
     date_to: z
       .string()
       .optional()
-      .describe('Last air date, inclusive (YYYY, YYYY-MM or YYYY-MM-DD). Omit for no upper bound.'),
+      .describe(
+        'Last UTC day, inclusive (YYYY, YYYY-MM or YYYY-MM-DD). Include the next day for US evening broadcasts. Omit for no upper bound.',
+      ),
     sort: z
       .enum(['relevance', 'date:asc', 'date:desc'])
       .default('relevance')
@@ -91,11 +91,15 @@ export const iaSearchBroadcasts = tool('ia_search_broadcasts', {
             identifier: z
               .string()
               .describe('Archive item identifier. Pass to ia_get_item for program metadata.'),
-            title: metadata.describe('Program title as indexed.'),
+            title: metadata.describe(
+              'Program title as indexed. May include the local air date and time.',
+            ),
             channel: metadata.describe(
               'Channel from the indexed creator field, often absent for radio.',
             ),
-            date: metadata.describe('Indexed broadcast date.'),
+            date: metadata.describe(
+              'Indexed UTC day of the broadcast, which may differ from the local date.',
+            ),
             start_seconds: z
               .number()
               .nonnegative()
@@ -128,7 +132,7 @@ export const iaSearchBroadcasts = tool('ia_search_broadcasts', {
       .string()
       .optional()
       .describe(
-        'Page size adjustments, incomplete coverage, paging limits or why a page is empty.',
+        'Page size adjustments, incomplete coverage, paging limits, UTC date guidance or why a page is empty.',
       ),
   },
   enrichmentTrailer: { notice: { render: (value) => escapeMarkdownInline(String(value)) } },
@@ -136,7 +140,7 @@ export const iaSearchBroadcasts = tool('ia_search_broadcasts', {
     {
       reason: 'invalid_date_range',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An air date is invalid or date_from falls after date_to.',
+      when: 'A UTC date is invalid or date_from falls after date_to.',
       recovery: 'Use real YYYY, YYYY-MM or YYYY-MM-DD dates with date_from no later than date_to.',
       severity: 'warning',
       thrownBy: 'service',
@@ -195,7 +199,7 @@ export const iaSearchBroadcasts = tool('ia_search_broadcasts', {
         ctx.recoveryFor('page_limit_exceeded'),
       );
     const { size: limit, notice } = pageSize(ctx, 'limit', input.limit, LIMIT_CAP);
-    const result = await getArchiveSearchService().searchBroadcasts(
+    const { canExtendDate, ...result } = await getArchiveSearchService().searchBroadcasts(
       { ...input, limit },
       ctx,
       deadline,
@@ -208,6 +212,10 @@ export const iaSearchBroadcasts = tool('ia_search_broadcasts', {
     else if (result.hits.length < Math.min(limit, remaining))
       notices.push(
         'The index returned fewer hits than expected. Reading every page may still leave gaps.',
+      );
+    if (page === 1 && canExtendDate && result.hits.length < limit)
+      notices.push(
+        'For a US evening broadcast, try extending date_to by one day. The index uses UTC days.',
       );
     const more = remaining > limit;
     const next = more && (page + 1) * limit <= WINDOW;

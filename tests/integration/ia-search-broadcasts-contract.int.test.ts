@@ -188,6 +188,65 @@ it('advertises and enforces a strict page cap', async () => {
   }
 });
 
+it('identifies UTC days on both bounds and indexed dates', () => {
+  expect(iaSearchBroadcasts.input.shape.date_from.description).toContain('UTC');
+  expect(iaSearchBroadcasts.input.shape.date_to.description).toContain('UTC');
+  expect(iaSearchBroadcasts.output.shape.hits.element.shape.date.description).toContain('UTC');
+});
+
+it.each([
+  ['tv', 0],
+  ['radio', 0],
+  ['tv', 1],
+  ['radio', 1],
+] as const)(
+  'suggests a later UTC bound on a short %s page with %i matches',
+  async (medium, total) => {
+    route(
+      success(
+        total,
+        total ? [{ fields: { identifier: 'news', date: '2021-10-13T00:00:00Z' } }] : [],
+      ),
+    );
+    const result = await run({ medium, date_to: ' 2021-10-13 ' });
+    expect(result.structuredContent).not.toHaveProperty('canExtendDate');
+    expect(sent().get('user_query')).toBe('(news) AND date:[* TO 2021-10-13]');
+    expect(result.structuredContent).toMatchObject({ total_found: total });
+    for (const detail of ['UTC', 'date_to', 'one day', ...(total ? [] : ['No matches'])]) {
+      expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(detail) });
+      expect(text(result)).toContain(detail);
+    }
+    if (total) {
+      expect(result.structuredContent).toHaveProperty('hits.0.date', '2021-10-13T00:00:00Z');
+      expect(result.structuredContent).not.toHaveProperty('hits.0.title');
+      expect(text(result)).toContain('2021-10-13T00:00:00Z');
+    }
+  },
+);
+
+it('appends UTC advice alongside clamping and incomplete coverage', async () => {
+  route(success(300));
+  const result = await run({ limit: 200, date_to: '2020-02' });
+  expect(sent().get('user_query')).toBe('(news) AND date:[* TO 2020-02-29]');
+  expect(result.structuredContent).toMatchObject({ next_page: 2, cap: 100, shown: 0 });
+  for (const detail of ['limit 200', 'fewer', 'UTC']) {
+    expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(detail) });
+    expect(text(result)).toContain(detail);
+  }
+});
+
+it('uses the applied limit for a full capped page', async () => {
+  route(
+    success(
+      300,
+      Array.from({ length: 100 }, () => ({ fields: { identifier: 'news' } })),
+    ),
+  );
+  const result = await run({ limit: 200, date_to: '2020' });
+  expect(result.structuredContent).toMatchObject({ next_page: 2, cap: 100, shown: 100 });
+  expect(text(result)).not.toContain('UTC');
+});
+
 it('combines cap and coverage notices even when an intermediate page is empty', async () => {
   route(success(320));
   const result = await run({ limit: 200 });
@@ -233,6 +292,21 @@ it.each([
   );
   failure(await run({ page, limit: 10 }), 'search_unavailable');
   expect(http.calls).toHaveLength(1);
+});
+
+it.each([
+  [{ date_to: '  ' }, 1],
+  [{ date_to: '9999' }, 1],
+  [{ date_to: '9999-12' }, 1],
+  [{ date_to: ' 9999-12-31 ' }, 1],
+  [{ date_to: '2021', page: 2 }, 11],
+  [{ date_to: '2021', limit: 1 }, 1],
+] as const)('keeps an ordinary page quiet when no date hint applies (%j)', async (input, total) => {
+  route(success(total, [{ fields: { identifier: 'news' } }]));
+  const result = await run(input);
+  expect(result.structuredContent).toMatchObject({ total_found: total });
+  expect(result.structuredContent).not.toHaveProperty('notice');
+  expect(text(result)).not.toContain('UTC');
 });
 
 it('recognizes an ordinary partial final page with an open date bound', async () => {
