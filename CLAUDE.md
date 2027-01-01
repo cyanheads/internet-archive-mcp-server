@@ -242,8 +242,7 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                              # createApp() entry point (wires lookupIdentifiers into initArchiveMetadataService)
   config/
-    input-handling.ts                   # blankAsUnset: false for both createApp and tool contract tests
-    input-handling.ts                   # Preserve rejected blank scan and year filters
+    input-handling.ts                   # blankAsUnset: false for createApp and tool contract tests, so a blank scan or year filter is rejected
     server-config.ts                    # IA_USER_AGENT, IA_REQUEST_TIMEOUT_MS, IA_MAX_SNAPSHOT_CHARS, IA_CLAMP_LIMITS, IA_ALLOW_OMITTED_TIMESTAMP, pageSizeInput()
   services/
     upstream-errors.ts                  # Shared transport/429 classification + retry predicate
@@ -256,9 +255,10 @@ src/
     scan-storage.ts                     # Private temporary SQLite storage for large scans
     wayback/
       wayback-service.ts                # WaybackService — replay (incl. direct fetchReplay), Availability API, CDX API (with %2A encoding)
+      wayback-pacing.ts                 # Shared replay and CDX scheduling, queue deadlines and cooldown
       cdx-page.ts                       # CDX header, capture identity and continuation parsing
       cdx-path-filter.ts                # Keep directory wildcards within the canonical CDX path
-      cdx-revisits.ts                   # Revisit detection, CDX filter construction, digest resolution, and closest-window revisit selection
+      cdx-revisits.ts                   # Revisit detection, CDX filter construction, digest resolution, time group recovery and closest-window selection
       pdf-snapshot.ts                   # Bounded PDF snapshot download (25 MiB cap), single-flight abortable parse mutex, and page-by-page unpdf extraction
       read-replay.ts                    # Replay stream decoding, cancellation and deadline
       replay-page.ts                    # Page selection, phrase search and link collection
@@ -279,7 +279,7 @@ src/
       archive-metadata-service.ts       # ArchiveMetadataService — Metadata API, other_fields/otherMetadata, reviews, downloads, BookReader search
       book-reader.ts                    # OCR volume selection (incl. multi-volume count), storage routing, leaf-to-page mapping
       scan-page.ts                      # Verify the DjVu XML document and scan leaf before returning page text
-      manifest.ts                       # Shared file entries and completeness checks
+      manifest.ts                       # File entries, completeness checks and exact or unique NFC selection
       item-reference.ts                 # Identifier or archive.org item URL → item identifier + file
       read-text-page.ts                 # UTF-16 pages with UTF-8 byte checkpoints, at an offset or at a phrase's first match
       types.ts                          # Metadata, review, and text-content domain types
@@ -309,7 +309,7 @@ src/
 - **Bounded single-flight PDF extraction (`pdf-snapshot.ts`):** `ia_get_snapshot` reads `application/pdf` and `application/x-pdf` captures directly from the served response in one Wayback request (for both `as_archived: false` and `true`) with a 25 MiB cap (`Content-Length` pre-read and streamed bytes), parsing page by page via `unpdf` behind a single-flight abortable mutex outside the retry loop (isolated from HTML/text calls). Over-cap, 0-byte, encrypted, or damaged PDFs fail non-retried as `non_text_capture`; deadline expiry fails as `content_fetch_failed`. Predefined CJK character maps load locally. After PDF headers arrive, the call deadline governs the body.
 - **Scoped HTML reference decoding:** `decodePageReferences` (106 WHATWG legacy names + numeric references valid without `;`, linear `indexOf('&')` scan) applies only to `PageLines.text`. Attribute values and `descriptionToText` remain strictly `;`-terminated via `decodeReferences`.
 - **`find` punctuation folding vs query quote normalization:** `foldPunctuation` in `phrase-matcher.ts` folds 16 BMP quote/dash variants 1:1 to `'`, `"`, or `-` after the `< 0x80` fast path and before lazy `buildFoldTable()` (leaving guillemets, primes, backtick, fullwidth quotes, accents, `…`, and `--` exact). `normalizeQuotes` in `normalize-quotes.ts` normalizes outermost matched typographic double quotes (including guillemets and fullwidth `＂`) in `ia_search_items`, `ia_search_full_text`, `ia_search_broadcasts`, and `ia_search_inside` queries.
-- **Limits and timeouts:** `IA_CLAMP_LIMITS` (via `pageSizeInput`) governs `ia_search_items.rows` (2,500), `ia_search_full_text.limit` and `ia_search_broadcasts.limit` (100 each), `ia_get_item.max_files` (3,000), `ia_find_snapshots.limit` (10,000), and `ia_search_inside.limit` (2,000); `ia_get_item.max_reviews` is uncapped and unaffected. `IA_REQUEST_TIMEOUT_MS` sets the per-request timeout. `ia_search_broadcasts` uses the remaining call budget once. `ia_search_full_text` shares that budget with one retry for a transient 500, 502, 503 or 504 within five seconds. Each `ia_find_snapshots` history request uses the remaining budget, including on retries and cursor recovery. The budget is `max(55 s, IA_REQUEST_TIMEOUT_MS)`.
+- **Limits and timeouts:** `IA_CLAMP_LIMITS` (via `pageSizeInput`) governs `ia_search_items.rows` (2,500), `ia_search_full_text.limit` and `ia_search_broadcasts.limit` (100 each), `ia_get_item.max_files` (3,000), `ia_find_snapshots.limit` (10,000), and `ia_search_inside.limit` (2,000); `ia_get_item.max_reviews` is uncapped and unaffected. `IA_REQUEST_TIMEOUT_MS` sets the per-request timeout. `ia_search_broadcasts` uses the remaining call budget once. `ia_search_full_text` shares that budget with one retry for a transient 500, 502, 503 or 504 within five seconds. Each `ia_find_snapshots` history request uses the remaining budget, including on retries and cursor recovery. Both Wayback tools charge queue time to the same deadline. A refused replay or CDX connection pauses both routes. The budget is `max(55 s, IA_REQUEST_TIMEOUT_MS)`.
 
 ---
 

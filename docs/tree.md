@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2026-12-30 04:47:18
+Generated on: 2027-01-01 20:40:15
 
 ```text
 internet-archive-mcp-server/
@@ -201,6 +201,7 @@ internet-archive-mcp-server/
 │   │   │   ├── replay-page.ts
 │   │   │   ├── types.ts
 │   │   │   ├── wayback-capture-url.ts
+│   │   │   ├── wayback-pacing.ts
 │   │   │   ├── wayback-service.ts
 │   │   │   └── wayback-timestamp.ts
 │   │   ├── call-deadline.ts
@@ -221,6 +222,7 @@ internet-archive-mcp-server/
 │   │   ├── cpu-time.ts
 │   │   ├── fetch-responders.ts
 │   │   ├── first-text-block.ts
+│   │   ├── immediate-wayback.ts
 │   │   ├── run-tool-contract.ts
 │   │   └── test-pdf.ts
 │   ├── integration/
@@ -233,7 +235,8 @@ internet-archive-mcp-server/
 │   │   ├── ia-search-inside-contract.int.test.ts
 │   │   ├── ia-search-items-contract.int.test.ts
 │   │   ├── wayback-contract.int.test.ts
-│   │   └── wayback-history.int.test.ts
+│   │   ├── wayback-history.int.test.ts
+│   │   └── wayback-pacing.int.test.ts
 │   ├── prompts/
 │   ├── resources/
 │   │   └── ia-item.resource.test.ts
