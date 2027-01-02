@@ -27,6 +27,12 @@ export const MAX_FOLLOWUP_DIGESTS = 30;
 /** Maximum rows requested in the single follow-up digest lookup. */
 export const FOLLOWUP_CDX_LIMIT = 1_000;
 
+/** Maximum extra follow-up queries to rescue unknown digests starved out of a capped batch. */
+export const MAX_RESCUE_QUERIES = 3;
+
+/** Maximum retries for a capped multi-digest positive-match settlement query. */
+export const MAX_SETTLE_RETRIES = 2;
+
 /**
  * Java-regex metacharacters. CDX reads a `filter` value as a Java regex, so each is escaped for
  * a media type or digest to match only itself.
@@ -60,6 +66,8 @@ export interface RevisitResolutionResult {
   hitDigestCap: boolean;
   /** Matching rows (up to `targetCount`), paired with their index in the input slice. */
   kept: { record: CdxRecord; rawIndex: number }[];
+  /** Whether at least one unresolved row in the consumed prefix came from an unsettled capped digest. */
+  lookupCapped: boolean;
   /** Digests resolved to non-matches in the consumed prefix, never ambiguous or unknown ones. */
   mismatches: Set<string>;
   /** Positions in the primary listing whose revisit metadata could not be resolved. */
@@ -175,6 +183,103 @@ export function buildDigestFollowUpParams(
 }
 
 /**
+ * Build the filtered positive-match CDX query that checks whether candidate mismatch digests
+ * have any non-revisit original matching `config` across full history. Uses `limit=1` (no
+ * `collapse`) for a single digest, and `collapse=digest` with `limit=1000` for multiple digests.
+ */
+export function buildPositiveMatchParams(
+  url: string,
+  digests: readonly string[],
+  config: RevisitFilterConfig,
+): URLSearchParams {
+  const single = digests.length === 1;
+  const qp = new URLSearchParams({
+    url,
+    output: 'json',
+    fl: 'timestamp,original,statuscode,mimetype,digest',
+    limit: single ? '1' : String(FOLLOWUP_CDX_LIMIT),
+  });
+  if (!single) qp.set('collapse', 'digest');
+  qp.append('filter', digestFilter(digests));
+  qp.append('filter', '!statuscode:-');
+  qp.append('filter', `!mimetype:(?i)${REVISIT_MIMETYPE}`);
+  if (config.statusFilter) qp.append('filter', cdxStatusFilter(config.statusFilter, false));
+  if (config.resolvedMimetypeFilter) {
+    qp.append('filter', cdxMimetypeFilter(config.resolvedMimetypeFilter, false));
+  }
+  return qp;
+}
+
+/**
+ * Build the filtered conflict-check CDX query that checks whether candidate matching digests
+ * have any non-revisit original conflicting with an expected `statuscode` or normalized
+ * `mimetype` across full history. Uses `limit=1` (no `collapse`) for a single digest, and
+ * `collapse=digest` with `limit=1000` for multiple digests.
+ */
+export function buildConflictMatchParams(
+  url: string,
+  digests: readonly string[],
+  conflict: { field: 'status'; value: string } | { field: 'mimetype'; value: string },
+): URLSearchParams {
+  const single = digests.length === 1;
+  const qp = new URLSearchParams({
+    url,
+    output: 'json',
+    fl: 'timestamp,original,statuscode,mimetype,digest',
+    limit: single ? '1' : String(FOLLOWUP_CDX_LIMIT),
+  });
+  if (!single) qp.set('collapse', 'digest');
+  qp.append('filter', digestFilter(digests));
+  qp.append('filter', '!statuscode:-');
+  qp.append('filter', `!mimetype:(?i)${REVISIT_MIMETYPE}`);
+  qp.append(
+    'filter',
+    conflict.field === 'status'
+      ? `!${cdxStatusFilter(conflict.value, false)}`
+      : `!${cdxMimetypeFilter(conflict.value, false)}`,
+  );
+  return qp;
+}
+
+/** Whether `info` has conflicting original metadata under `config` (never safe to exclude). */
+export function isAmbiguousForConfig(
+  info: DigestInfo | undefined,
+  config: RevisitFilterConfig,
+): boolean {
+  return (
+    info !== undefined &&
+    (info.status === 'ambiguous' ||
+      (config.resolvedMimetypeFilter !== undefined && info.mimetype === 'ambiguous'))
+  );
+}
+
+/** Whether `info` is absent or missing a field required to evaluate `config`. */
+export function isIncompleteForConfig(
+  info: DigestInfo | undefined,
+  config: RevisitFilterConfig,
+): boolean {
+  return (
+    !info ||
+    (config.statusFilter !== undefined && info.status === undefined) ||
+    (config.resolvedMimetypeFilter !== undefined && info.mimetype === undefined)
+  );
+}
+
+/** Whether `info` is an unambiguous non-match against `config` (with all required fields observed). */
+export function isMismatchForConfig(
+  info: DigestInfo | undefined,
+  config: RevisitFilterConfig,
+): boolean {
+  if (!info || isAmbiguousForConfig(info, config) || isIncompleteForConfig(info, config)) {
+    return false;
+  }
+  if (config.statusFilter !== undefined && info.status !== config.statusFilter) return true;
+  return (
+    config.resolvedMimetypeFilter !== undefined && info.mimetype !== config.resolvedMimetypeFilter
+  );
+}
+
+/**
  * Index non-revisit captures by digest into `target` (or a new Map). Disagreement on status
  * or normalized mimetype across non-revisit rows sharing a digest marks that field `'ambiguous'`.
  * Pass `skipEmptyBody: true` when indexing a status/mimetype-filtered page so `EMPTY_BODY_DIGEST`
@@ -223,23 +328,9 @@ function evaluateRow(
   if (!record.digest) return { kind: 'unresolved' };
   const info = digestMap.get(record.digest);
   if (!info) return { kind: 'unknown', digest: record.digest };
-  if (info.status === 'ambiguous') return { kind: 'unresolved' };
-  if (config.resolvedMimetypeFilter && info.mimetype === 'ambiguous') return { kind: 'unresolved' };
-  if (
-    (config.statusFilter !== undefined && info.status === undefined) ||
-    (config.resolvedMimetypeFilter !== undefined && info.mimetype === undefined)
-  ) {
-    return { kind: 'unknown', digest: record.digest };
-  }
-  if (config.statusFilter !== undefined && info.status !== config.statusFilter) {
-    return { kind: 'mismatch', digest: record.digest };
-  }
-  if (
-    config.resolvedMimetypeFilter !== undefined &&
-    info.mimetype !== config.resolvedMimetypeFilter
-  ) {
-    return { kind: 'mismatch', digest: record.digest };
-  }
+  if (isAmbiguousForConfig(info, config)) return { kind: 'unresolved' };
+  if (isIncompleteForConfig(info, config)) return { kind: 'unknown', digest: record.digest };
+  if (isMismatchForConfig(info, config)) return { kind: 'mismatch', digest: record.digest };
   return {
     kind: 'match',
     record: info.status !== undefined ? { ...record, statuscode: info.status } : record,
@@ -279,26 +370,31 @@ export function applyRevisitResolution(
   config: RevisitFilterConfig,
   targetCount: number,
   overflowDigests?: ReadonlySet<string>,
-  lookupCapped = false,
+  unsettledCappedDigests?: ReadonlySet<string>,
 ): RevisitResolutionResult {
   const kept: RevisitResolutionResult['kept'] = [];
   const mismatches = new Set<string>();
   const unresolved: RevisitResolutionResult['unresolved'] = [];
   let hitDigestCap = false;
+  let lookupCapped = false;
   for (const [rawIndex, row] of rows.entries()) {
     if (kept.length >= targetCount) break;
     const outcome = evaluateRow(row, digestMap, config);
-    if (outcome.kind === 'match') {
+    if (
+      outcome.kind === 'match' &&
+      (!isRevisitRecord(row) || !row.digest || !unsettledCappedDigests?.has(row.digest))
+    ) {
       kept.push({ record: outcome.record, rawIndex });
-    } else if (outcome.kind === 'mismatch' && !lookupCapped) {
+    } else if (outcome.kind === 'mismatch' && !unsettledCappedDigests?.has(outcome.digest)) {
       mismatches.add(outcome.digest);
     } else {
-      // One digest can consume the entire lookup. Unseen statuses may still match.
+      // Unsettled digests from a capped lookup may still have matching or conflicting originals beyond the sample.
       unresolved.push({ rawIndex, timestamp: row.timestamp });
       if (row.digest && overflowDigests?.has(row.digest)) hitDigestCap = true;
+      if (row.digest && unsettledCappedDigests?.has(row.digest)) lookupCapped = true;
     }
   }
-  return { kept, mismatches, unresolved, hitDigestCap };
+  return { kept, mismatches, unresolved, hitDigestCap, lookupCapped };
 }
 
 /**

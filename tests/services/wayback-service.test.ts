@@ -3310,7 +3310,7 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
     expect(result.notice).toBeUndefined();
   });
 
-  it('looks up digests once per listing and excludes only confirmed mismatches before collapse', async () => {
+  it('reuses settled digests across repeat rounds and excludes only confirmed mismatches before collapse', async () => {
     const D_EMPTY = '3I42H3S6NNFQ2MSVX7XZKYAYSCX5QBYJ';
     const D_301 = 'REDIRECTDIGEST000000000000000001';
     const D_MISSING = 'MISSINGDIGEST0000000000000000002';
@@ -3341,14 +3341,6 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
           ['20261215000000', '-', 'warc/revisit', P1, D_MISSING, '512'],
         ]),
       )
-      .mockResolvedValueOnce(
-        cdxResponse([
-          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
-          ['20261212011551', P1, '200', 'application/pdf', D_PDF],
-          ['20261019060338', P1, '302', 'unk', D_EMPTY],
-          ['20261018060338', P1, '301', 'text/plain', D_EMPTY],
-        ]),
-      )
       .mockResolvedValueOnce(cdxResponse([]));
 
     const result = await buildService().fetchHistory(
@@ -3364,8 +3356,10 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
       createMockContext({ errors: iaFindSnapshots.errors }),
     );
 
-    expect(fetchWithTimeout).toHaveBeenCalledTimes(5);
-    expect(requestedUrl(4).searchParams.getAll('filter')).toEqual([
+    // Round 0 primary + Round 0 follow-up (settles D_PDF, D_301, D_EMPTY, D_MISSING)
+    // + Round 1 primary (!digest:D_301; reuses settled cache with 0 follow-ups) + originals recovery.
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(4);
+    expect(requestedUrl(3).searchParams.getAll('filter')).toEqual([
       'statuscode:200',
       'mimetype:(?i)application/pdf(?:$|;)',
     ]);
@@ -3835,5 +3829,121 @@ describe('exact-URL revisit resolution in fetchHistory (#136)', () => {
       ['20261212011551', '200'],
     ]);
     expect(unique200.notice).toBeUndefined();
+  });
+
+  it('findClosest falls back on wayback_busy when remainingMs() > 2 except on wait_elapsed sheds (#163)', async () => {
+    const busyQueueFull = new McpError(JsonRpcErrorCode.RateLimited, 'busy', {
+      reason: 'wayback_busy',
+      retryAfter: 5,
+    });
+    const busyWaitElapsed = new McpError(
+      JsonRpcErrorCode.RateLimited,
+      'busy',
+      { reason: 'wayback_busy', retryAfter: 55 },
+      {
+        cause: new McpError(JsonRpcErrorCode.RateLimited, 'shed', {
+          reason: 'pacer_shed',
+          shedKind: 'wait_elapsed',
+          retryAfter: 55,
+        }),
+      },
+    );
+
+    const svc = new WaybackService(
+      { mcpServerVersion: '0.0.0-test' } as AppConfig,
+      {} as StorageService,
+    );
+    const ctx = createMockContext({ errors: iaFindSnapshots.errors });
+    const makeDeadline = (leftMs: number) => ({
+      budgetSeconds: 55,
+      requestTimeoutMs: 30_000,
+      remainingMs: () => leftMs,
+      nextTimeoutMs: () => Math.min(30_000, leftMs),
+      assertTimeLeft() {},
+      isExpiry: () => false,
+    });
+
+    // 1) wayback_busy with 5000 ms left -> falls back to Availability.
+    replayHttp.route({ match: () => true, respond: () => Promise.reject(busyQueueFull) });
+    fetchWithTimeout.mockResolvedValueOnce(
+      availability({
+        archived_snapshots: {
+          closest: {
+            url: 'https://web.archive.org/web/20200101120000/https://example.com/',
+            timestamp: '20200101120000',
+            status: '200',
+          },
+        },
+      }),
+    );
+    const ok = await svc.findClosest('https://example.com/', '20200101', ctx, makeDeadline(5_000));
+    expect(ok).toMatchObject({ timestamp: '20200101120000', notice: FALLBACK_NOTICE });
+
+    // 2) wayback_busy with remainingMs() <= 2 -> does NOT call Availability, rethrows wayback_busy.
+    fetchWithTimeout.mockClear();
+    await expect(
+      svc.findClosest('https://example.com/', '20200101', ctx, makeDeadline(2)),
+    ).rejects.toBe(busyQueueFull);
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+
+    // 3) wayback_busy caused by wait_elapsed even with >2 ms -> does NOT call Availability.
+    replayHttp.reset();
+    replayHttp.route({ match: () => true, respond: () => Promise.reject(busyWaitElapsed) });
+    await expect(
+      svc.findClosest('https://example.com/', '20200101', ctx, makeDeadline(5_000)),
+    ).rejects.toBe(busyWaitElapsed);
+    expect(fetchWithTimeout).not.toHaveBeenCalled();
+  });
+
+  it('stops extra capped rescue/settlement lookups cleanly when deadline is spent without excluding unsettled digests (#162)', async () => {
+    const D_HEAVY = 'D_DEADLINE_HEAVY_000000000000001';
+    const D_STARVED = 'D_DEADLINE_STARVED_0000000000002';
+    let remaining = 10_000;
+    const deadline = {
+      budgetSeconds: 55,
+      requestTimeoutMs: 30_000,
+      remainingMs: () => remaining,
+      nextTimeoutMs: () => remaining,
+      assertTimeLeft() {},
+      isExpiry: () => false,
+    };
+    fetchWithTimeout
+      .mockResolvedValueOnce(
+        cdxResponse([
+          CDX_HEADER,
+          ['20261218023517', '-', 'warc/revisit', P1, D_HEAVY, '500'],
+          ['20261217023517', '-', 'warc/revisit', P1, D_STARVED, '500'],
+          ['20261212011551', '200', 'application/pdf', P1, D_PDF, '276543'],
+        ]),
+      )
+      .mockImplementationOnce(async () => {
+        remaining = 1;
+        return cdxResponse([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ...Array.from({ length: 1000 }, (_, i) => [
+            `20200101${String(i).padStart(6, '0')}`,
+            P1,
+            '301',
+            'text/html',
+            D_HEAVY,
+          ]),
+        ]);
+      });
+
+    const svc = new WaybackService(
+      { mcpServerVersion: '0.0.0-test' } as AppConfig,
+      createInMemoryStorage(),
+    );
+    const result = await svc.fetchHistory(
+      { url: P1, statusFilter: '200', collapse: 'timestamp:14', limit: 5 },
+      createMockContext({ errors: iaFindSnapshots.errors }),
+      deadline,
+    );
+    // Only primary + initial capped follow-up ran; zero extra queries past remaining <= 1.
+    expect(fetchWithTimeout).toHaveBeenCalledTimes(2);
+    expect(result.records.map((r) => r.timestamp)).toEqual(['20261212011551']);
+    expect(result.notice).toContain('2 revisit captures could not be resolved');
+    expect(result.notice).toContain('the digest lookup reached its row limit');
+    expect(result.notice).not.toContain('try collapse "timestamp:14"');
   });
 });

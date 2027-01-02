@@ -4,6 +4,7 @@
  */
 import '../helpers/immediate-wayback.js';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createInMemoryStorage,
@@ -12,7 +13,23 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { iaFindSnapshots } from '@/mcp-server/tools/definitions/ia-find-snapshots.tool.js';
 import { iaGetSnapshot } from '@/mcp-server/tools/definitions/ia-get-snapshot.tool.js';
+import { EMPTY_BODY_DIGEST } from '@/services/wayback/cdx-revisits.js';
 import { initWaybackService } from '@/services/wayback/wayback-service.js';
+import {
+  APACHE_DIGESTS,
+  APACHE_MARCH_2023_TS14,
+  APACHE_MARCH_2023_TS14_EXCLUDED,
+  APACHE_URL,
+  buildAlternatingPositiveRows,
+  buildCappedFollowUpRows,
+  CC_AFTER_EXCLUDE_BOTH_APR24,
+  CC_AFTER_EXCLUDE_EWIZ_APR24,
+  CC_DIGESTS,
+  CC_MARCH_2022,
+  CC_MARCH_2022_AFTER_EXCLUDE_EWIZ,
+  CC_NEWEST_20220424,
+  CC_URL,
+} from '../fixtures/cdx-revisit-captures.js';
 import { runToolContract } from '../helpers/run-tool-contract.js';
 
 const record = vi.hoisted(() => vi.fn());
@@ -585,25 +602,30 @@ it.each(['oldest', 'newest'])(
   },
 );
 
-it('does not exclude a digest from a capped lookup and restores the original in the same year', async () => {
+it('does not exclude a mixed digest from a capped lookup and restores the original in the same year', async () => {
+  const mixed200 = ['20200201100000', url, '200', 'text/html', 'REDIRECT'];
   http.route({
     match: () => true,
     respond: (request) => {
       const q = new URL(request.url).searchParams;
-      if (!q.has('collapse')) return Response.json([columns, ...Array(1000).fill(redirect)]);
-      return Response.json([
-        columns,
-        q.get('filter') === 'statuscode:200'
-          ? ['20200201100000', url, '200', 'text/html', 'REDIRECT']
-          : leading,
-      ]);
+      const filters = q.getAll('filter');
+      if (!q.has('collapse')) {
+        // Positive-match settlement discovers the hidden 200 original for the mixed digest.
+        if (filters.includes('!mimetype:(?i)warc/revisit')) {
+          return Response.json([columns, mixed200]);
+        }
+        return Response.json([columns, ...Array(1000).fill(redirect)]);
+      }
+      return Response.json([columns, q.get('filter') === 'statuscode:200' ? mixed200 : leading]);
     },
   });
   const result = await history({ status_filter: '200', collapse: 'timestamp:4' })({});
   expect(result.structuredContent).toMatchObject({ snapshots: [{ timestamp: '20200201100000' }] });
   expect(text(result)).toContain('20200201100000');
-  expect(http.calls).toHaveLength(3);
-  expect(new URL(http.calls[2]!.request.url).searchParams.getAll('filter')).toEqual([
+  // primary + capped follow-up + positive-match settlement (proves mixed) + originals recovery
+  expect(http.calls).toHaveLength(4);
+  expect(new URL(http.calls[2]!.request.url).searchParams.get('limit')).toBe('1');
+  expect(new URL(http.calls[3]!.request.url).searchParams.getAll('filter')).toEqual([
     'statuscode:200',
   ]);
 });
@@ -764,4 +786,878 @@ it('stops after two replacement listings and warns when a third mismatch still l
     notice: expect.stringContaining('may hide matching captures'),
   });
   expect(text(result)).toContain('may hide matching captures');
+});
+
+it('characterization: uncapped revisit follow-up stays 1 follow-up request and timestamp:8 advises timestamp:14', async () => {
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const q = new URL(request.url).searchParams;
+      if (!q.has('collapse')) {
+        return Response.json([
+          columns,
+          ['20190101000000', url, '200', 'text/html', 'D_OK'],
+          ['20190102000000', url, '301', 'text/html', 'D_MIX'],
+          ['20190103000000', url, '200', 'text/html', 'D_MIX'],
+        ]);
+      }
+      if (q.get('filter') === 'statuscode:200') return Response.json([]);
+      return Response.json([
+        columns,
+        ['20200101120000', url, '-', 'warc/revisit', 'D_OK'],
+        ['20200102120000', url, '-', 'warc/revisit', 'D_MIX'],
+      ]);
+    },
+  });
+  const result = await history({ status_filter: '200', collapse: 'timestamp:8' })({});
+  expect(result.structuredContent).toMatchObject({
+    snapshots: [{ timestamp: '20200101120000', statuscode: '200', mimetype: 'warc/revisit' }],
+    notice: expect.stringContaining('Narrow the date range or try collapse "timestamp:14".'),
+  });
+  expect(text(result)).toContain('Narrow the date range or try collapse "timestamp:14".');
+  // 1 primary + 1 uncapped follow-up + 1 originals recovery for unresolved D_MIX
+  expect(http.calls).toHaveLength(3);
+});
+
+it('resolves CC April 24 newest limit:1 past two consecutive 1,000-row redirect digests in 7 CDX requests (#162)', async () => {
+  const ewFollowUp = buildCappedFollowUpRows(
+    'http://creativecommons.org/licenses/by/4.0/',
+    '301',
+    'text/html',
+    CC_DIGESTS.ewiz,
+  );
+  const pjFollowUp = buildCappedFollowUpRows(
+    'https://creativecommons.org/licenses/by/4.0',
+    '302',
+    'text/plain',
+    CC_DIGESTS.pjwu,
+  );
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const q = new URL(request.url).searchParams;
+      const filters = q.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (filters.includes('statuscode:200')) return Response.json([]);
+        if (digFilter.includes(CC_DIGESTS.ewiz)) return Response.json(ewFollowUp);
+        if (digFilter.includes(CC_DIGESTS.pjwu)) return Response.json(pjFollowUp);
+        return Response.json([]);
+      }
+      const negFilter = filters.find((f) => f.startsWith('!digest:')) ?? '';
+      if (negFilter.includes(CC_DIGESTS.ewiz) && negFilter.includes(CC_DIGESTS.pjwu)) {
+        return Response.json(CC_AFTER_EXCLUDE_BOTH_APR24);
+      }
+      if (negFilter.includes(CC_DIGESTS.ewiz)) {
+        return Response.json(CC_AFTER_EXCLUDE_EWIZ_APR24);
+      }
+      if (q.get('to') === '20220423230542') {
+        return Response.json([
+          CC_AFTER_EXCLUDE_BOTH_APR24[0]!,
+          ...CC_AFTER_EXCLUDE_BOTH_APR24.slice(2, 6),
+        ]);
+      }
+      return Response.json(CC_NEWEST_20220424);
+    },
+  });
+
+  const page = history({ url: CC_URL, status_filter: '200', order: 'newest', limit: 1 });
+  const first = await page({ to: '20220424' });
+  expect(first.isError, text(first)).toBeFalsy();
+  const data = iaFindSnapshots.output.parse(first.structuredContent);
+  expect(data.snapshots).toMatchObject([
+    {
+      timestamp: '20220424221459',
+      statuscode: '200',
+      mimetype: 'warc/revisit',
+      digest: CC_DIGESTS.z4ex,
+    },
+  ]);
+  expect(text(first)).toContain('20220424221459');
+  expect(text(first)).toContain('**MIME:** warc/revisit');
+  expect(data.resume_key).toMatch(/^ia-history-v1\//);
+  // Round 0 (primary + EWIZRO capped + EWIZRO positive limit=1)
+  // + Round 1 (primary + PJWU capped + PJWU positive limit=1)
+  // + Round 2 (primary resolved on-page) = 7 CDX requests.
+  expect(http.calls).toHaveLength(7);
+
+  // Page 2 resumes cleanly at the lookahead (20220423230542) without skipping a day.
+  const second = await page({ resume_key: data.resume_key });
+  expect(iaFindSnapshots.output.parse(second.structuredContent).snapshots).toMatchObject([
+    { timestamp: '20220423230542', statuscode: '200', mimetype: 'warc/revisit' },
+  ]);
+});
+
+it('resolves CC March 2022 past a 1,000-row redirect digest to 20220306002342 in 4 CDX requests (#162)', async () => {
+  const ewFollowUp = buildCappedFollowUpRows(
+    'http://creativecommons.org/licenses/by/4.0/',
+    '301',
+    'text/html',
+    CC_DIGESTS.ewiz,
+  );
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (filters.includes('statuscode:200')) return Response.json([]);
+        return Response.json(ewFollowUp);
+      }
+      if (filters.some((f) => f.startsWith('!digest:') && f.includes(CC_DIGESTS.ewiz))) {
+        return Response.json(CC_MARCH_2022_AFTER_EXCLUDE_EWIZ);
+      }
+      return Response.json(CC_MARCH_2022);
+    },
+  });
+
+  const result = await history({
+    url: CC_URL,
+    from: '20220301',
+    to: '20220331',
+    status_filter: '200',
+  })({});
+  expect(result.isError, text(result)).toBeFalsy();
+  const data = iaFindSnapshots.output.parse(result.structuredContent);
+  expect(data.snapshots).toHaveLength(31);
+  expect(data.snapshots.find((s) => s.timestamp.startsWith('20220306'))).toMatchObject({
+    timestamp: '20220306002342',
+    statuscode: '200',
+    mimetype: 'warc/revisit',
+  });
+  expect(text(result)).toContain('20220306002342');
+  expect(result.structuredContent).not.toHaveProperty('notice');
+  expect(http.calls).toHaveLength(4);
+});
+
+it('settles Apache LICENSE-2.0.txt March 2023 EMPTY_BODY_DIGEST at timestamp:14 with no unresolved revisits in 4 CDX requests (#162)', async () => {
+  const emptyFollowUp = buildCappedFollowUpRows(
+    'http://www.apache.org/licenses/LICENSE-2.0.txt',
+    '301',
+    'unk',
+    APACHE_DIGESTS.empty,
+  );
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      if (filters.some((f) => f.startsWith('digest:'))) {
+        if (filters.includes('statuscode:200')) return Response.json([]);
+        return Response.json(emptyFollowUp);
+      }
+      if (filters.some((f) => f.startsWith('!digest:') && f.includes(APACHE_DIGESTS.empty))) {
+        return Response.json(APACHE_MARCH_2023_TS14_EXCLUDED);
+      }
+      return Response.json(APACHE_MARCH_2023_TS14);
+    },
+  });
+
+  const result = await history({
+    url: APACHE_URL,
+    from: '20230301',
+    to: '20230331',
+    collapse: 'timestamp:14',
+    status_filter: '200',
+  })({});
+  expect(result.isError, text(result)).toBeFalsy();
+  const data = iaFindSnapshots.output.parse(result.structuredContent);
+  expect(data.snapshots).toHaveLength(6);
+  expect(result.structuredContent).not.toHaveProperty('notice');
+  expect(http.calls).toHaveLength(4);
+});
+
+it.each([
+  ['timestamp:8', 'oldest', 5],
+  ['timestamp:8', 'newest', 5],
+  ['timestamp:14', 'oldest', 5],
+  ['timestamp:14', 'newest', 5],
+] as const)(
+  'recovers all 31 revisits-only days under a 1,200-row redirect digest at %s (%s) in %i CDX requests (#162)',
+  async (collapse, order, expectedCalls) => {
+    const D_REDIR = 'D_HEAVY_REDIR_000000000000000001';
+    const D_200 = 'D_VERIFIED_200_00000000000000002';
+    const redirOrigs = Array.from({ length: 1200 }, (_, i) => [
+      `20180101${String(Math.floor(i / 3600)).padStart(2, '0')}${String(Math.floor((i % 3600) / 60)).padStart(2, '0')}${String(i % 60).padStart(2, '0')}`,
+      url,
+      '301',
+      'text/html',
+      D_REDIR,
+    ]);
+    const okOrig = ['20220228120000', url, '200', 'text/html', D_200];
+    const marchRevisits = Array.from({ length: 31 }, (_, i) => {
+      const day = String(i + 1).padStart(2, '0');
+      return [
+        [`202203${day}000100`, url, '-', 'warc/revisit', D_REDIR],
+        [`202203${day}000200`, url, '-', 'warc/revisit', D_200],
+        [`202203${day}000300`, url, '-', 'warc/revisit', D_REDIR],
+      ];
+    }).flat();
+    const allRows = [...redirOrigs, okOrig, ...marchRevisits];
+
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        const q = new URL(request.url).searchParams;
+        const filters = q.getAll('filter');
+        const from = (q.get('from') ?? '00000000000000').padEnd(14, '0');
+        const to = (q.get('to') ?? '99999999999999').padEnd(14, '9');
+        let rows = allRows.filter((r) => r[0]! >= from && r[0]! <= to);
+        for (const f of filters) {
+          if (f === '!statuscode:-') rows = rows.filter((r) => r[2] !== '-');
+          else if (f === '!mimetype:(?i)warc/revisit')
+            rows = rows.filter((r) => r[3]!.toLowerCase() !== 'warc/revisit');
+          else if (f === 'statuscode:200') rows = rows.filter((r) => r[2] === '200');
+          else if (f === 'statuscode:(200|-)')
+            rows = rows.filter((r) => r[2] === '200' || r[2] === '-');
+          else if (f.startsWith('digest:')) {
+            const pat = new RegExp(`^(?:${f.slice('digest:'.length)})$`);
+            rows = rows.filter((r) => pat.test(r[4]!));
+          } else if (f.startsWith('!digest:')) {
+            const pat = new RegExp(`^(?:${f.slice('!digest:'.length)})$`);
+            rows = rows.filter((r) => !pat.test(r[4]!));
+          }
+        }
+        if (q.get('sort') === 'reverse') rows = rows.slice().reverse();
+        const col = q.get('collapse');
+        if (col?.startsWith('timestamp:')) {
+          const w = Number(col.slice('timestamp:'.length));
+          rows = rows.filter((r, i) => !i || r[0]!.slice(0, w) !== rows[i - 1]![0]!.slice(0, w));
+        } else if (col === 'digest') {
+          rows = rows.filter((r, i) => !i || r[4] !== rows[i - 1]![4]);
+        }
+        const limit = Number(q.get('limit') ?? '100');
+        rows = rows.slice(0, limit);
+        return Response.json(rows.length ? [columns, ...rows] : []);
+      },
+    });
+
+    const result = await history({
+      from: '20220301',
+      to: '20220331',
+      collapse,
+      order,
+      status_filter: '200',
+    })({});
+    expect(result.isError, text(result)).toBeFalsy();
+    const data = iaFindSnapshots.output.parse(result.structuredContent);
+    expect(data.snapshots).toHaveLength(31);
+    expect(data.snapshots.every((s) => s.digest === D_200 && s.statuscode === '200')).toBe(true);
+    expect(data.snapshots[0]?.timestamp).toBe(
+      order === 'newest' ? '20220331000200' : '20220301000200',
+    );
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(http.calls).toHaveLength(expectedCalls);
+  },
+);
+
+it('settles alternating mixed digests hitting collapse=digest limit=1000 without excluding mixed digests (capture 06 shape) (#162)', async () => {
+  const M1 = CC_DIGESTS.z4ex;
+  const M2 = CC_DIGESTS.nsqf;
+  const PURE_301 = CC_DIGESTS.ewiz;
+  const cappedUnfiltered = [
+    ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+    ['20200410000001', url, '301', 'text/html', M1],
+    ['20200410000002', url, '301', 'text/html', M2],
+    ...Array.from({ length: 998 }, (_, i) => [
+      `20200410${String(Math.floor((i + 3) / 60)).padStart(4, '0')}${String((i + 3) % 60).padStart(2, '0')}`,
+      url,
+      '301',
+      'text/html',
+      PURE_301,
+    ]),
+  ];
+  const alternating200 = buildAlternatingPositiveRows(url, M1, M2);
+
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const q = new URL(request.url).searchParams;
+      const filters = q.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (filters.includes('statuscode:200')) {
+          // Multi-digest positive query returns 1,000 alternating M1/M2 rows; single PURE_301 returns [].
+          if (digFilter.includes(M1) || digFilter.includes(M2))
+            return Response.json(alternating200);
+          return Response.json([]);
+        }
+        return Response.json(cappedUnfiltered);
+      }
+      if (filters.some((f) => f.startsWith('!digest:'))) {
+        return Response.json([
+          columns,
+          ['20220301120000', url, '200', 'text/html', 'D_PURE_200'],
+          ['20220302120000', url, '-', 'warc/revisit', M1],
+          ['20220303120000', url, '-', 'warc/revisit', M2],
+        ]);
+      }
+      if (filters.includes('statuscode:200')) return Response.json([]);
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', PURE_301],
+        ['20220302120000', url, '-', 'warc/revisit', M1],
+        ['20220303120000', url, '-', 'warc/revisit', M2],
+      ]);
+    },
+  });
+
+  const result = await history({ status_filter: '200' })({});
+  expect(result.isError, text(result)).toBeFalsy();
+  const data = iaFindSnapshots.output.parse(result.structuredContent);
+  expect(data.snapshots.map((s) => s.timestamp)).toEqual(['20220301120000']);
+  // Verify ONLY PURE_301 was placed in !digest:, never mixed M1 or M2!
+  const excludeCall = http.calls.find((c) =>
+    new URL(c.request.url).searchParams.getAll('filter').some((f) => f.startsWith('!digest:')),
+  );
+  expect(excludeCall).toBeDefined();
+  const neg = new URL(excludeCall!.request.url).searchParams
+    .getAll('filter')
+    .filter((f) => f.startsWith('!digest:'));
+  expect(neg).toEqual([`!digest:${PURE_301}`]);
+  // M1 and M2 are proven ambiguous (not lookupCapped!).
+  expect(result.structuredContent).toMatchObject({
+    notice: expect.stringContaining('missing or ambiguous original capture metadata'),
+  });
+  expect(text(result)).not.toContain('digest lookup reached its row limit');
+});
+
+it('keeps candidates unresolved with lookupCapped notice when positive-match settlement stays capped past retry bound (#162)', async () => {
+  const mk = (n: number) => `D_CAND_${n}`;
+  const cands = [mk(1), mk(2), mk(3), mk(4), mk(5), mk(6), mk(7)];
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter && filters.includes('statuscode:200')) {
+        // Each positive-match query returns 1,000 alternating rows of two mixed digests,
+        // exhausting MAX_SETTLE_RETRIES while D_CAND_7 stays unsettled!
+        if (digFilter.includes(mk(1)))
+          return Response.json(buildAlternatingPositiveRows(url, mk(1), mk(2)));
+        if (digFilter.includes(mk(3)))
+          return Response.json(buildAlternatingPositiveRows(url, mk(3), mk(4)));
+        if (digFilter.includes(mk(5)))
+          return Response.json(buildAlternatingPositiveRows(url, mk(5), mk(6)));
+        return Response.json([]);
+      }
+      if (digFilter) {
+        return Response.json([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ...cands.map((d, i) => [`2020010100000${i}`, url, '301', 'text/html', d]),
+          ...Array.from({ length: 1000 - cands.length }, (_, i) => [
+            `20200102${String(i).padStart(6, '0')}`,
+            url,
+            '301',
+            'text/html',
+            mk(7),
+          ]),
+        ]);
+      }
+      if (filters.includes('statuscode:200')) return Response.json([]);
+      return Response.json([
+        columns,
+        ...cands.map((d, i) => [`2022010${i + 1}120000`, url, '-', 'warc/revisit', d]),
+      ]);
+    },
+  });
+
+  const result = await history({ status_filter: '200' })({});
+  expect(result.isError, text(result)).toBeFalsy();
+  // D_CAND_7 was never settled -> never excluded with !digest:!
+  const excludedCalls = http.calls.filter((c) =>
+    new URL(c.request.url).searchParams.getAll('filter').some((f) => f.startsWith('!digest:')),
+  );
+  expect(excludedCalls).toHaveLength(0);
+  expect(result.structuredContent).toMatchObject({
+    notice: expect.stringContaining('the digest lookup reached its row limit'),
+  });
+  expect(text(result)).toContain('the digest lookup reached its row limit');
+});
+
+it('applies lookupCapped uniformly under collapse "digest": rescues starved siblings and protects mixed digests (#162)', async () => {
+  // Subcase A: mixed digest (1,000 301s + hidden 200) + starved sibling D_200 under collapse "digest".
+  const D_MIXED = 'D_MIXED_DIGEST_00000000000000001';
+  const D_SIBLING = 'D_SIBLING_200_000000000000000002';
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (filters.includes('statuscode:200')) {
+          return Response.json([columns, ['20210101000000', url, '200', 'text/html', D_MIXED]]);
+        }
+        if (digFilter.includes(D_MIXED)) {
+          return Response.json(buildCappedFollowUpRows(url, '301', 'text/html', D_MIXED));
+        }
+        return Response.json([columns, ['20210102000000', url, '200', 'text/html', D_SIBLING]]);
+      }
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', D_MIXED],
+        ['20220302120000', url, '-', 'warc/revisit', D_SIBLING],
+      ]);
+    },
+  });
+
+  const mixedRes = await history({ collapse: 'digest', status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(mixedRes.structuredContent).snapshots).toMatchObject([
+    { timestamp: '20220302120000', statuscode: '200', mimetype: 'warc/revisit', digest: D_SIBLING },
+  ]);
+  // Mixed digest was NOT silently dropped as a mismatch — it is disclosed as 1 unresolved revisit!
+  expect(mixedRes.structuredContent).toMatchObject({
+    notice: expect.stringContaining('1 revisit capture could not be resolved'),
+  });
+  expect(text(mixedRes)).toContain('1 revisit capture could not be resolved');
+
+  // Subcase B: confirmed pure 301 digest + starved sibling under collapse "digest" -> clean drop, no notice.
+  http.reset();
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (filters.includes('statuscode:200')) return Response.json([]);
+        if (digFilter.includes(D_MIXED)) {
+          return Response.json(buildCappedFollowUpRows(url, '301', 'text/html', D_MIXED));
+        }
+        return Response.json([columns, ['20210102000000', url, '200', 'text/html', D_SIBLING]]);
+      }
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', D_MIXED],
+        ['20220302120000', url, '-', 'warc/revisit', D_SIBLING],
+      ]);
+    },
+  });
+  const pureRes = await history({ collapse: 'digest', status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(pureRes.structuredContent).snapshots).toMatchObject([
+    { timestamp: '20220302120000', statuscode: '200', mimetype: 'warc/revisit', digest: D_SIBLING },
+  ]);
+  expect(pureRes.structuredContent).not.toHaveProperty('notice');
+});
+
+it.each([
+  ['timestamp:0', true],
+  ['timestamp:4', true],
+  ['timestamp:8', true],
+  ['timestamp:14', false],
+  ['timestamp:16', false],
+  ['timestamp:20', false],
+] as const)(
+  'incomplete-grouping notice for %s advises timestamp:14=%s (#162)',
+  async (collapse, expectsTimestamp14Advice) => {
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        const q = new URL(request.url).searchParams;
+        if (!q.has('collapse')) {
+          return Response.json([
+            columns,
+            ['20190101000000', url, '301', 'text/html', 'D_MIX'],
+            ['20190102000000', url, '200', 'text/html', 'D_MIX'],
+          ]);
+        }
+        if (q.get('filter') === 'statuscode:200') return Response.json([]);
+        return Response.json([columns, ['20200101120000', url, '-', 'warc/revisit', 'D_MIX']]);
+      },
+    });
+    const result = await history({ collapse, status_filter: '200' })({});
+    const expectedTail = expectsTimestamp14Advice
+      ? 'The time grouping may hide matching captures behind omitted revisits. Narrow the date range or try collapse "timestamp:14".'
+      : 'The time grouping may hide matching captures behind omitted revisits. Narrow the date range.';
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining(expectedTail),
+    });
+    expect(text(result)).toContain(expectedTail);
+    if (!expectsTimestamp14Advice) {
+      expect(text(result)).not.toContain('try collapse "timestamp:14"');
+    }
+  },
+);
+
+it.each([
+  [
+    'mimetype_filter alone',
+    { mimetype_filter: 'application/pdf' },
+    ['mimetype:(?i)application/pdf(?:$|;)'],
+  ],
+  [
+    'status_filter + mimetype_filter combined',
+    { status_filter: '200', mimetype_filter: 'application/pdf' },
+    ['statuscode:200', 'mimetype:(?i)application/pdf(?:$|;)'],
+  ],
+] as const)(
+  'settles capped mismatch under %s with exact positive-match filters (#162)',
+  async (_label, filterArgs, expectedPositiveFilters) => {
+    const D_WRONG_MIME = 'D_WRONG_MIME_0000000000000000001';
+    const positiveFilterCalls: string[][] = [];
+    http.route({
+      match: () => true,
+      respond: (request) => {
+        const filters = new URL(request.url).searchParams.getAll('filter');
+        if (filters.some((f) => f.startsWith('digest:'))) {
+          if (filters.includes('!mimetype:(?i)warc/revisit')) {
+            positiveFilterCalls.push(filters);
+            return Response.json([]);
+          }
+          return Response.json(buildCappedFollowUpRows(url, '200', 'text/html', D_WRONG_MIME));
+        }
+        if (filters.some((f) => f.startsWith('!digest:'))) {
+          return Response.json([
+            columns,
+            ['20220301120000', url, '200', 'application/pdf', 'D_PDF'],
+          ]);
+        }
+        return Response.json([columns, ['20220301120000', url, '-', 'warc/revisit', D_WRONG_MIME]]);
+      },
+    });
+
+    const result = await history(filterArgs)({});
+    expect(iaFindSnapshots.output.parse(result.structuredContent).snapshots).toMatchObject([
+      { timestamp: '20220301120000', statuscode: '200', mimetype: 'application/pdf' },
+    ]);
+    expect(positiveFilterCalls).toEqual([
+      [
+        `digest:${D_WRONG_MIME}`,
+        '!statuscode:-',
+        '!mimetype:(?i)warc/revisit',
+        ...expectedPositiveFilters,
+      ],
+    ]);
+  },
+);
+
+it('never lets a heavy mixed digest starve sibling revisits and never excludes mixed EMPTY_BODY_DIGEST (#162)', async () => {
+  const D_200 = 'D_SIBLING_OK_0000000000000000001';
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (digFilter.includes(EMPTY_BODY_DIGEST)) {
+          // 500 301s + 500 200s = 1,000 rows (already ambiguous in sample, starving D_200).
+          return Response.json([
+            ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+            ...Array.from({ length: 1000 }, (_, i) => [
+              `20200101${String(i).padStart(6, '0')}`,
+              url,
+              i % 2 === 0 ? '301' : '200',
+              'text/html',
+              EMPTY_BODY_DIGEST,
+            ]),
+          ]);
+        }
+        return Response.json([columns, ['20210101000000', url, '200', 'text/html', D_200]]);
+      }
+      if (filters.includes('statuscode:200')) return Response.json([]);
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', EMPTY_BODY_DIGEST],
+        ['20220302120000', url, '-', 'warc/revisit', D_200],
+      ]);
+    },
+  });
+
+  const result = await history({ status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(result.structuredContent).snapshots).toMatchObject([
+    { timestamp: '20220302120000', statuscode: '200', mimetype: 'warc/revisit', digest: D_200 },
+  ]);
+  // No !digest: exclusion for mixed EMPTY_BODY_DIGEST, and no wasted positive-match query!
+  expect(
+    http.calls.filter((c) =>
+      new URL(c.request.url).searchParams.getAll('filter').some((f) => f.startsWith('!digest:')),
+    ),
+  ).toHaveLength(0);
+  expect(
+    http.calls.filter((c) =>
+      new URL(c.request.url).searchParams.getAll('filter').includes('!mimetype:(?i)warc/revisit'),
+    ),
+  ).toHaveLength(0);
+});
+
+it('degrades cleanly on transient failure mid-settlement (keeping rescued matches) and propagates cancellation (#162)', async () => {
+  const D_HEAVY = 'D_HEAVY_FAIL_0000000000000000001';
+  const D_OK = 'D_RESCUED_OK_0000000000000000002';
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (filters.includes('!mimetype:(?i)warc/revisit')) {
+          return new Response(null, { status: 429, headers: { 'retry-after': '45' } });
+        }
+        if (digFilter.includes(D_HEAVY)) {
+          return Response.json(buildCappedFollowUpRows(url, '301', 'text/html', D_HEAVY));
+        }
+        return Response.json([columns, ['20210101000000', url, '200', 'text/html', D_OK]]);
+      }
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', D_HEAVY],
+        ['20220302120000', url, '-', 'warc/revisit', D_OK],
+      ]);
+    },
+  });
+
+  const degraded = await history({ status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(degraded.structuredContent).snapshots).toMatchObject([
+    { timestamp: '20220302120000', statuscode: '200', mimetype: 'warc/revisit', digest: D_OK },
+  ]);
+  expect(degraded.structuredContent).toMatchObject({
+    notice: expect.stringContaining('the digest lookup failed'),
+  });
+  expect(text(degraded)).toContain('wait 45 seconds');
+  expect(
+    http.calls.filter((c) =>
+      new URL(c.request.url).searchParams.getAll('filter').some((f) => f.startsWith('!digest:')),
+    ),
+  ).toHaveLength(0);
+
+  // Caller cancellation mid-rescue must propagate RequestCancelled.
+  http.reset();
+  const ac = new AbortController();
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter && !digFilter.includes(D_HEAVY)) {
+        ac.abort(new Error('cancel rescue'));
+        throw ac.signal.reason;
+      }
+      if (digFilter) {
+        return Response.json(buildCappedFollowUpRows(url, '301', 'text/html', D_HEAVY));
+      }
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', D_HEAVY],
+        ['20220302120000', url, '-', 'warc/revisit', D_OK],
+      ]);
+    },
+  });
+  const cancelled = await runToolContract(
+    iaFindSnapshots,
+    { url, mode: 'history', status_filter: '200' },
+    { context: { signal: ac.signal } },
+  );
+  expect(cancelled.structuredContent).toMatchObject({
+    error: { code: JsonRpcErrorCode.RequestCancelled },
+  });
+
+  // Transient failure mid-rescue preserves on-page verified rows and does not exclude unsettled heavy digest.
+  http.reset();
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const digFilter = filters.find((f) => f.startsWith('digest:'));
+      if (digFilter) {
+        if (!digFilter.includes(D_HEAVY)) {
+          return new Response(null, { status: 429, headers: { 'retry-after': '30' } });
+        }
+        return Response.json(buildCappedFollowUpRows(url, '301', 'text/html', D_HEAVY));
+      }
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', D_HEAVY],
+        ['20220302120000', url, '-', 'warc/revisit', D_OK],
+        ['20220303120000', url, '200', 'text/html', 'D_ON_PAGE'],
+      ]);
+    },
+  });
+  const rescueFailed = await history({ status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(rescueFailed.structuredContent).snapshots).toMatchObject([
+    { timestamp: '20220303120000', statuscode: '200', mimetype: 'text/html' },
+  ]);
+  expect(rescueFailed.structuredContent).toMatchObject({
+    notice: expect.stringContaining('the digest lookup failed'),
+  });
+  expect(text(rescueFailed)).toContain('the digest lookup reached its row limit');
+  expect(text(rescueFailed)).toContain('wait 30 seconds');
+  expect(
+    http.calls.filter((c) =>
+      new URL(c.request.url).searchParams.getAll('filter').some((f) => f.startsWith('!digest:')),
+    ),
+  ).toHaveLength(0);
+});
+
+it('verifies candidate matching digests from a capped follow-up via isolated lookup and conflict checks before accepting or caching', async () => {
+  // 1) Mixed EMPTY_BODY_DIGEST sharing a capped batch with D_HEAVY (999 x 301 + 1 x 200) must NOT be accepted as 200.
+  const D_HEAVY = 'D_HEAVY_CAP_MATCH_00000000000001';
+  const cappedWithEmpty = [
+    ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+    ...Array.from({ length: 999 }, (_, i) => [
+      `20180101${String(Math.floor(i / 60)).padStart(4, '0')}${String(i % 60).padStart(2, '0')}`,
+      url,
+      '301',
+      'text/html',
+      D_HEAVY,
+    ]),
+    ['20200101000000', url, '200', 'text/plain', EMPTY_BODY_DIGEST],
+  ];
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const dig = filters.find((f) => f.startsWith('digest:'));
+      if (dig) {
+        if (filters.includes('statuscode:200')) return Response.json([]);
+        if (dig.includes(D_HEAVY)) return Response.json(cappedWithEmpty);
+        return Response.json([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20200101000000', url, '200', 'text/plain', EMPTY_BODY_DIGEST],
+          ['20210101000000', url, '302', 'text/html', EMPTY_BODY_DIGEST],
+        ]);
+      }
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', EMPTY_BODY_DIGEST],
+        ['20220302120000', url, '-', 'warc/revisit', D_HEAVY],
+      ]);
+    },
+  });
+  const emptyMixed = await history({ collapse: 'digest', status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(emptyMixed.structuredContent).snapshots).toEqual([]);
+  expect(emptyMixed.structuredContent).toMatchObject({
+    notice: expect.stringContaining('1 revisit capture could not be resolved'),
+  });
+
+  // 2) Pure D_OK sharing a capped batch with D_HEAVY is settled in Round 0 and NOT re-queried in Round 1.
+  http.reset();
+  const D_OK = 'D_PURE_200_CAP_MATCH_00000000002';
+  let seenExclude = false;
+  let round1Requeried = false;
+  const cappedWithPure = [
+    ...cappedWithEmpty.slice(0, 1000),
+    ['20200101000000', url, '200', 'text/plain', D_OK],
+  ];
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      const dig = filters.find((f) => f.startsWith('digest:'));
+      if (filters.some((f) => f.startsWith('!digest:'))) {
+        seenExclude = true;
+        return Response.json([
+          columns,
+          ['20220301120000', url, '-', 'warc/revisit', D_OK],
+          ['20220302120000', url, '-', 'warc/revisit', D_OK],
+        ]);
+      }
+      if (dig) {
+        if (seenExclude && dig.includes(D_OK)) round1Requeried = true;
+        if (filters.includes('statuscode:200')) return Response.json([]);
+        if (dig.includes(D_HEAVY)) return Response.json(cappedWithPure);
+        return Response.json([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20200101000000', url, '200', 'text/plain', D_OK],
+        ]);
+      }
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', D_HEAVY],
+        ['20220302120000', url, '-', 'warc/revisit', D_OK],
+      ]);
+    },
+  });
+  const purePeer = await history({ status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(purePeer.structuredContent).snapshots).toHaveLength(2);
+  expect(round1Requeried).toBe(false);
+
+  // 3) Single capped digest (1,000 x 200) runs !statuscode:200 conflict check:
+  //    (a) hidden 302 -> proven ambiguous, omitted; (b) 0 conflicts -> proven pure 200, kept!
+  const cappedPure200 = buildCappedFollowUpRows(url, '200', 'application/pdf', EMPTY_BODY_DIGEST);
+  http.reset();
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      if (filters.includes('!statuscode:200')) {
+        return Response.json([
+          ['timestamp', 'original', 'statuscode', 'mimetype', 'digest'],
+          ['20210501000000', url, '302', 'text/html', EMPTY_BODY_DIGEST],
+        ]);
+      }
+      if (filters.some((f) => f.startsWith('digest:'))) return Response.json(cappedPure200);
+      if (filters.includes('statuscode:200')) return Response.json([]);
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', EMPTY_BODY_DIGEST],
+      ]);
+    },
+  });
+  const singleMixed = await history({ status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(singleMixed.structuredContent).snapshots).toEqual([]);
+  expect(singleMixed.structuredContent).toMatchObject({
+    notice: expect.stringContaining('missing or ambiguous original capture metadata'),
+  });
+
+  // (b) Single capped pure digest under status_filter + mimetype_filter checks both !statuscode and !mimetype and keeps revisit when clean.
+  http.reset();
+  const conflictFilters: string[][] = [];
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      if (filters.includes('!mimetype:(?i)warc/revisit')) {
+        conflictFilters.push(filters);
+        return Response.json([]);
+      }
+      if (filters.some((f) => f.startsWith('digest:'))) return Response.json(cappedPure200);
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', EMPTY_BODY_DIGEST],
+      ]);
+    },
+  });
+  const singlePure = await history({
+    status_filter: '200',
+    mimetype_filter: 'application/pdf',
+  })({});
+  expect(iaFindSnapshots.output.parse(singlePure.structuredContent).snapshots).toMatchObject([
+    { timestamp: '20220301120000', statuscode: '200', mimetype: 'warc/revisit' },
+  ]);
+  expect(singlePure.structuredContent).not.toHaveProperty('notice');
+  expect(conflictFilters).toEqual([
+    [
+      `digest:${EMPTY_BODY_DIGEST}`,
+      '!statuscode:-',
+      '!mimetype:(?i)warc/revisit',
+      '!statuscode:200',
+    ],
+    [
+      `digest:${EMPTY_BODY_DIGEST}`,
+      '!statuscode:-',
+      '!mimetype:(?i)warc/revisit',
+      '!mimetype:(?i)application/pdf(?:$|;)',
+    ],
+  ]);
+
+  // (c) Transient failure during conflict check leaves capped match unresolved (never accepted unverified).
+  http.reset();
+  http.route({
+    match: () => true,
+    respond: (request) => {
+      const filters = new URL(request.url).searchParams.getAll('filter');
+      if (filters.includes('!statuscode:200')) {
+        return new Response(null, { status: 429, headers: { 'retry-after': '20' } });
+      }
+      if (filters.some((f) => f.startsWith('digest:'))) return Response.json(cappedPure200);
+      return Response.json([
+        columns,
+        ['20220301120000', url, '-', 'warc/revisit', EMPTY_BODY_DIGEST],
+      ]);
+    },
+  });
+  const conflictFailed = await history({ status_filter: '200' })({});
+  expect(iaFindSnapshots.output.parse(conflictFailed.structuredContent).snapshots).toEqual([]);
+  expect(conflictFailed.structuredContent).toMatchObject({
+    notice: expect.stringContaining(
+      'the digest lookup failed; the digest lookup reached its row limit',
+    ),
+  });
 });

@@ -7,13 +7,18 @@ import { describe, expect, it } from 'vitest';
 import type { CdxRecord } from '@/services/wayback/cdx-page.js';
 import {
   applyRevisitResolution,
+  buildConflictMatchParams,
   buildDigestFollowUpParams,
+  buildPositiveMatchParams,
   cdxMimetypeFilter,
   cdxStatusFilter,
   collectUnknownDigests,
   FOLLOWUP_CDX_LIMIT,
   fillTimeGroups,
   indexNonRevisitDigests,
+  isAmbiguousForConfig,
+  isIncompleteForConfig,
+  isMismatchForConfig,
   isRevisitRecord,
   joinNotices,
   normalizeMimetype,
@@ -135,6 +140,92 @@ describe('CDX filter and follow-up builders', () => {
     const multi = buildDigestFollowUpParams('https://example.com/a', ['D1', 'D+2']);
     expect(multi.getAll('filter')).toEqual(['digest:(D1|D\\+2)', '!statuscode:-']);
   });
+
+  it('builds positive-match settlement queries with limit=1 for one digest and collapse=digest limit=1000 for several', () => {
+    const one = buildPositiveMatchParams('https://example.com/a', ['D1'], { statusFilter: '200' });
+    expect(one.get('limit')).toBe('1');
+    expect(one.has('collapse')).toBe(false);
+    expect(one.getAll('filter')).toEqual([
+      'digest:D1',
+      '!statuscode:-',
+      '!mimetype:(?i)warc/revisit',
+      'statuscode:200',
+    ]);
+
+    const many = buildPositiveMatchParams('https://example.com/a', ['D1', 'D+2'], {
+      statusFilter: '200',
+      resolvedMimetypeFilter: 'image/svg+xml',
+    });
+    expect(many.get('limit')).toBe(String(FOLLOWUP_CDX_LIMIT));
+    expect(many.get('collapse')).toBe('digest');
+    expect(many.getAll('filter')).toEqual([
+      'digest:(D1|D\\+2)',
+      '!statuscode:-',
+      '!mimetype:(?i)warc/revisit',
+      'statuscode:200',
+      'mimetype:(?i)image/svg\\+xml(?:$|;)',
+    ]);
+
+    const mimeOnly = buildPositiveMatchParams('https://example.com/a', ['D1'], {
+      resolvedMimetypeFilter: 'application/pdf',
+    });
+    expect(mimeOnly.getAll('filter')).toEqual([
+      'digest:D1',
+      '!statuscode:-',
+      '!mimetype:(?i)warc/revisit',
+      'mimetype:(?i)application/pdf(?:$|;)',
+    ]);
+  });
+
+  it('builds conflict-check queries with limit=1 for one digest and collapse=digest limit=1000 for several', () => {
+    const oneStatus = buildConflictMatchParams('https://example.com/a', ['D1'], {
+      field: 'status',
+      value: '200',
+    });
+    expect(oneStatus.get('limit')).toBe('1');
+    expect(oneStatus.has('collapse')).toBe(false);
+    expect(oneStatus.getAll('filter')).toEqual([
+      'digest:D1',
+      '!statuscode:-',
+      '!mimetype:(?i)warc/revisit',
+      '!statuscode:200',
+    ]);
+
+    const manyMime = buildConflictMatchParams('https://example.com/a', ['D1', 'D+2'], {
+      field: 'mimetype',
+      value: 'image/svg+xml',
+    });
+    expect(manyMime.get('limit')).toBe(String(FOLLOWUP_CDX_LIMIT));
+    expect(manyMime.get('collapse')).toBe('digest');
+    expect(manyMime.getAll('filter')).toEqual([
+      'digest:(D1|D\\+2)',
+      '!statuscode:-',
+      '!mimetype:(?i)warc/revisit',
+      '!mimetype:(?i)image/svg\\+xml(?:$|;)',
+    ]);
+  });
+
+  it('identifies incomplete digest info per active filter config via isIncompleteForConfig', () => {
+    expect(isIncompleteForConfig(undefined, { statusFilter: '200' })).toBe(true);
+    expect(
+      isIncompleteForConfig({ status: undefined, mimetype: 'text/html' }, { statusFilter: '200' }),
+    ).toBe(true);
+    expect(
+      isIncompleteForConfig(
+        { status: '200', mimetype: undefined },
+        { resolvedMimetypeFilter: 'text/html' },
+      ),
+    ).toBe(true);
+    expect(
+      isIncompleteForConfig({ status: '200', mimetype: undefined }, { statusFilter: '200' }),
+    ).toBe(false);
+    expect(
+      isIncompleteForConfig(
+        { status: '200', mimetype: 'application/pdf' },
+        { statusFilter: '200', resolvedMimetypeFilter: 'application/pdf' },
+      ),
+    ).toBe(false);
+  });
 });
 
 describe('indexNonRevisitDigests, collectUnknownDigests, and applyRevisitResolution', () => {
@@ -192,9 +283,10 @@ describe('indexNonRevisitDigests, collectUnknownDigests, and applyRevisitResolut
       filters,
       2,
       undefined,
-      true,
+      new Set([D_EMPTY]),
     );
     expect(resolution.mismatches.size).toBe(0);
+    expect(resolution.lookupCapped).toBe(true);
     expect(resolution.unresolved.map((slot) => slot.rawIndex)).toEqual([1]);
     const replacement = rec({
       timestamp: '20261219040000',
@@ -284,6 +376,76 @@ describe('indexNonRevisitDigests, collectUnknownDigests, and applyRevisitResolut
     );
     expect(mimeOnly.kept).toHaveLength(0);
     expect(mimeOnly.unresolved).toEqual([{ rawIndex: 0, timestamp: '20261218023517' }]);
+  });
+
+  it('tracks settled vs unsettled capped digests per digest and exposes lookupCapped only when an unsettled capped row is unresolved', () => {
+    const map = indexNonRevisitDigests([
+      rec({ digest: 'D_CONFIRMED_301', statuscode: '301', mimetype: 'text/html' }),
+      rec({ digest: 'D_UNSETTLED_301', statuscode: '301', mimetype: 'text/html' }),
+      rec({ digest: 'D_MIXED', statuscode: '301', mimetype: 'text/html' }),
+      rec({ digest: 'D_MIXED', statuscode: '200', mimetype: 'text/html' }),
+    ]);
+
+    expect(isAmbiguousForConfig(map.get('D_MIXED'), { statusFilter: '200' })).toBe(true);
+    expect(isMismatchForConfig(map.get('D_CONFIRMED_301'), { statusFilter: '200' })).toBe(true);
+    expect(isMismatchForConfig(map.get('D_MIXED'), { statusFilter: '200' })).toBe(false);
+
+    const mixedRes = applyRevisitResolution(
+      [
+        revisit({ timestamp: '20261218000001', digest: 'D_CONFIRMED_301' }),
+        revisit({ timestamp: '20261218000002', digest: 'D_UNSETTLED_301' }),
+        revisit({ timestamp: '20261218000003', digest: 'D_MIXED' }),
+      ],
+      map,
+      { statusFilter: '200' },
+      5,
+      undefined,
+      new Set(['D_UNSETTLED_301']),
+    );
+    expect([...mixedRes.mismatches]).toEqual(['D_CONFIRMED_301']);
+    expect(mixedRes.unresolved.map((slot) => slot.rawIndex)).toEqual([1, 2]);
+    expect(mixedRes.lookupCapped).toBe(true);
+
+    // When only settled ambiguous rows are unresolved (no unsettled capped rows in prefix), lookupCapped is false.
+    const settledOnly = applyRevisitResolution(
+      [
+        revisit({ timestamp: '20261218000001', digest: 'D_CONFIRMED_301' }),
+        revisit({ timestamp: '20261218000003', digest: 'D_MIXED' }),
+      ],
+      map,
+      { statusFilter: '200' },
+      5,
+      undefined,
+      new Set(['D_UNSETTLED_301']),
+    );
+    expect([...settledOnly.mismatches]).toEqual(['D_CONFIRMED_301']);
+    expect(settledOnly.unresolved.map((slot) => slot.rawIndex)).toEqual([1]);
+    expect(settledOnly.lookupCapped).toBe(false);
+
+    // An unsettled capped matching revisit stays unresolved, while an on-page non-revisit original with the same digest is still kept.
+    const cappedMatchMap = indexNonRevisitDigests([
+      rec({ digest: D_EMPTY, statuscode: '200', mimetype: 'text/plain' }),
+    ]);
+    const cappedMatchRes = applyRevisitResolution(
+      [
+        rec({
+          timestamp: '20261218000001',
+          digest: D_EMPTY,
+          statuscode: '200',
+          mimetype: 'text/plain',
+        }),
+        revisit({ timestamp: '20261218000002', digest: D_EMPTY }),
+      ],
+      cappedMatchMap,
+      { statusFilter: '200' },
+      5,
+      undefined,
+      new Set([D_EMPTY]),
+    );
+    expect(cappedMatchRes.kept).toHaveLength(1);
+    expect(cappedMatchRes.kept[0]?.rawIndex).toBe(0);
+    expect(cappedMatchRes.unresolved).toEqual([{ rawIndex: 1, timestamp: '20261218000002' }]);
+    expect(cappedMatchRes.lookupCapped).toBe(true);
   });
 });
 

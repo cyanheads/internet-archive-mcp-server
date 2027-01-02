@@ -42,16 +42,25 @@ import { CdxRecord, readCdxPage } from './cdx-page.js';
 import { cdxPathFilter, isCdxPathSibling } from './cdx-path-filter.js';
 import {
   applyRevisitResolution,
+  buildConflictMatchParams,
   buildDigestFollowUpParams,
+  buildPositiveMatchParams,
   cdxMimetypeFilter,
   cdxStatusFilter,
   collectUnknownDigests,
+  type DigestInfo,
   digestFilter,
   FOLLOWUP_CDX_LIMIT,
   fillTimeGroups,
   indexNonRevisitDigests,
+  isAmbiguousForConfig,
+  isIncompleteForConfig,
+  isMismatchForConfig,
+  isRevisitRecord,
   joinNotices,
   MAX_FOLLOWUP_DIGESTS,
+  MAX_RESCUE_QUERIES,
+  MAX_SETTLE_RETRIES,
   originalOnlyFilterNotice,
   pickCdxClosest,
   REVISIT_FETCH_CUSHION,
@@ -183,6 +192,8 @@ const HISTORY_CURSOR_TTL = 3_600;
 const MAX_COLLAPSE_RETRIES = 2;
 const INCOMPLETE_COLLAPSE =
   'The time grouping may hide matching captures behind omitted revisits. Narrow the date range or try collapse "timestamp:14".';
+const INCOMPLETE_SECOND_COLLAPSE =
+  'The time grouping may hide matching captures behind omitted revisits. Narrow the date range.';
 /** The continuation notice for an exact URL paged by a CDX key the server did not issue. */
 const LEGACY_HISTORY_NOTICE =
   'CDX raw continuation can omit captures at page boundaries. Restarting without resume_key pages an exact URL through server resume keys, which omit none on a stable index.';
@@ -495,11 +506,12 @@ export class WaybackService {
    * A replay 404, 403/410/451 (keeping `NOT_SERVED_HINT`), other 4xx without `Memento-Datetime`,
    * or a redirect dead end without `Memento-Datetime` fails as `no_snapshot_available` without
    * falling back. When the replay answers 408, 425, 429, or 5xx without `Memento-Datetime`, a
-   * 2xx without `Memento-Datetime`, times out, or has a transient network failure, falls back to the
+   * 2xx without `Memento-Datetime`, times out, has a transient network failure, or raises
+   * `wayback_busy` from an active pause, refused connection, or immediate `queue_full` /
+   * `wait_projected` shed while more than 2 ms remain in the call deadline, falls back to the
    * Availability API and then CDX (`findAvailable`) within the remaining call deadline,
-   * attaching `CLOSEST_LOOKUP_FALLBACK_NOTICE` on success. Caller cancellation and
-   * caller-side deadlines always propagate untouched. A refused connection or shed request
-   * surfaces as `wayback_busy` without fallback.
+   * attaching `CLOSEST_LOOKUP_FALLBACK_NOTICE` on success. Caller cancellation, call-deadline
+   * expiry, and `wait_elapsed` queue sheds (leaving ≤ 2 ms) propagate untouched without fallback.
    */
   async findClosest(
     url: string,
@@ -522,7 +534,7 @@ export class WaybackService {
       if (probed) return probed;
     } catch (err) {
       if (deadline.isExpiry(err)) throw replayDeadlineError(err);
-      if (!shouldFallbackFromReplay(err, ctx)) throw err;
+      if (!shouldFallbackFromReplay(err, ctx, deadline)) throw err;
     }
     try {
       deadline.assertTimeLeft();
@@ -1078,8 +1090,13 @@ export class WaybackService {
     deadline: CallDeadline,
     resume?: DigestResume & { timestamp: string },
   ) {
-    const read = async (exclusions: string[]) => {
-      const page = await this.historyPage(params, ctx, deadline, exclusions);
+    /** Fully settled digest outcomes reused across repeat rounds within this call only. */
+    const settled: { resolved: Map<string, DigestInfo>; missing: Set<string> } = {
+      resolved: new Map(),
+      missing: new Set(),
+    };
+    const read = async (exclusions: string[], optional = false) => {
+      const page = await this.historyPage(params, ctx, deadline, exclusions, optional);
       const rawRecords = resume ? resumedDigestRows(page.records, resume) : page.records;
       const resolution = config
         ? await this.resolveRevisits(
@@ -1090,17 +1107,21 @@ export class WaybackService {
             targetCount,
             ctx,
             deadline,
+            settled,
           )
         : undefined;
       return { page, rawRecords, exclusions, resolution };
     };
     let current = await read([]);
     const grouped = params.collapse !== 'digest';
+    const collapseWidth = grouped
+      ? Number((params.collapse ?? 'timestamp:8').slice('timestamp:'.length))
+      : undefined;
     let repeatFailed = false;
     let wait = current.resolution?.wait;
     const excluded = new Set<string>();
     for (let round = 0; grouped && current.resolution?.mismatches.size; round++) {
-      if (wait) break;
+      if (wait || current.resolution.lookupFailed) break;
       for (const digest of current.resolution.mismatches) excluded.add(digest);
       if (
         round === MAX_COLLAPSE_RETRIES ||
@@ -1110,7 +1131,7 @@ export class WaybackService {
       )
         break;
       try {
-        const next = await read([...excluded]);
+        const next = await read([...excluded], true);
         // The index can change between requests. A short re-read must retain known matches.
         if (!next.resolution || next.resolution.lookupFailed) {
           wait = next.resolution?.wait;
@@ -1139,6 +1160,7 @@ export class WaybackService {
     let recovered = 0;
     if (
       grouped &&
+      collapseWidth !== undefined &&
       firstGap &&
       lastGap &&
       !repeatFailed &&
@@ -1150,10 +1172,9 @@ export class WaybackService {
         /** Matching originals occupy a subset of the primary time groups. Include the
          * entire first and last gap, clipped to the caller's range. A raw key belongs
          * to the primary filters, so keep its exact seek position instead. */
-        const width = Number((params.collapse ?? 'timestamp:8').slice('timestamp:'.length));
         const newest = params.order === 'newest';
-        const from = (newest ? lastGap : firstGap).timestamp.slice(0, width);
-        const to = (newest ? firstGap : lastGap).timestamp.slice(0, width);
+        const from = (newest ? lastGap : firstGap).timestamp.slice(0, collapseWidth);
+        const to = (newest ? firstGap : lastGap).timestamp.slice(0, collapseWidth);
         const query = {
           ...params,
           resumeKey: undefined,
@@ -1162,8 +1183,8 @@ export class WaybackService {
           to: to && !params.to?.startsWith(to) ? to : params.to,
         };
         if (params.resumeKey) query[newest ? 'to' : 'from'] = firstGap.timestamp;
-        const originals = await this.historyPage(query, ctx, deadline, 'originals');
-        recovered = fillTimeGroups(resolution, originals.records, width, config);
+        const originals = await this.historyPage(query, ctx, deadline, 'originals', true);
+        recovered = fillTimeGroups(resolution, originals.records, collapseWidth, config);
       } catch (error) {
         checkHistoryFallback(error, ctx.signal);
         wait = historyWait(error);
@@ -1171,6 +1192,11 @@ export class WaybackService {
     }
     const selected = kept.slice(0, targetCount);
     const incomplete = grouped && (mismatches.size || recovered < unresolved.length);
+    const incompleteNotice = !incomplete
+      ? undefined
+      : collapseWidth !== undefined && collapseWidth >= 14
+        ? INCOMPLETE_SECOND_COLLAPSE
+        : INCOMPLETE_COLLAPSE;
     return {
       page: current.page,
       rawRecords,
@@ -1179,17 +1205,20 @@ export class WaybackService {
       rawIndices: selected.map(({ rawIndex }) => rawIndex),
       notice: joinNotices(
         unresolvedRevisitsNotice(unresolved.length, resolution),
-        incomplete ? INCOMPLETE_COLLAPSE : undefined,
+        incompleteNotice,
         wait,
       ),
     };
   }
 
   /**
-   * Resolve revisit records on an exact-URL filtered page from on-page non-revisit rows first,
-   * then at most one bounded CDX follow-up query for unknown digests. Transient follow-up
-   * failures degrade remaining unknown revisits to unresolved with a notice; caller
-   * cancellation always propagates.
+   * Resolve revisit records on an exact-URL filtered page from settled digests and on-page
+   * non-revisit rows first, then one bounded unfiltered CDX follow-up for remaining unknown
+   * digests. When that follow-up reaches the 1,000-row cap, runs bounded unseen-digest rescue
+   * queries and bounded positive-match settlement queries for candidate mismatches so heavy
+   * redirects neither starve sibling revisits nor hide confirmed exclusions while mixed digests
+   * stay unresolved. Transient follow-up failures degrade remaining unknown revisits to
+   * unresolved with a notice; caller cancellation always propagates.
    */
   private async resolveRevisits(
     params: FetchHistoryParams,
@@ -1199,29 +1228,66 @@ export class WaybackService {
     targetCount: number,
     ctx: Context,
     deadline: CallDeadline,
+    settled: { resolved: Map<string, DigestInfo>; missing: Set<string> },
   ) {
     const { url } = params;
-    const digestMap = indexNonRevisitDigests(allPageRows, undefined, { skipEmptyBody: true });
-    const unknown = collectUnknownDigests(sliceRows, digestMap, config, targetCount);
+    const digestMap = new Map<string, DigestInfo>();
+    for (const [digest, info] of settled.resolved) {
+      digestMap.set(digest, { ...info });
+    }
+    indexNonRevisitDigests(allPageRows, digestMap, { skipEmptyBody: true });
+    const unknown = collectUnknownDigests(sliceRows, digestMap, config, targetCount).filter(
+      (digest) => !settled.missing.has(digest),
+    );
     const toQuery = unknown.slice(0, MAX_FOLLOWUP_DIGESTS);
     const overflow =
       unknown.length > MAX_FOLLOWUP_DIGESTS
         ? new Set(unknown.slice(MAX_FOLLOWUP_DIGESTS))
         : undefined;
     let lookupFailed = false;
-    let lookupCapped = false;
     let wait: string | undefined;
-    if (toQuery.length > 0) {
-      const qp = buildDigestFollowUpParams(url, toQuery);
+    const unsettledCapped = new Set<string>();
+
+    const isCapped = (page: CdxHistoryResult) =>
+      page.records.length >= FOLLOWUP_CDX_LIMIT || Boolean(page.resumeKey);
+
+    const seenDigestsIn = (records: readonly CdxRecord[], targets: readonly string[]) => {
+      const targetSet = new Set(targets);
+      const seen = new Set<string>();
+      for (const record of records) {
+        if (record.digest && !isRevisitRecord(record) && targetSet.has(record.digest)) {
+          seen.add(record.digest);
+        }
+      }
+      return seen;
+    };
+
+    const settleResolved = (digest: string) => {
+      const info = digestMap.get(digest);
+      if (info) settled.resolved.set(digest, { ...info });
+    };
+
+    const recordSettled = (digests: readonly string[]) => {
+      for (const digest of digests) {
+        const info = digestMap.get(digest);
+        if (info) {
+          settled.resolved.set(digest, { ...info });
+          settled.missing.delete(digest);
+        } else {
+          settled.missing.add(digest);
+        }
+      }
+    };
+
+    const runOptionalLookup = async (
+      qp: URLSearchParams,
+      digestCount: number,
+    ): Promise<CdxHistoryResult | undefined> => {
       try {
         deadline.assertTimeLeft();
-        const followUp = await this.retry(CDX_API, ctx, deadline, ({ signal }) =>
-          this.queryCdx(qp, ctx, deadline, signal),
+        return await this.retry(CDX_API, ctx, deadline, ({ signal }) =>
+          this.queryCdx(qp, ctx, deadline, signal, undefined, true),
         );
-        indexNonRevisitDigests(followUp.records, digestMap);
-        lookupCapped =
-          params.collapse !== 'digest' &&
-          (followUp.records.length >= FOLLOWUP_CDX_LIMIT || !!followUp.resumeKey);
       } catch (err) {
         if (err instanceof McpError && err.code === JsonRpcErrorCode.RequestCancelled) {
           throw err;
@@ -1234,15 +1300,240 @@ export class WaybackService {
         wait = historyWait(err);
         ctx.log.warning('Revisit digest follow-up failed; omitting unresolved revisits', {
           url,
-          digestCount: toQuery.length,
+          digestCount,
           reason: err.data?.reason,
         });
+        return undefined;
+      }
+    };
+
+    const settleCandidates = async (
+      initial: readonly string[],
+      buildParams: (batch: readonly string[]) => URLSearchParams,
+    ): Promise<{ clean: string[]; unsettled: string[] }> => {
+      let batch = [...initial];
+      const clean: string[] = [];
+      for (
+        let attempt = 0;
+        attempt <= MAX_SETTLE_RETRIES && batch.length > 0 && !lookupFailed;
+        attempt++
+      ) {
+        if (deadline.remainingMs() <= 1) break;
+        const singleDigest = batch.length === 1 ? batch[0] : undefined;
+        const res = await runOptionalLookup(buildParams(batch), batch.length);
+        if (!res) break;
+        indexNonRevisitDigests(res.records, digestMap);
+        if (singleDigest !== undefined) {
+          if (res.records.length === 0 && !res.resumeKey) {
+            clean.push(singleDigest);
+            batch = [];
+          } else if (isAmbiguousForConfig(digestMap.get(singleDigest), config)) {
+            settleResolved(singleDigest);
+            batch = [];
+          }
+          break;
+        }
+        const seen = seenDigestsIn(res.records, batch);
+        if (!isCapped(res)) {
+          const stillUnsettled: string[] = [];
+          for (const digest of batch) {
+            if (!seen.has(digest)) {
+              clean.push(digest);
+            } else if (isAmbiguousForConfig(digestMap.get(digest), config)) {
+              settleResolved(digest);
+            } else {
+              stillUnsettled.push(digest);
+            }
+          }
+          batch = stillUnsettled;
+          break;
+        }
+        const nextBatch: string[] = [];
+        let madeProgress = false;
+        for (const digest of batch) {
+          if (seen.has(digest) && isAmbiguousForConfig(digestMap.get(digest), config)) {
+            settleResolved(digest);
+            madeProgress = true;
+          } else {
+            nextBatch.push(digest);
+          }
+        }
+        batch = nextBatch;
+        if (!madeProgress) break;
+      }
+      return { clean, unsettled: batch };
+    };
+
+    if (toQuery.length > 0) {
+      const followUp = await runOptionalLookup(
+        buildDigestFollowUpParams(url, toQuery),
+        toQuery.length,
+      );
+      if (followUp) {
+        indexNonRevisitDigests(followUp.records, digestMap);
+        if (!isCapped(followUp)) {
+          recordSettled(toQuery);
+        } else {
+          const cappedSeen = seenDigestsIn(followUp.records, toQuery);
+          const cappedWithPeers = new Set<string>(toQuery.length > 1 ? cappedSeen : []);
+          let unseen = toQuery.filter((digest) => !cappedSeen.has(digest));
+
+          // Rescue digests that got zero rows because another digest filled the capped batch.
+          for (
+            let attempt = 0;
+            attempt < MAX_RESCUE_QUERIES && unseen.length > 0 && !lookupFailed;
+            attempt++
+          ) {
+            if (deadline.remainingMs() <= 1) break;
+            const rescue = await runOptionalLookup(
+              buildDigestFollowUpParams(url, unseen),
+              unseen.length,
+            );
+            if (!rescue) break;
+            indexNonRevisitDigests(rescue.records, digestMap);
+            if (!isCapped(rescue)) {
+              recordSettled(unseen);
+              unseen = [];
+              break;
+            }
+            const seenNow = seenDigestsIn(rescue.records, unseen);
+            if (seenNow.size === 0) break;
+            for (const digest of seenNow) {
+              cappedSeen.add(digest);
+              if (unseen.length > 1) cappedWithPeers.add(digest);
+            }
+            unseen = unseen.filter((digest) => !seenNow.has(digest));
+          }
+          for (const digest of unseen) unsettledCapped.add(digest);
+
+          const mismatchCandidates: string[] = [];
+          let matchCandidates: string[] = [];
+          for (const digest of cappedSeen) {
+            const info = digestMap.get(digest);
+            if (isAmbiguousForConfig(info, config)) {
+              settleResolved(digest);
+            } else if (isMismatchForConfig(info, config)) {
+              mismatchCandidates.push(digest);
+            } else if (isIncompleteForConfig(info, config)) {
+              unsettledCapped.add(digest);
+            } else {
+              matchCandidates.push(digest);
+            }
+          }
+
+          // Settle candidate mismatches by querying for any matching non-revisit original.
+          if (mismatchCandidates.length > 0) {
+            const res = await settleCandidates(mismatchCandidates, (batch) =>
+              buildPositiveMatchParams(url, batch, config),
+            );
+            for (const digest of res.clean) settleResolved(digest);
+            for (const digest of res.unsettled) unsettledCapped.add(digest);
+          }
+
+          // Verify candidate matches seen inside a capped batch before accepting or caching them.
+          const starvedMatches = matchCandidates.filter((digest) => cappedWithPeers.has(digest));
+          if (
+            starvedMatches.length > 0 &&
+            starvedMatches.length < toQuery.length &&
+            !lookupFailed &&
+            deadline.remainingMs() > 1
+          ) {
+            const isolated = await runOptionalLookup(
+              buildDigestFollowUpParams(url, starvedMatches),
+              starvedMatches.length,
+            );
+            if (isolated) {
+              indexNonRevisitDigests(isolated.records, digestMap);
+              if (!isCapped(isolated)) {
+                recordSettled(starvedMatches);
+                const settledSet = new Set(starvedMatches);
+                matchCandidates = matchCandidates.filter((digest) => !settledSet.has(digest));
+              } else {
+                const seenIsolated = seenDigestsIn(isolated.records, starvedMatches);
+                const nextMatches: string[] = [];
+                for (const digest of matchCandidates) {
+                  if (!cappedWithPeers.has(digest)) {
+                    nextMatches.push(digest);
+                    continue;
+                  }
+                  if (isAmbiguousForConfig(digestMap.get(digest), config)) {
+                    settleResolved(digest);
+                  } else if (!seenIsolated.has(digest)) {
+                    unsettledCapped.add(digest);
+                  } else {
+                    nextMatches.push(digest);
+                  }
+                }
+                matchCandidates = nextMatches;
+              }
+            }
+          }
+
+          if (matchCandidates.length > 0) {
+            if (lookupFailed || deadline.remainingMs() <= 1) {
+              for (const digest of matchCandidates) unsettledCapped.add(digest);
+            } else {
+              const statusGroups = new Map<string, string[]>();
+              const survivingForMime: string[] = [];
+              for (const digest of matchCandidates) {
+                const status = digestMap.get(digest)?.status;
+                if (status && status !== 'ambiguous') {
+                  const group = statusGroups.get(status);
+                  if (group) group.push(digest);
+                  else statusGroups.set(status, [digest]);
+                } else {
+                  survivingForMime.push(digest);
+                }
+              }
+              let groupCount = 0;
+              for (const [status, group] of statusGroups) {
+                if (
+                  groupCount >= MAX_RESCUE_QUERIES ||
+                  lookupFailed ||
+                  deadline.remainingMs() <= 1
+                ) {
+                  for (const digest of group) unsettledCapped.add(digest);
+                  continue;
+                }
+                groupCount++;
+                const res = await settleCandidates(group, (batch) =>
+                  buildConflictMatchParams(url, batch, { field: 'status', value: status }),
+                );
+                for (const digest of res.clean) survivingForMime.push(digest);
+                for (const digest of res.unsettled) unsettledCapped.add(digest);
+              }
+              if (config.resolvedMimetypeFilter !== undefined) {
+                if (survivingForMime.length > 0) {
+                  const expectedMime = config.resolvedMimetypeFilter;
+                  const res = await settleCandidates(survivingForMime, (batch) =>
+                    buildConflictMatchParams(url, batch, {
+                      field: 'mimetype',
+                      value: expectedMime,
+                    }),
+                  );
+                  for (const digest of res.clean) settleResolved(digest);
+                  for (const digest of res.unsettled) unsettledCapped.add(digest);
+                }
+              } else {
+                for (const digest of survivingForMime) settleResolved(digest);
+              }
+            }
+          }
+        }
       }
     }
+
+    const resolved = applyRevisitResolution(
+      sliceRows,
+      digestMap,
+      config,
+      targetCount,
+      overflow,
+      unsettledCapped.size > 0 ? unsettledCapped : undefined,
+    );
     return {
-      ...applyRevisitResolution(sliceRows, digestMap, config, targetCount, overflow, lookupCapped),
+      ...resolved,
       lookupFailed,
-      lookupCapped,
       wait,
     };
   }
@@ -1253,6 +1544,7 @@ export class WaybackService {
     ctx: Context,
     deadline: CallDeadline,
     exclusions: readonly string[] | 'originals' = [],
+    optional = false,
   ): Promise<CdxHistoryResult> {
     const exact = cdxMatchType(params.url) === 'exact';
     const revisitConfig =
@@ -1291,7 +1583,7 @@ export class WaybackService {
     if (params.resumeKey) qp.set('resumeKey', params.resumeKey);
 
     return this.retry(CDX_API, ctx, deadline, ({ signal }) =>
-      this.queryCdx(qp, ctx, deadline, signal),
+      this.queryCdx(qp, ctx, deadline, signal, undefined, optional),
     );
   }
 
@@ -1850,6 +2142,7 @@ export class WaybackService {
     deadline: CallDeadline,
     signal: AbortSignal,
     ceilingMs?: number,
+    optional = false,
   ): Promise<CdxHistoryResult> {
     // URLSearchParams leaves `*` unencoded; CDX serves `%2A` reliably while literal `*` frequently stalls or 503s.
     const serialized = params.toString().replaceAll('*', '%2A');
@@ -1875,6 +2168,7 @@ export class WaybackService {
             return readJson(response, CDX_API, ctx);
           },
           remainingMs,
+          optional ? { optional: true } : undefined,
         );
         break;
       } catch (error) {
@@ -2226,14 +2520,22 @@ export class WaybackService {
 
 /**
  * Whether a closest-mode replay probe failure falls back to the Availability API / CDX lookup:
- * 408, 425, 429, or 5xx without `Memento-Datetime`, or a request timeout or network error. Never
- * a caller cancellation, a caller-side deadline (`FetchSignalTimeout`), a call-deadline expiry
- * (handled before calling this helper), or a `NotFound` answer (404, 403/410/451, other 4xx, dead end).
+ * 408, 425, 429, or 5xx without `Memento-Datetime`, a request timeout or network error, or
+ * `wayback_busy` (active pause, connection refusal, or immediate `queue_full` / `wait_projected`
+ * shed) while more than 2 ms remain in the call deadline. Never a caller cancellation, a
+ * caller-side deadline (`FetchSignalTimeout`), a call-deadline expiry (handled before calling
+ * this helper), a `wait_elapsed` queue shed (leaving ≤ 2 ms), or a `NotFound` answer (404,
+ * 403/410/451, other 4xx, dead end).
  */
-function shouldFallbackFromReplay(err: unknown, ctx: Context): boolean {
+function shouldFallbackFromReplay(err: unknown, ctx: Context, deadline: CallDeadline): boolean {
   if (ctx.signal.aborted) return false;
   if (transportFailure(err) !== undefined) return true;
-  if (!(err instanceof McpError) || err.code !== JsonRpcErrorCode.ServiceUnavailable) return false;
+  if (!(err instanceof McpError)) return false;
+  if (err.code === JsonRpcErrorCode.RateLimited && err.data?.reason === 'wayback_busy') {
+    const shedKind = err.cause instanceof McpError ? err.cause.data?.shedKind : undefined;
+    return shedKind !== 'wait_elapsed' && deadline.remainingMs() > 2;
+  }
+  if (err.code !== JsonRpcErrorCode.ServiceUnavailable) return false;
   const status = err.data?.status;
   return typeof status === 'number' && (status >= 500 || TRANSIENT_4XX.has(status));
 }
