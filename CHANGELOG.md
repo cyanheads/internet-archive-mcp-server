@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.9.2](changelog/0.9.x/0.9.2.md) — 2027-01-01
+
+ia_find_snapshots falls back to Availability during Wayback pauses and settles capped revisit lookups, while ia_search_full_text honors shared Retry-After cooldowns.
+
 ## [0.9.1](changelog/0.9.x/0.9.1.md) — 2027-01-01
 
 Wayback requests share retry waits, and history can recover time groups hidden by unresolved revisits.
