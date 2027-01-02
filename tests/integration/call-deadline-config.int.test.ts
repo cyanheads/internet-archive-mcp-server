@@ -104,6 +104,12 @@ const withRequestTimeout = (ms: number) => {
     initArchiveSearchService(appConfig, createInMemoryStorage());
     initWaybackService(appConfig, createInMemoryStorage());
   });
+  beforeEach(() => {
+    initArchiveSearchService(
+      { mcpServerVersion: '0.0.0-test' } as AppConfig,
+      createInMemoryStorage(),
+    );
+  });
 };
 
 let random: ReturnType<typeof vi.spyOn>;
@@ -222,6 +228,53 @@ describe('IA_REQUEST_TIMEOUT_MS=90000', () => {
       message: 'Full-Text Search did not finish within the 90 s call deadline.',
       data: { reason: 'search_unavailable' },
     });
+  });
+
+  it('lets a 60 s full-text cooldown wait fit under a 90 s call deadline and sheds a 90 s cooldown', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const starts: number[] = [];
+    route(
+      isFullText,
+      inSequence(
+        () => {
+          starts.push(Date.now() - start);
+          return new Response('60s', { status: 429, headers: { 'Retry-After': '60' } });
+        },
+        () => {
+          starts.push(Date.now() - start);
+          return FTS_EMPTY();
+        },
+      ),
+    );
+
+    const first = await runToolContract(iaSearchFullText, { query: 'first' });
+    expect(errorOf(first).data).toMatchObject({ status: 429, retryAfter: 60 });
+
+    const waited = runToolContract(iaSearchFullText, { query: 'second' });
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(calls(isFullText)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    const waitedResult = await waited;
+    expect(waitedResult.isError).toBeFalsy();
+    expect(starts).toEqual([0, 60_000]);
+
+    // A 90 s cooldown cannot fit inside a 90 s call deadline (90_000 - 90_000 <= 1).
+    http.reset();
+    route(isFullText, () => new Response('90s', { status: 429, headers: { 'Retry-After': '90' } }));
+    await runToolContract(iaSearchFullText, { query: 'trigger-90' });
+    const shed = await runToolContract(iaSearchFullText, { query: 'shed-90' });
+    expect(calls(isFullText)).toHaveLength(1);
+    expect(errorOf(shed)).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'search_unavailable',
+        retryable: true,
+        retryAfter: 90,
+        recovery: { hint: expect.stringContaining('Wait 90 seconds') },
+      },
+    });
+    expect(errorOf(shed).data).not.toHaveProperty('status');
   });
 
   it('ends ia_find_snapshots closest mode at 90 s when its first answer leaves no time for a backoff', async () => {

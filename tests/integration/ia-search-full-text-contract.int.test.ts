@@ -9,12 +9,19 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createFetchMock,
   createInMemoryStorage,
+  createMockContext,
   type FetchMockResponder,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { iaSearchBroadcasts } from '@/mcp-server/tools/definitions/ia-search-broadcasts.tool.js';
 import { iaSearchFullText } from '@/mcp-server/tools/definitions/ia-search-full-text.tool.js';
-import { initArchiveSearchService } from '@/services/archive-search/archive-search-service.js';
+import { iaSearchItems } from '@/mcp-server/tools/definitions/ia-search-items.tool.js';
+import {
+  getArchiveSearchService,
+  initArchiveSearchService,
+} from '@/services/archive-search/archive-search-service.js';
 import { stripHighlightMarkers } from '@/services/archive-search/full-text.js';
+import { startCallDeadline } from '@/services/call-deadline.js';
 import { expectLinearDoubling } from '../helpers/cpu-time.js';
 import { answerAfter, inSequence } from '../helpers/fetch-responders.js';
 import { runToolContract } from '../helpers/run-tool-contract.js';
@@ -182,12 +189,22 @@ const CAPTURE_MALFORMED = {
   'ia-pub-fts-api-wrapper': true,
 };
 
+/** Captured from be-api.us.archive.org (2027-01-01): live nginx 502 wrapper response. */
+const CAPTURE_WRAPPER_502 = {
+  error: 'UPSTREAM_ERROR',
+  message: 'The search service is temporarily unavailable, please try again later.',
+  'ia-pub-fts-api-wrapper': true,
+};
+
 beforeAll(() => {
+  http.install();
+});
+
+beforeEach(() => {
   initArchiveSearchService(
     { mcpServerVersion: '0.0.0-test' } as AppConfig,
     createInMemoryStorage(),
   );
-  http.install();
 });
 
 afterEach(() => {
@@ -1069,6 +1086,778 @@ describe('ia_search_full_text errors, fast retries, timeouts, and cancellation',
     expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
     expect(errorOf(result).data.reason).not.toBe('search_unavailable');
     expect(contentText(result)).toContain('was aborted');
+  });
+});
+
+describe('ia_search_full_text Retry-After cooldown across searches', () => {
+  const BASE_TIME = Date.UTC(2027, 0, 2, 12, 0, 0); // Sat, 02 Jan 2027 12:00:00 GMT
+
+  const expectCooldownShed = (result: Result, seconds: number) => {
+    const unit = seconds === 1 ? 'second' : 'seconds';
+    const err = errorOf(result);
+    expect(result.isError).toBe(true);
+    expect(err).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: {
+        reason: 'search_unavailable',
+        retryable: true,
+        retryAfter: seconds,
+        recovery: { hint: expect.stringContaining(`Wait ${seconds} ${unit}`) },
+      },
+    });
+    expect(err.data).not.toHaveProperty('status');
+    expect(err.data.recovery?.hint).not.toContain('1 seconds');
+    const text = contentText(result);
+    expect(text).toContain(`Wait ${seconds} ${unit}`);
+    expect(text).toContain('reason search_unavailable');
+    expect(text).toContain('retryable');
+    expect(text).toContain(`retry after ${seconds} s`);
+  };
+
+  it('dispatches concurrent healthy full-text queries without serializing them', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    const gate = Promise.withResolvers<void>();
+    routeFts(async () => {
+      starts.push(Date.now() - BASE_TIME);
+      await gate.promise;
+      return Response.json(EMPTY_RESPONSE);
+    });
+    const first = run({ query: 'alpha' });
+    const second = run({ query: 'beta' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(starts).toEqual([0, 0]);
+    gate.resolve();
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1.isError).toBeFalsy();
+    expect(r2.isError).toBeFalsy();
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it.each([
+    ['429 without Retry-After', 429, undefined, 'rate limited'],
+    ['429 with Retry-After: 0', 429, '0', 'rate limited'],
+    ['429 with negative Retry-After', 429, '-5', 'rate limited'],
+    ['429 with decimal Retry-After', 429, '1.5', 'rate limited'],
+    ['429 with non-numeric Retry-After', 429, 'retry in 5', 'rate limited'],
+    ['429 with over-MAX_SAFE_INTEGER Retry-After', 429, '9007199254740992', 'rate limited'],
+    ['429 with past HTTP-date', 429, 'Sat, 02 Jan 2027 11:59:50 GMT', 'rate limited'],
+    ['503 without Retry-After', 503, undefined, 'unavailable'],
+    ['503 with Retry-After: 0', 503, '0', 'unavailable'],
+    ['500 without Retry-After', 500, undefined, 'server error'],
+    [
+      '502 captured wrapper without Retry-After',
+      502,
+      undefined,
+      JSON.stringify(CAPTURE_WRAPPER_502),
+    ],
+    ['502 captured wrapper with Retry-After: 5', 502, '5', JSON.stringify(CAPTURE_WRAPPER_502)],
+    ['504 without Retry-After', 504, undefined, 'gateway timeout'],
+  ] as const)('starts no shared cooldown on %s', async (_label, status, retryAfterHeader, body) => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    let n = 0;
+    routeFts(() => {
+      starts.push(Date.now() - BASE_TIME);
+      n++;
+      if (n === 1) {
+        return new Response(body, {
+          status,
+          headers: retryAfterHeader !== undefined ? { 'Retry-After': retryAfterHeader } : {},
+        });
+      }
+      return Response.json(EMPTY_RESPONSE);
+    });
+    const first = run({ query: 'first' });
+    // For slow/non-retried 429, first settles at t=0; for fast 5xx, start second immediately at t=100.
+    await vi.advanceTimersByTimeAsync(100);
+    const second = await run({ query: 'second' });
+    expect(second.isError).toBeFalsy();
+    expect(starts[0]).toBe(0);
+    expect(starts[1]).toBe(100);
+    await vi.runAllTimersAsync();
+    await first;
+  });
+
+  it('honors delay-seconds Retry-After from HTTP 429 across sequential searches', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('slow down', { status: 429, headers: { 'Retry-After': '1' } });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(CAPTURE_SMITH_TOWER_DIR);
+        },
+      ),
+    );
+    const first = await run({ query: '"space needle"', limit: 1 });
+    expect(errorOf(first).data).toMatchObject({
+      reason: 'search_unavailable',
+      status: 429,
+      retryAfter: 1,
+    });
+    expect(http.calls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(100);
+    const second = run({ query: '"smith tower"', limit: 1 });
+    await vi.advanceTimersByTimeAsync(899);
+    expect(http.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    const result = await second;
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({ total_matches: 9 });
+    expect(contentText(result)).toContain('seattlecitydirec00seat');
+    expect(starts).toEqual([0, 1_000]);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it.each([
+    ['429 IMF-fixdate (+2 s)', 429, 'Sat, 02 Jan 2027 12:00:02 GMT', 2_000],
+    ['429 RFC 850 (+3 s)', 429, 'Saturday, 02-Jan-27 12:00:03 GMT', 3_000],
+    ['429 asctime (+4 s)', 429, 'Sat Jan  2 12:00:04 2027', 4_000],
+    ['503 IMF-fixdate (+2 s)', 503, 'Sat, 02 Jan 2027 12:00:02 GMT', 2_000],
+  ] as const)(
+    'honors RFC 9110 HTTP-date Retry-After on %s',
+    async (_label, status, header, expectedStartMs) => {
+      vi.useFakeTimers({ now: BASE_TIME });
+      const starts: number[] = [];
+      let count = 0;
+      routeFts(() => {
+        starts.push(Date.now() - BASE_TIME);
+        count++;
+        if (count === 1) {
+          return new Response('limited', { status, headers: { 'Retry-After': header } });
+        }
+        return Response.json(EMPTY_RESPONSE);
+      });
+      const first = run({ query: 'first' });
+      await vi.advanceTimersByTimeAsync(100);
+      const second = run({ query: 'second' });
+      await vi.advanceTimersByTimeAsync(expectedStartMs - 101);
+      expect(http.calls).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1);
+      const secondResult = await second;
+      expect(secondResult.isError).toBeFalsy();
+      expect(starts[0]).toBe(0);
+      expect(starts[1]).toBe(expectedStartMs);
+      await vi.runAllTimersAsync();
+      await first;
+    },
+  );
+
+  it('overlaps a fast 503 retry wait with the shared cooldown instead of double-sleeping', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('busy', { status: 503, headers: { 'Retry-After': '3' } });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    const first = run({ query: 'first' });
+    await vi.advanceTimersByTimeAsync(500);
+    const second = run({ query: 'second' });
+    await vi.advanceTimersByTimeAsync(2_499);
+    expect(http.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(r1.isError).toBeFalsy();
+    expect(r2.isError).toBeFalsy();
+    expect(starts).toEqual([0, 3_000, 3_000]);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('keeps Call 1 original 503 when own Retry-After exceeds deadline while shedding Call 2 and waiting for Call 3', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('overloaded', { status: 503, headers: { 'Retry-After': '55' } });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    const first = await run({ query: 'first' });
+    expect(errorOf(first).data).toMatchObject({
+      reason: 'search_unavailable',
+      status: 503,
+      retryAfter: 55,
+    });
+    expect(http.calls).toHaveLength(1);
+
+    const second = await run({ query: 'second' });
+    expectCooldownShed(second, 55);
+    expect(http.calls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    const third = run({ query: 'third' });
+    await vi.advanceTimersByTimeAsync(53_999);
+    expect(http.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    const thirdResult = await third;
+    expect(thirdResult.isError).toBeFalsy();
+    expect(starts).toEqual([0, 55_000]);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('records positive Retry-After from a slow 503 (> 5 s) before throwing HTTP 503', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        answerAfter(5_001, () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('slow overload', { status: 503, headers: { 'Retry-After': '4' } });
+        }),
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    const first = run({ query: 'slow' });
+    await vi.advanceTimersByTimeAsync(5_001);
+    const firstResult = await first;
+    expect(errorOf(firstResult).data).toMatchObject({
+      reason: 'search_unavailable',
+      status: 503,
+      retryAfter: 4,
+    });
+    expect(http.calls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(100);
+    const second = run({ query: 'next' });
+    await vi.advanceTimersByTimeAsync(3_899);
+    expect(http.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await second).isError).toBeFalsy();
+    expect(starts).toEqual([5_001, 9_001]);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('holds a fast 502 retry until a concurrent 429 cooldown expires', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    let count = 0;
+    routeFts(() => {
+      starts.push(Date.now() - BASE_TIME);
+      count++;
+      if (count === 1) return Response.json(CAPTURE_WRAPPER_502, { status: 502 });
+      if (count === 2)
+        return new Response('limited', { status: 429, headers: { 'Retry-After': '3' } });
+      return Response.json(EMPTY_RESPONSE);
+    });
+    const first = run({ query: 'first' });
+    await vi.advanceTimersByTimeAsync(100);
+    const second = await run({ query: 'second' });
+    expect(errorOf(second).data).toMatchObject({ status: 429, retryAfter: 3 });
+
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(http.calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await first).isError).toBeFalsy();
+    expect(starts).toEqual([0, 100, 3_100]);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('wakes and sheds a fast 502 retry immediately when a concurrent 429 exceeds its deadline', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    let count = 0;
+    routeFts(() => {
+      count++;
+      if (count === 1) return Response.json(CAPTURE_WRAPPER_502, { status: 502 });
+      return new Response('limited', { status: 429, headers: { 'Retry-After': '60' } });
+    });
+    let firstSettledAt: number | undefined;
+    const first = run({ query: 'first' }).then((res) => {
+      firstSettledAt = Date.now() - BASE_TIME;
+      return res;
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    const second = await run({ query: 'second' });
+    expect(errorOf(second).data).toMatchObject({ status: 429, retryAfter: 60 });
+
+    const firstResult = await first;
+    expect(firstSettledAt).toBe(100);
+    expectCooldownShed(firstResult, 60);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('wakes and sheds a fast 503 waiter immediately when an in-flight 429 extends past its deadline', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    let count = 0;
+    routeFts((request) => {
+      count++;
+      if (count === 1) {
+        return new Response('busy', { status: 503, headers: { 'Retry-After': '3' } });
+      }
+      return answerAfter(
+        500,
+        () => new Response('limited', { status: 429, headers: { 'Retry-After': '60' } }),
+      )(request);
+    });
+    let firstSettledAt: number | undefined;
+    const first = run({ query: 'first' }).then((res) => {
+      firstSettledAt = Date.now() - BASE_TIME;
+      return res;
+    });
+    const second = run({ query: 'second' });
+
+    await vi.advanceTimersByTimeAsync(500);
+    const [r1, r2] = await Promise.all([first, second]);
+    expect(firstSettledAt).toBe(500);
+    expect(errorOf(r2).data).toMatchObject({ status: 429, retryAfter: 60 });
+    expectCooldownShed(r1, 60);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('records Retry-After from a retry attempt 429/503 for subsequent callers', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(CAPTURE_WRAPPER_502, { status: 502 });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('limited on retry', { status: 429, headers: { 'Retry-After': '5' } });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    const first = run({ query: 'first' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(errorOf(await first).data).toMatchObject({ status: 429, retryAfter: 5 });
+
+    await vi.advanceTimersByTimeAsync(100);
+    const second = run({ query: 'second' });
+    await vi.advanceTimersByTimeAsync(4_899);
+    expect(http.calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await second).isError).toBeFalsy();
+    expect(starts).toEqual([0, 1_000, 6_000]);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('never shortens an active cooldown on shorter, zero, past-date, missing, invalid, or concurrent 200 responses', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    const responses: Array<readonly [number, () => Response]> = [
+      [100, () => new Response('10s', { status: 429, headers: { 'Retry-After': '10' } })],
+      [200, () => new Response('2s', { status: 429, headers: { 'Retry-After': '2' } })],
+      [5_001, () => new Response('0s', { status: 503, headers: { 'Retry-After': '0' } })],
+      [
+        400,
+        () =>
+          new Response('past', {
+            status: 429,
+            headers: { 'Retry-After': 'Sat, 02 Jan 2027 11:00:00 GMT' },
+          }),
+      ],
+      [500, () => new Response('missing', { status: 429 })],
+      [550, () => new Response('bad', { status: 429, headers: { 'Retry-After': 'invalid' } })],
+      [600, () => Response.json(EMPTY_RESPONSE)],
+    ];
+    let idx = 0;
+    routeFts((request) => {
+      const entry = responses[idx++];
+      if (entry) return answerAfter(entry[0], entry[1])(request);
+      starts.push(Date.now() - BASE_TIME);
+      return Response.json(EMPTY_RESPONSE);
+    });
+
+    const inflight = responses.map((_, i) => run({ query: `inflight-${i}` }));
+    await vi.advanceTimersByTimeAsync(5_001);
+    await Promise.all(inflight);
+
+    const after = run({ query: 'after' });
+    await vi.advanceTimersByTimeAsync(5_098);
+    expect(starts).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await after).isError).toBeFalsy();
+    expect(starts).toEqual([10_100]);
+    expect(http.calls).toHaveLength(responses.length + 1);
+  });
+
+  it.each([
+    ['86400 s (24 h)', '86400', 86_400],
+    ['Number.MAX_SAFE_INTEGER', String(Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER],
+  ] as const)('caps shared cooldown at 1 hour for Retry-After %s', async (_label, header, raw) => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('huge', { status: 429, headers: { 'Retry-After': header } });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    const first = await run({ query: 'first' });
+    expect(errorOf(first).data).toMatchObject({ status: 429, retryAfter: raw });
+
+    const shed = await run({ query: 'shed' });
+    expectCooldownShed(shed, 3_600);
+    expect(http.calls).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(3_599_000);
+    const afterCap = run({ query: 'after-cap' });
+    await vi.advanceTimersByTimeAsync(999);
+    expect(http.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await afterCap).isError).toBeFalsy();
+    expect(starts).toEqual([0, 3_600_000]);
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('enforces the exact deadline.remainingMs() - waitMs > 1 boundary', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('55s', { status: 429, headers: { 'Retry-After': '55' } });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    await run({ query: 'trigger' });
+
+    // At t=1 ms: waitMs=54_999, remainingMs=55_000 -> diff === 1 (must shed).
+    await vi.advanceTimersByTimeAsync(1);
+    const atBoundary = await run({ query: 'shed-at-1ms' });
+    expectCooldownShed(atBoundary, 55);
+    expect(http.calls).toHaveLength(1);
+
+    // At t=2 ms: waitMs=54_998, remainingMs=55_000 -> diff === 2 > 1 (must wait and succeed).
+    await vi.advanceTimersByTimeAsync(1);
+    const fits = run({ query: 'fits-at-2ms' });
+    await vi.advanceTimersByTimeAsync(54_997);
+    expect(http.calls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await fits).isError).toBeFalsy();
+    expect(starts).toEqual([0, 55_000]);
+  });
+
+  it('renders singular "Wait 1 second" when a second cooldown extension pushes 1 s past deadline', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    let count = 0;
+    routeFts((request) => {
+      count++;
+      if (count === 1) return Response.json(CAPTURE_WRAPPER_502, { status: 502 });
+      if (count === 2) {
+        return answerAfter(
+          500,
+          () => new Response('54s', { status: 429, headers: { 'Retry-After': '54' } }),
+        )(request);
+      }
+      return answerAfter(
+        54_200,
+        () => new Response('1s', { status: 429, headers: { 'Retry-After': '1' } }),
+      )(request);
+    });
+
+    // Waiter gets fast 502 at t=0 (deadline ends 55_000).
+    // At t=500, Call 2 sets 54 s cooldown (until 54_500 -> fits with 500 ms spare).
+    // At t=54_200, Call 3 sets 1 s cooldown (until 55_200 -> 1_000 ms wait > 800 ms left -> sheds with retryAfter: 1).
+    let waiterSettledAt: number | undefined;
+    const waiter = run({ query: 'waiter' }).then((r) => {
+      waiterSettledAt = Date.now() - BASE_TIME;
+      return r;
+    });
+    const ext1 = run({ query: 'ext-1' });
+    const ext2 = run({ query: 'ext-2' });
+
+    await vi.advanceTimersByTimeAsync(500);
+    await ext1;
+    expect(waiterSettledAt).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(53_700); // t=54_200
+    await ext2;
+    const result = await waiter;
+    expect(waiterSettledAt).toBe(54_200);
+    expectCooldownShed(result, 1);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('handles concurrent waiters: one cancelled, one shed on extension, one completing after extended wait', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    let count = 0;
+    routeFts((request) => {
+      count++;
+      if (count === 1) {
+        starts.push(Date.now() - BASE_TIME);
+        return new Response('5s', { status: 429, headers: { 'Retry-After': '5' } });
+      }
+      if (count === 2) {
+        starts.push(Date.now() - BASE_TIME);
+        return answerAfter(
+          3_000,
+          () => new Response('53s', { status: 429, headers: { 'Retry-After': '53' } }),
+        )(request);
+      }
+      starts.push(Date.now() - BASE_TIME);
+      return Response.json(EMPTY_RESPONSE);
+    });
+
+    const trigger = run({ query: 'trigger' });
+    const extender = run({ query: 'extender' });
+    await vi.advanceTimersByTimeAsync(0);
+    await trigger;
+
+    let shedSettledAt: number | undefined;
+    const waiterShed = run({ query: 'waiter-shed' }).then((r) => {
+      shedSettledAt = Date.now() - BASE_TIME;
+      return r;
+    });
+    const cancelController = new AbortController();
+    const waiterCancel = runToolContract(
+      iaSearchFullText,
+      { query: 'waiter-cancel' },
+      { context: { signal: cancelController.signal } },
+    );
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    cancelController.abort(new DOMException('Caller cancelled', 'AbortError'));
+    const cancelResult = await waiterCancel;
+    expect(errorOf(cancelResult).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(contentText(cancelResult)).toContain('aborted');
+
+    await vi.advanceTimersByTimeAsync(1_000); // t=2_000
+    const waiterSurvives = run({ query: 'waiter-survives' });
+
+    await vi.advanceTimersByTimeAsync(1_000); // t=3_000 -> extender responds 429 Retry-After: 53 (until 56_000)
+    await extender;
+    const shedResult = await waiterShed;
+    expect(shedSettledAt).toBe(3_000);
+    expectCooldownShed(shedResult, 53);
+
+    await vi.advanceTimersByTimeAsync(52_999);
+    expect(http.calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1); // t=56_000
+    expect((await waiterSurvives).isError).toBeFalsy();
+    expect(starts).toEqual([0, 0, 56_000]);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('aborts pre-cancelled and mid-wait callers as RequestCancelled with zero POSTs', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    routeFts(
+      inSequence(
+        () => new Response('60s', { status: 429, headers: { 'Retry-After': '60' } }),
+        () => Response.json(EMPTY_RESPONSE),
+      ),
+    );
+    await run({ query: 'trigger' });
+    expect(http.calls).toHaveLength(1);
+
+    // Pre-aborted signal even during a 60 s cooldown must return RequestCancelled, not search_unavailable.
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException('Caller cancelled', 'AbortError'));
+    const preResult = await runToolContract(
+      iaSearchFullText,
+      { query: 'pre-aborted' },
+      { context: { signal: preAborted.signal } },
+    );
+    expect(errorOf(preResult).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(errorOf(preResult).data?.reason).not.toBe('search_unavailable');
+    expect(contentText(preResult)).toContain('aborted');
+    expect(http.calls).toHaveLength(1);
+
+    // Mid-wait abort on a 10 s cooldown.
+    initArchiveSearchService(
+      { mcpServerVersion: '0.0.0-test' } as AppConfig,
+      createInMemoryStorage(),
+    );
+    http.reset();
+    routeFts(
+      inSequence(
+        () => new Response('10s', { status: 429, headers: { 'Retry-After': '10' } }),
+        () => Response.json(EMPTY_RESPONSE),
+      ),
+    );
+    await run({ query: 'trigger-10s' });
+    const midAbort = new AbortController();
+    const pending = runToolContract(
+      iaSearchFullText,
+      { query: 'mid-abort' },
+      { context: { signal: midAbort.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(2_000);
+    midAbort.abort(new DOMException('Caller cancelled', 'AbortError'));
+    const midResult = await pending;
+    expect(errorOf(midResult).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(errorOf(midResult).data?.reason).not.toBe('search_unavailable');
+    expect(contentText(midResult)).toContain('aborted');
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('keeps ia_search_items, ia_search_broadcasts, lookupIdentifiers, and fresh service instances unblocked', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    routeFts(
+      inSequence(
+        () => new Response('60s', { status: 429, headers: { 'Retry-After': '60' } }),
+        () => Response.json(EMPTY_RESPONSE),
+      ),
+    );
+    http.route({
+      match: (r) => {
+        const u = new URL(r.url);
+        return u.hostname === 'archive.org' && u.pathname.startsWith('/advancedsearch.php');
+      },
+      respond: () =>
+        Response.json({ response: { numFound: 1, start: 0, docs: [{ identifier: 'item-1' }] } }),
+    });
+    http.route({
+      match: (r) => {
+        const u = new URL(r.url);
+        return (
+          u.hostname === 'archive.org' &&
+          u.pathname.startsWith('/services/search/beta/page_production/')
+        );
+      },
+      respond: () =>
+        Response.json({
+          response: { header: { succeeded: true }, body: { hits: { total: 0, hits: [] } } },
+        }),
+    });
+
+    await run({ query: 'trigger' });
+    expectCooldownShed(await run({ query: 'blocked-fts' }), 60);
+
+    const items = await runToolContract(iaSearchItems, { query: 'smith' });
+    expect(items.isError).toBeFalsy();
+    const broadcasts = await runToolContract(iaSearchBroadcasts, { query: 'smith' });
+    expect(broadcasts.isError).toBeFalsy();
+    const ctx = createMockContext();
+    const lookup = await getArchiveSearchService().lookupIdentifiers(
+      'item-1',
+      ctx,
+      startCallDeadline(ctx.signal),
+    );
+    expect(lookup).toEqual({ exactPresent: true, matches: ['item-1'], truncated: false });
+
+    // Still only 1 FTS POST on the cooled-down instance.
+    expect(http.calls.filter((c) => c.request.url === ENDPOINT)).toHaveLength(1);
+
+    // A fresh ArchiveSearchService instance has an independent cooldown gate.
+    initArchiveSearchService(
+      { mcpServerVersion: '0.0.0-test' } as AppConfig,
+      createInMemoryStorage(),
+    );
+    const fresh = await run({ query: 'fresh-instance' });
+    expect(fresh.isError).toBeFalsy();
+    expect(http.calls.filter((c) => c.request.url === ENDPOINT)).toHaveLength(2);
+  });
+
+  it('still retries a fast 502 after waiting more than 5 s in a shared cooldown', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('6s', { status: 429, headers: { 'Retry-After': '6' } });
+        },
+        answerAfter(100, () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(CAPTURE_WRAPPER_502, { status: 502 });
+        }),
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    await run({ query: 'trigger' });
+    const waited = run({ query: 'after-cooldown' });
+    await vi.advanceTimersByTimeAsync(7_100);
+    expect((await waited).isError).toBeFalsy();
+    expect(starts).toEqual([0, 6_100, 7_100]);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('caps fast-503 retry delay at FTS_MAX_COOLDOWN_SECONDS (1 hour) when deadline exceeds 1 hour while preserving raw retryAfter when not retried', async () => {
+    vi.useFakeTimers({ now: BASE_TIME });
+    const starts: number[] = [];
+    routeFts(
+      inSequence(
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return new Response('overload', { status: 503, headers: { 'Retry-After': '5000' } });
+        },
+        () => {
+          starts.push(Date.now() - BASE_TIME);
+          return Response.json(EMPTY_RESPONSE);
+        },
+      ),
+    );
+    const ctx = createMockContext({ errors: iaSearchFullText.errors });
+    const longDeadline = {
+      budgetSeconds: 7200,
+      requestTimeoutMs: 7_200_000,
+      remainingMs: () => Math.max(0, BASE_TIME + 7_200_000 - Date.now()),
+      nextTimeoutMs: () => Math.max(0, BASE_TIME + 7_200_000 - Date.now()),
+      assertTimeLeft() {},
+      isExpiry: () => false,
+    };
+    const pending = getArchiveSearchService().searchFullText(
+      { query: 'cap-503', limit: 1, offset: 0 },
+      ctx,
+      longDeadline,
+    );
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    const result = await pending;
+    expect(result.totalMatches).toBe(0);
+    expect(starts).toEqual([0, 3_600_000]);
+
+    // Under default 55 s deadline, a 503 with Retry-After: 5000 is not retried and surfaces raw retryAfter: 5000.
+    initArchiveSearchService(
+      { mcpServerVersion: '0.0.0-test' } as AppConfig,
+      createInMemoryStorage(),
+    );
+    http.reset();
+    routeFts(
+      inSequence(
+        () => new Response('overload', { status: 503, headers: { 'Retry-After': '5000' } }),
+      ),
+    );
+    const fastFail = await run({ query: 'default-deadline-503' });
+    expect(errorOf(fastFail)).toMatchObject({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'search_unavailable', status: 503, retryAfter: 5000 },
+    });
+    expect(http.calls).toHaveLength(1);
   });
 });
 

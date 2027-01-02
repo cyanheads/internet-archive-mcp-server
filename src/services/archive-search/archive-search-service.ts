@@ -5,12 +5,7 @@
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
-import {
-  invalidParams,
-  type McpError,
-  requestCancelled,
-  serviceUnavailable,
-} from '@cyanheads/mcp-ts-core/errors';
+import { invalidParams, type McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { getUserAgent } from '@/config/server-config.js';
@@ -31,8 +26,10 @@ import { type BroadcastSearchParams, searchBroadcasts } from './broadcasts.js';
 import {
   FTS_ERROR_BODY_LIMIT,
   FTS_LUCENE_PREFIX,
+  FTS_MAX_COOLDOWN_SECONDS,
   FTS_UPSTREAM,
   FULL_TEXT_ENDPOINT,
+  FullTextCooldown,
   ftsOutage,
   parseFullTextResponse,
   readFtsUserMessage,
@@ -326,24 +323,9 @@ export interface FullTextSearchParams {
   yearTo?: number | undefined;
 }
 
-/** The wait ends immediately on cancellation, including between a failed POST and this call. */
-function waitForSearchRetry(delayMs: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const abort = () => {
-      clearTimeout(timer);
-      reject(requestCancelled('Full-Text Search was aborted.'));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', abort);
-      resolve();
-    }, delayMs);
-    if (signal.aborted) abort();
-    else signal.addEventListener('abort', abort, { once: true });
-  });
-}
-
 export class ArchiveSearchService {
   private readonly headers: Record<string, string>;
+  private readonly fullTextCooldown = new FullTextCooldown();
 
   constructor(config: AppConfig, _storage: StorageService) {
     this.headers = { 'User-Agent': getUserAgent(config.mcpServerVersion) };
@@ -509,11 +491,15 @@ export class ArchiveSearchService {
   }
 
   /**
-   * Search inside the full text of Internet Archive items via `ia-pub-fts-api`. A fast transient
-   * failure gets one retry under the remaining call deadline, with `redirect: 'error'` and the
-   * caller's `ctx.signal` forwarded for cancellation. A `FetchTimeout` is always reported against
-   * the call deadline rather than `IA_REQUEST_TIMEOUT_MS` (which can be shorter and would misreport
-   * on early timer jitter). An HTTP 400 carrying JSON `user_message.text` maps to `invalid_query`
+   * Search inside the full text of Internet Archive items via `ia-pub-fts-api`. Honors positive
+   * `Retry-After` values from HTTP 429 and 503 responses across concurrent and subsequent full-text
+   * searches on this service instance (monotonic, capped at one hour, waiting while the call
+   * deadline leaves more than 1 ms and failing fast as `search_unavailable` with `retryAfter`
+   * otherwise). A fast transient 500/502/503/504 gets one retry under the remaining call deadline,
+   * overlapping its wait with any active cooldown, with `redirect: 'error'` and the caller's
+   * `ctx.signal` forwarded for cancellation. A `FetchTimeout` is always reported against the call
+   * deadline rather than `IA_REQUEST_TIMEOUT_MS` (which can be shorter and would misreport on
+   * early timer jitter). An HTTP 400 carrying JSON `user_message.text` maps to `invalid_query`
    * (collapsed to one line, at most 500 characters); any other non-2xx, refused redirect, timeout,
    * network error, or malformed response maps to `search_unavailable` without placing raw upstream
    * bodies in `error.data`.
@@ -534,34 +520,49 @@ export class ArchiveSearchService {
     const unavailable = ftsOutage(ctx);
 
     const body = JSON.stringify({ q, size: params.limit, from: params.offset, scroll: false });
+    let attemptStartedAt = 0;
     const request = async () => {
+      await this.fullTextCooldown.wait(deadline, ctx.signal);
       deadline.assertTimeLeft();
-      const response = await fetchWithTimeout(FULL_TEXT_ENDPOINT, deadline.remainingMs(), ctx, {
-        method: 'POST',
-        headers: { ...this.headers, 'Content-Type': 'application/json' },
-        body,
-        redirect: 'error',
-        expectedStatuses: [400],
-        errorBodyLimit: FTS_ERROR_BODY_LIMIT,
-        exposeErrorBody: false,
-        signal: ctx.signal,
-      });
+      attemptStartedAt = Date.now();
+      let response: Response;
+      try {
+        response = await fetchWithTimeout(FULL_TEXT_ENDPOINT, deadline.remainingMs(), ctx, {
+          method: 'POST',
+          headers: { ...this.headers, 'Content-Type': 'application/json' },
+          body,
+          redirect: 'error',
+          expectedStatuses: [400],
+          errorBodyLimit: FTS_ERROR_BODY_LIMIT,
+          exposeErrorBody: false,
+          signal: ctx.signal,
+        });
+      } catch (err) {
+        const status = statusOf(err);
+        if (status === 429 || status === 503) {
+          this.fullTextCooldown.record((err as McpError).data?.retryAfter);
+        }
+        throw err;
+      }
       return response.text().catch((err: unknown) => {
         throw bodyReadError(err, FTS_UPSTREAM);
       });
     };
-    const startedAt = Date.now();
     let text: string;
     try {
       text = await request().catch(async (err: unknown) => {
         const status = statusOf(err);
         if (status !== 500 && status !== 502 && status !== 503 && status !== 504) throw err;
+        const failedAt = Date.now();
         // A slow gateway failure already spent the time another search would need.
-        if (Date.now() - startedAt > 5_000) throw err;
+        if (failedAt - attemptStartedAt > 5_000) throw err;
         const retryAfter = (err as McpError).data?.retryAfter;
-        const delayMs = typeof retryAfter === 'number' && retryAfter > 1 ? retryAfter * 1000 : 1000;
+        const delayMs =
+          typeof retryAfter === 'number' && retryAfter > 1
+            ? Math.min(retryAfter, FTS_MAX_COOLDOWN_SECONDS) * 1000
+            : 1000;
         if (deadline.remainingMs() - delayMs <= 1) throw err;
-        await waitForSearchRetry(delayMs, ctx.signal);
+        await this.fullTextCooldown.wait(deadline, ctx.signal, failedAt + delayMs);
         return request();
       });
     } catch (err) {

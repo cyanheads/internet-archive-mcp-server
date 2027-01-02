@@ -1,12 +1,14 @@
 /**
  * @fileoverview Full-Text Search (ia-pub-fts-api) payload parsing, error extraction,
- * derived DjVuTXT filename mapping, and linear-time paired highlight marker stripping.
+ * derived DjVuTXT filename mapping, paired highlight marker stripping, and per-instance
+ * monotonic Retry-After cooldown gating.
  * @module services/archive-search/full-text
  */
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
-import { serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
+import { requestCancelled, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import { isRecord } from '@cyanheads/mcp-ts-core/utils';
+import type { CallDeadline } from '../call-deadline.js';
 import { stringOrList } from '../string-or-list.js';
 import { isHtmlPage } from '../upstream-errors.js';
 import type { FullTextHit, FullTextSearchResult } from './types.js';
@@ -23,6 +25,89 @@ export const FTS_LUCENE_PREFIX = '!L ';
 
 /** Bytes of an HTTP 400/non-2xx body captured server-side so `user_message.text` parses cleanly. */
 export const FTS_ERROR_BODY_LIMIT = 4_096;
+
+/** Maximum `Retry-After` cooldown honored from a single response (1 hour, in seconds). */
+export const FTS_MAX_COOLDOWN_SECONDS = 3_600;
+
+/**
+ * Per-instance monotonic `Retry-After` cooldown gate for Full-Text Search.
+ * Positive `Retry-After` seconds from HTTP 429 and 503 responses advance the cooldown deadline
+ * (capped at one hour) without ever shortening it; concurrent waiters sleep with unref'd timers
+ * while the call deadline has more than 1 ms to spare, wake immediately when an extension pushes
+ * past their deadline, and fail as `RequestCancelled` on caller abort.
+ */
+export class FullTextCooldown {
+  private until = 0;
+  private readonly waiters = new Set<() => void>();
+
+  /** Record a positive `Retry-After` value in seconds without shortening an active cooldown. */
+  record(retryAfter: unknown): void {
+    if (typeof retryAfter !== 'number' || !Number.isFinite(retryAfter) || retryAfter <= 0) return;
+    const nextUntil = Date.now() + Math.min(retryAfter, FTS_MAX_COOLDOWN_SECONDS) * 1000;
+    if (nextUntil <= this.until) return;
+    this.until = nextUntil;
+    for (const wake of [...this.waiters]) wake();
+  }
+
+  /**
+   * Wait until the active cooldown and any local retry floor (`minUntil`) have elapsed.
+   * Throws `RequestCancelled` if `signal` aborts, or `search_unavailable` with `retryAfter`
+   * if an active cooldown leaves 1 ms or less of `deadline`.
+   */
+  async wait(deadline: CallDeadline, signal: AbortSignal, minUntil = 0): Promise<void> {
+    for (;;) {
+      if (signal.aborted) throw requestCancelled('Full-Text Search was aborted.');
+      const now = Date.now();
+      const cooldownWaitMs = Math.max(0, this.until - now);
+      if (cooldownWaitMs > 0 && deadline.remainingMs() - cooldownWaitMs <= 1) {
+        const retryAfter = Math.ceil(cooldownWaitMs / 1000);
+        const unit = retryAfter === 1 ? 'second' : 'seconds';
+        throw serviceUnavailable(
+          `${FTS_UPSTREAM} is cooling down after a recent rate limit or overload; the remaining wait exceeds the call deadline.`,
+          {
+            reason: 'search_unavailable',
+            retryable: true,
+            retryAfter,
+            recovery: {
+              hint: `Wait ${retryAfter} ${unit} before retrying; for metadata-only search without full text, use ia_search_items.`,
+            },
+          },
+        );
+      }
+      const waitMs = Math.max(cooldownWaitMs, Math.max(0, minUntil - now));
+      if (waitMs <= 0) return;
+      await this.sleep(waitMs, signal);
+    }
+  }
+
+  private sleep(waitMs: number, signal: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        this.waiters.delete(onWake);
+      };
+      const onWake = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(requestCancelled('Full-Text Search was aborted.'));
+      };
+      const timer = setTimeout(onWake, waitMs);
+      timer.unref?.();
+      this.waiters.add(onWake);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+}
 
 /** Indexed OCR derivative suffixes whose companion `<file_basename>_djvu.txt` can be derived. */
 const OCR_FILENAME_SUFFIXES = ['_hocr_searchtext.txt.gz', '_abbyy.gz'] as const;
