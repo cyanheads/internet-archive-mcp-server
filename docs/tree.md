@@ -1,6 +1,6 @@
 # internet-archive-mcp-server - Directory Structure
 
-Generated on: 2027-01-01 20:40:15
+Generated on: 2027-01-02 00:18:44
 
 ```text
 internet-archive-mcp-server/
@@ -216,6 +216,8 @@ internet-archive-mcp-server/
 ├── tests/
 │   ├── config/
 │   │   └── server-config.test.ts
+│   ├── fixtures/
+│   │   └── cdx-revisit-captures.ts
 │   ├── fuzz/
 │   │   └── ia-get-item.fuzz.test.ts
 │   ├── helpers/
@@ -247,6 +249,7 @@ internet-archive-mcp-server/
 │   │   ├── call-deadline.test.ts
 │   │   ├── cdx-path-filter.test.ts
 │   │   ├── cdx-revisits.test.ts
+│   │   ├── full-text-cooldown.test.ts
 │   │   ├── html-text.test.ts
 │   │   ├── item-reference.test.ts
 │   │   ├── language-spellings.test.ts
